@@ -29,6 +29,9 @@ constexpr std::size_t kP2pMaxConcurrentSessions = 64;
 constexpr auto kP2pMaxOperationTimeout = std::chrono::minutes(1);
 constexpr auto kP2pMaxSessionTimeout = std::chrono::minutes(10);
 
+/// Compute the lowercase hex SHA-256 SPKI pin of an Ed25519 SubjectPublicKeyInfo PEM.
+Result<std::string> computeSpkiPinFromPublicKeyPem(std::string_view publicKeyPem);
+
 /// Ed25519 TLS identity. Derives a self-signed X.509 certificate from the
 /// existing schema-v4 writer keypair, so the memory-sync writer identity and
 /// the transport identity are the same key. The certificate's SubjectPublicKeyInfo
@@ -183,6 +186,7 @@ public:
 
     /// Add an operator-approved peer pin for subsequent inbound TLS sessions.
     void allowPeerPin(std::string spkiPin);
+    void disallowPeerPin(std::string_view spkiPin);
 
     /// Install the session handler (required before start()).
     void setHandler(SessionHandler handler);

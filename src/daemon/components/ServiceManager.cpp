@@ -855,12 +855,13 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Clear any stale shutdown marker from prior daemon lifecycles in this process.
     setOnnxShutdownMarker(false);
     shutdownCancellation_->store(false, std::memory_order_release);
-    if (!verifiedBlobCache_) {
+    if (!verifiedBlobCache_.load(std::memory_order_acquire)) {
         const std::size_t blobCacheBytes =
             TuneAdvisor::tuningProfile() == TuneAdvisor::Profile::Efficient
                 ? (8ULL * 1024ULL * 1024ULL)
                 : app::services::VerifiedBlobCache::kDefaultMaxTotalBytes;
-        verifiedBlobCache_ = std::make_shared<app::services::VerifiedBlobCache>(blobCacheBytes);
+        verifiedBlobCache_.store(std::make_shared<app::services::VerifiedBlobCache>(blobCacheBytes),
+                                 std::memory_order_release);
     }
 
     // Validate data directory synchronously to fail fast if unwritable
@@ -913,7 +914,7 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
     // Cross-validate embedding backend + preferred model at startup.
     // Emits spdlog warnings for mismatches (e.g. ONNX model under simeon).
     auto resolvedEmbeddingConfig = std::make_shared<const ResolvedEmbeddingConfig>(
-        ConfigResolver::resolveEmbeddingConfig(config_, resolvedDataDir_));
+        ConfigResolver::resolveEmbeddingConfig(config_, getResolvedDataDir()));
     spdlog::info("Embedding policy resolved: identity={} config={} preload={} batch={} source={}",
                  resolvedEmbeddingConfig->policyIdentity,
                  resolvedEmbeddingConfig->effectiveConfigPath.empty()
@@ -928,7 +929,7 @@ ServiceManager::initializeImpl(const std::function<void()>& beforePoolConfigure)
 
     // Wire immutable embedding identity and adaptive tuner state before publishing the snapshot.
     searchEngineManager_.setEmbeddingBackend(resolvedEmbeddingConfig->backend);
-    searchEngineManager_.setTunerStatePath(resolvedDataDir_ / "tuner_state.json");
+    searchEngineManager_.setTunerStatePath(getResolvedDataDir() / "tuner_state.json");
     embeddingConfig_.store(std::move(resolvedEmbeddingConfig), std::memory_order_release);
 
     // File type detector init skipped to reduce compile-time deps; non-fatal fallback remains.
@@ -1282,8 +1283,8 @@ void ServiceManager::quiesceServicesBeforeWorkerShutdown(
 
     spdlog::info("[ServiceManager] Phase 3.9.5: Stopping write coordinator");
     if (writeCoordinator_) {
+        // Requests on the worker threads may still hold it; destroyed after they have joined.
         writeCoordinator_->shutdown();
-        writeCoordinator_.reset();
     }
     auto metadataInsertWriter = metadataInsertWriter_.exchange({}, std::memory_order_acq_rel);
     if (metadataInsertWriter) {
@@ -1297,8 +1298,8 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
     // Cancel before interrupting SQL: a handler whose statement fails with SQLITE_INTERRUPT must
     // already observe the cancellation flag rather than retry or move on to the next query.
     shutdownCancellation_->store(true, std::memory_order_release);
-    if (verifiedBlobCache_) {
-        verifiedBlobCache_->clear();
+    if (auto blobCache = verifiedBlobCache_.load(std::memory_order_acquire)) {
+        blobCache->clear();
     }
     shutdownSignal_.emit(boost::asio::cancellation_type::terminal);
     if (databaseManager_) {
@@ -1384,6 +1385,16 @@ void ServiceManager::stopWorkCoordinatorForShutdown(
                          "exit because WorkCoordinator workers did not quiesce");
         }
     }
+}
+
+void ServiceManager::destroyWriteCoordinatorForShutdown() {
+    if (requestExecutorRetained_.load(std::memory_order_acquire)) {
+        // Abandoned workers may still use it; keep it until process exit, as the executor above.
+        [[maybe_unused]] auto* leaked = writeCoordinator_.release();
+        return;
+    }
+    publishedWriteCoordinator_.store(nullptr, std::memory_order_release);
+    writeCoordinator_.reset();
 }
 
 void ServiceManager::clearCachedServiceState() {
@@ -1684,6 +1695,7 @@ void ServiceManager::shutdown() {
     quiesceServicesBeforeWorkerShutdown(checkpointManagerHold);
     stopWorkCoordinatorForShutdown(checkpointManagerHold);
     shutdownRuntimeServices();
+    destroyWriteCoordinatorForShutdown();
     releaseDatabaseBackedState();
     releaseRemainingServiceState();
     shutdownExtractedManagers();
@@ -2541,13 +2553,14 @@ ServiceManager::initializeAsyncAwaitable(yams::compat::stop_token token) {
             writeCoordinator_ = std::make_unique<WriteCoordinator>(
                 *workCoordinator_->getIOContext(), kgStore, getMetadataRepo(), wcConfig);
             writeCoordinator_->start();
+            publishedWriteCoordinator_.store(writeCoordinator_.get(), std::memory_order_release);
 
             auto piq = postIngest_.load(std::memory_order_acquire);
             if (piq) {
                 piq->setWriteCoordinator(writeCoordinator_.get());
             }
             if (auto emb = embeddingService_.load(std::memory_order_acquire)) {
-                emb->setWriteCoordinatorGetter([this]() { return writeCoordinator_.get(); });
+                emb->setWriteCoordinatorGetter([this]() { return getWriteCoordinator(); });
             }
             spdlog::debug("[ServiceManager] WriteCoordinator started");
         }
@@ -3763,7 +3776,7 @@ std::shared_ptr<const simeon::StaticEmbedding> ServiceManager::loadStaticEmbeddi
         if (policy.staticTable) {
             configured = std::filesystem::path(*policy.staticTable);
         }
-        if (auto path = yams::config::findStaticEmbeddingTable(configured, resolvedDataDir_)) {
+        if (auto path = yams::config::findStaticEmbeddingTable(configured, getResolvedDataDir())) {
             staticEmbeddingTable_ = vector::loadSharedStaticEmbeddingTable(*path);
         }
     });
@@ -4155,12 +4168,12 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
                                 : (graphComponent ? graphComponent->getQueryService() : nullptr);
     ctx.contentExtractors = getContentExtractors();
     ctx.cancellationSignal = shutdownCancellation_;
-    if (verifiedBlobCache_) {
+    if (auto blobCache = verifiedBlobCache_.load(std::memory_order_acquire)) {
         const auto pressure = ResourceGovernor::instance().getPressureLevel();
         if (pressure >= ResourcePressureLevel::Critical) {
-            verifiedBlobCache_->clear();
+            blobCache->clear();
         } else {
-            ctx.verifiedBlobCache = verifiedBlobCache_;
+            ctx.verifiedBlobCache = std::move(blobCache);
         }
     }
 
@@ -4437,8 +4450,12 @@ void ServiceManager::enqueuePostIngestBatch(const std::vector<std::string>& hash
 Result<ServiceManager::TopologyRebuildStats>
 ServiceManager::rebuildTopologyArtifacts(const std::string& reason, bool dryRun,
                                          const std::vector<std::string>& documentHashes) {
-    return topologyManager_.rebuildArtifacts(reason, dryRun, documentHashes,
-                                             tuningConfig_.topologyAlgorithm);
+    std::string algorithm;
+    {
+        std::lock_guard lock(tuningConfigMutex_);
+        algorithm = tuningConfig_.topologyAlgorithm;
+    }
+    return topologyManager_.rebuildArtifacts(reason, dryRun, documentHashes, algorithm);
 }
 
 Result<std::size_t>
@@ -4680,7 +4697,7 @@ void ServiceManager::startRepairService(std::function<size_t()> activeConnFn) {
     }
     RepairServiceHost::Config rcfg;
     rcfg.enable = true;
-    rcfg.dataDir = resolvedDataDir_;
+    rcfg.dataDir = getResolvedDataDir();
     rcfg.maxBatch = static_cast<std::uint32_t>(config_.autoRepairBatchSize);
     rcfg.autoRebuildOnDimMismatch = config_.autoRebuildOnDimMismatch;
     rcfg.maxPendingRepairs = config_.maxPendingRepairs;

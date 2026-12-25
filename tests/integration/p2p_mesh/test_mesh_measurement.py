@@ -4,6 +4,7 @@ import importlib.util
 import json
 import math
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -144,6 +145,47 @@ class MemoryMeasurementTests(unittest.TestCase):
         command_help = mesh.build_parser()._subparsers._group_actions[0].choices["idle"].format_help()
         self.assertNotIn("RSS", help_text + command_help)
         self.assertIn("container memory", help_text + command_help)
+
+    def test_up_and_seed_support_scenario_isolation_flags(self):
+        parser = mesh.build_parser()
+        up = parser.parse_args([
+            "up", "--image", "yamsmesh:test", "--nodes", "2",
+            "--topology", "unwired", "--allow-first-contact", "--manifest-mode", "self_only",
+        ])
+        self.assertEqual(up.image, "yamsmesh:test")
+        self.assertEqual(up.topology, "unwired")
+        self.assertTrue(up.allow_first_contact)
+        self.assertEqual(up.manifest_mode, "self_only")
+
+        seed = parser.parse_args(["seed", "--docs-per-node", "2", "--only-nodes", "n1,n2"])
+        self.assertEqual(seed.only_nodes, "n1,n2")
+
+    def test_scenarios_module_registers_expected_suite(self):
+        sc_spec = importlib.util.spec_from_file_location(
+            "scenarios", Path(__file__).with_name("scenarios.py")
+        )
+        assert sc_spec is not None and sc_spec.loader is not None
+        sc = importlib.util.module_from_spec(sc_spec)
+        # Python <=3.12 dataclasses with `from __future__ import annotations`
+        # resolves annotations through `sys.modules[cls.__module__]`.
+        prev = sys.modules.get(sc_spec.name)
+        sys.modules[sc_spec.name] = sc
+        try:
+            sc_spec.loader.exec_module(sc)
+        finally:
+            if prev is None:
+                sys.modules.pop(sc_spec.name, None)
+            else:
+                sys.modules[sc_spec.name] = prev
+        expected = {
+            "baseline",
+            "first_contact_restart",
+            "forget_revoke",
+            "partition_heal",
+            "kill_netem_recovery",
+            "idle_constrained",
+        }
+        self.assertTrue(expected.issubset(set(sc.SCENARIOS.keys())))
 
 
 if __name__ == "__main__":

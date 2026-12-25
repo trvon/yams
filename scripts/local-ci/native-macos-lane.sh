@@ -207,6 +207,16 @@ run_ci() {
 		meson compile -C "${YAMS_BUILD_DIR}" -j "${YAMS_MACOS_NINJA_JOBS:-4}"
 	fi
 
+	# One lane is enough: the findings do not depend on the sanitizer.
+	if [ "${PROFILE}" = "asan" ]; then
+		log "Checking for new unsafe buffer accesses"
+		safety_rc=0
+		python3 scripts/check_compile_safety.py --build-dir "${YAMS_BUILD_DIR}" || safety_rc=$?
+		if [ "${safety_rc}" -ne 0 ] && [ "${safety_rc}" -ne 77 ]; then
+			return 1
+		fi
+	fi
+
 	export YAMS_TEST_SAFE_SINGLE_INSTANCE=1
 	export YAMS_SQLITE_MINIMAL_PRAGMAS=1
 	export YAMS_SQLITE_VEC_INIT_TIMEOUT_MS=1500

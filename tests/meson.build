@@ -24,17 +24,12 @@ catch2_incs = []
 #TSAN suppressions file for tests(if TSAN is enabled)
 #Must be defined early before subdirs are included
 _tsan_suppressions_file = meson.project_source_root() / 'tsan.suppressions'
-_test_tsan_options = 'suppressions=' + _tsan_suppressions_file
+_test_tsan_options = 'suppressions=' + _tsan_suppressions_file + ':second_deadlock_stack=1'
 _test_thread_sanitizer = yams_sanitize_thread
 # Most test() calls pass their own env without TSAN_OPTIONS, so the suppressions file used to
 # reach only a few suites. The default setup applies it to every test in a TSan build.
 if _test_thread_sanitizer
   add_test_setup('tsan', env: {'TSAN_OPTIONS': _test_tsan_options}, is_default: true)
-  # Audit setup: narrowed suppressions plus deadlock/history diagnostics (lt-safety A1).
-  add_test_setup('tsan_narrow', env: {
-    'TSAN_OPTIONS': 'suppressions=' + (meson.project_source_root() / 'tsan.narrow.suppressions')
-      + ':second_deadlock_stack=1:history_size=7',
-  })
 endif
 _test_address_sanitizer = yams_sanitize_address
 # ASan builds: keep meson's default ASAN_OPTIONS, add stack-use-after-return detection (it finds
@@ -260,6 +255,18 @@ test('native_linux_lane_unit',
   python_exe,
   args: files('scripts/test_native_linux_lane.py'),
   suite: ['unit', 'ci'],
+  timeout: 30,
+)
+test('cppstd_unit',
+  python_exe,
+  args: files('scripts/test_cppstd.py'),
+  suite: ['unit', 'ci'],
+  timeout: 30,
+)
+test('compile_safety_unit',
+  python_exe,
+  args: files('scripts/test_check_compile_safety.py'),
+  suite: ['unit', 'policy'],
   timeout: 30,
 )
 test('portability_policy_unit',
@@ -852,13 +859,28 @@ if catch2_dep.found()
   }]
 
   catch2_daemon_client_link_exe = executable('catch2_daemon_client_link',
-    files('unit/daemon/daemon_client_link_catch2_test.cpp'),
+    files(
+      'unit/daemon/await_result_sync_catch2_test.cpp',
+      'unit/daemon/daemon_client_link_catch2_test.cpp',
+    ),
     dependencies: [catch2_dep, catch2_main_dep, dependency('yams_daemon_client')],
     cpp_args: test_cpp_noerror_args,
     build_rpath: ':'.join(_test_rpaths),
     install: false,
   )
   test('daemon_client_link', catch2_daemon_client_link_exe,
+    suite: ['unit', 'daemon', 'sdk'],
+    timeout: 30,
+  )
+
+  # Not Catch2: it checks what happens after main() returns.
+  test('global_io_exit_logging',
+    executable('global_io_exit_logging',
+      files('unit/daemon/global_io_exit_logging_test.cpp'),
+      dependencies: test_deps,
+      build_rpath: ':'.join(_test_rpaths),
+      install: false,
+    ),
     suite: ['unit', 'daemon', 'sdk'],
     timeout: 30,
   )
@@ -983,6 +1005,7 @@ if catch2_dep.found()
     'name': 'daemon_component_vector_topology',
     'sources': files(
       'unit/daemon/plugin_manager_config_test.cpp',
+      'unit/daemon/components/lifetime_counters_catch2_test.cpp',
       'unit/daemon/components/topology_tuner_catch2_test.cpp',
       'unit/daemon/components/vector_system_manager_test.cpp',
       'unit/search/topological_quality_catch2_test.cpp',
@@ -1474,10 +1497,8 @@ if catch2_dep.found()
     # "clears startedFlag when an abandoned frame is destroyed", "stops cleanly with
     # WorkCoordinator::stop") and daemon_metrics_status_test.cpp ("stopPolling returns after the
     # WorkCoordinator cancelled the loop").
-    # red until ServiceManager resets writeCoordinator_ after the worker join (lt-safety A2.3).
-    # TSan-sensitive: its full shutdown intermittently trips the PostIngestQueue lifecycle-mutex
-    # race (B5 class, lt-safety A2.2/A2.4), an unrelated diagnostic for this case.
-    ['lt_red_write_coordinator_lifetime', 'providerNonnullBeforeWorkerRelease', true],
+    # lt_red_write_coordinator_lifetime went green when shutdown began to destroy the coordinator
+    # after the worker join; it is registered below.
   ]
   foreach _case : _lt_red_cases
     _case_suite = (_case[2] and _test_thread_sanitizer) ? _lt_red_tsan_sensitive_suite : _lt_red_suite
@@ -1496,6 +1517,13 @@ if catch2_dep.found()
       is_parallel: false,
     )
   endforeach
+  test('write_coordinator_lifetime', catch2_lt_safety_red_exe,
+    args: ['write coordinator outlives the worker pool'],
+    suite: ['catch2', 'unit', 'daemon'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180,
+    is_parallel: false,
+  )
   # lt_red_abandoned_worker_uaf remains as a hidden manual/unvalidated historical reproducer.
   # It has no Meson registration and must not run in this ordinary harness lane.
 
@@ -2220,7 +2248,7 @@ if catch2_dep.found()
 #CLI submodule tests split by behavior cluster to improve Meson parallelism
 #and keep failures localized without dropping coverage.
 #Migrated from GTest as part of yams - 3s4 / yams - cli
-  cli_test_deps = [version_generated_dep, catch2_dep, catch2_main_dep] + test_deps
+  cli_test_deps = [catch2_dep, catch2_main_dep] + test_deps
   cli_test_cpp_args = test_cpp_noerror_args + ['-DYAMS_TESTING=1']
   if get_option('build-mcp-server')
     # command_catalog.h sizes its table on this; keep tests and the CLI on one definition.
@@ -2298,24 +2326,83 @@ if catch2_dep.found()
     version_header,
     files(
       'unit/cli/cli_test_cleanup_listener.cpp',
-      'unit/cli/add_command_stdin_catch2_test.cpp',
-      'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
-      'unit/cli/graph_ingest_cli_catch2_test.cpp',
       'unit/cli/command_registry_catch2_test.cpp',
-      'unit/cli/content_roundtrip_catch2_test.cpp',
       'unit/cli/completion_command_catch2_test.cpp',
-      'unit/cli/delete_command_catch2_test.cpp',
-      'unit/cli/download_command_catch2_test.cpp',
       'unit/cli/error_format_contract_catch2_test.cpp',
       'unit/cli/exit_code_contract_catch2_test.cpp',
+      'unit/cli/watch_command_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_content_commands_exe = executable('catch2_cli_content_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/add_command_stdin_catch2_test.cpp',
+      'unit/cli/content_roundtrip_catch2_test.cpp',
+      'unit/cli/delete_command_catch2_test.cpp',
+      'unit/cli/download_command_catch2_test.cpp',
+      'unit/cli/name_resolution_contract_catch2_test.cpp',
+      'unit/cli/update_command_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_query_commands_exe = executable('catch2_cli_query_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_grep_commands_exe = executable('catch2_cli_grep_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/grep_output_contract_catch2_test.cpp',
       'unit/cli/list_time_filters_catch2_test.cpp',
-      'unit/cli/watch_command_catch2_test.cpp',
-      # init_command_catch2_test.cpp runs in its own cli_init_command target (serial).
-      'unit/cli/name_resolution_contract_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_status_commands_exe = executable('catch2_cli_status_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/search_no_match_contract_catch2_test.cpp',
       'unit/cli/status_data_dir_catch2_test.cpp',
-      'unit/cli/update_command_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_cli_graph_commands_exe = executable('catch2_cli_graph_commands',
+    version_header,
+    files(
+      'unit/cli/cli_test_cleanup_listener.cpp',
+      'unit/cli/graph_ingest_cli_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: cli_test_deps,
@@ -2798,7 +2885,7 @@ if catch2_dep.found()
     'timeout': 60,
   }]
 
-  # Hypotheses the Lean topology contracts (formal/topology) take about the C++ engines.
+  # Runtime contract invariants checked against the C++ topology engines and router.
   catch2_test_table += [{
     'name': 'topology_lean_assumptions',
     'sources': files('unit/topology/topology_lean_assumptions_catch2_test.cpp'),
@@ -3990,6 +4077,41 @@ if catch2_dep.found()
 
   test('cli_commands', catch2_cli_commands_exe,
     suite: ['catch2', 'unit', 'cli', 'commands'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_content_commands', catch2_cli_content_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_query_commands', catch2_cli_query_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_grep_commands', catch2_cli_grep_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands', 'grep'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_status_commands', catch2_cli_status_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands', 'status'],
+    env: cli_test_env,
+    depends: [yams_cli_exe, version_header],
+    timeout: 180
+  )
+
+  test('cli_graph_commands', catch2_cli_graph_commands_exe,
+    suite: ['catch2', 'unit', 'cli', 'commands', 'graph'],
     env: cli_test_env,
     depends: [yams_cli_exe, version_header],
     timeout: 180

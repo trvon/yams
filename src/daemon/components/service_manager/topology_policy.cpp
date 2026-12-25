@@ -69,7 +69,10 @@ void ServiceManager::configureTopologyRuntime() {
         auto enginePolicy = ConfigResolver::resolveTopologyEnginePolicy();
         if (enginePolicy.engine) {
             const auto resolved = std::string{topology::resolveFactoryKey(*enginePolicy.engine)};
-            tuningConfig_.topologyAlgorithm = resolved;
+            {
+                std::lock_guard lock(tuningConfigMutex_);
+                tuningConfig_.topologyAlgorithm = resolved;
+            }
             spdlog::info("Topology engine applied via config: {} (resolved={})",
                          *enginePolicy.engine, resolved);
         }

@@ -75,7 +75,7 @@ struct SearchResult {
     std::string path;
     std::string title{};
     std::string snippet{};
-    double score;
+    double score{};
     std::map<std::string, std::string> metadata{};
 };
 
@@ -90,9 +90,9 @@ struct SearchResponse {
 
 struct AddResponse {
     std::string hash;
-    size_t bytesStored;
-    size_t bytesDeduped;
-    double dedupRatio;
+    size_t bytesStored{};
+    size_t bytesDeduped{};
+    double dedupRatio{};
 };
 
 // Related document entry for knowledge graph results
@@ -149,10 +149,10 @@ struct GetResponse {
 
 struct StatusResponse {
     bool running = true;
-    bool ready; // Overall readiness (backward compatibility)
-    size_t uptimeSeconds;
-    size_t requestsProcessed;
-    size_t activeConnections;
+    bool ready{}; // Overall readiness (backward compatibility)
+    size_t uptimeSeconds{};
+    size_t requestsProcessed{};
+    size_t activeConnections{};
     size_t maxConnections{0};        // Connection slot limit
     size_t connectionSlotsFree{0};   // Available connection slots
     uint64_t oldestConnectionAge{0}; // Age of oldest active connection (seconds)
@@ -160,8 +160,8 @@ struct StatusResponse {
     // Proxy socket metrics
     size_t proxyActiveConnections{0};
     std::string proxySocketPath;
-    double memoryUsageMb;
-    double cpuUsagePercent;
+    double memoryUsageMb{};
+    double cpuUsagePercent{};
     std::string version;
     // Vector DB health metrics
     bool vectorDbInitAttempted{false};
@@ -238,8 +238,8 @@ struct StatusResponse {
     struct ModelInfo {
         std::string name;
         std::string type;
-        size_t memoryMb;
-        uint64_t requestCount;
+        size_t memoryMb{};
+        uint64_t requestCount{};
     };
     std::vector<ModelInfo> models;
 
@@ -332,7 +332,7 @@ struct ErrorResponse {
 
 struct PongResponse {
     std::chrono::steady_clock::time_point serverTime;
-    std::chrono::milliseconds roundTrip;
+    std::chrono::milliseconds roundTrip{};
 };
 
 // ============================================================================
@@ -341,18 +341,18 @@ struct PongResponse {
 
 struct EmbeddingResponse {
     std::vector<float> embedding;
-    size_t dimensions;
+    size_t dimensions{};
     std::string modelUsed;
-    uint32_t processingTimeMs;
+    uint32_t processingTimeMs{};
 };
 
 struct BatchEmbeddingResponse {
     std::vector<std::vector<float>> embeddings;
-    size_t dimensions;
+    size_t dimensions{};
     std::string modelUsed;
-    uint32_t processingTimeMs;
-    size_t successCount;
-    size_t failureCount;
+    uint32_t processingTimeMs{};
+    size_t successCount{};
+    size_t failureCount{};
 };
 
 // ============================================================================
@@ -386,30 +386,30 @@ struct ModelLoadEvent {
 };
 
 struct ModelLoadResponse {
-    bool success;
+    bool success{};
     std::string modelName;
-    size_t memoryUsageMb;
-    uint32_t loadTimeMs;
+    size_t memoryUsageMb{};
+    uint32_t loadTimeMs{};
 };
 
 struct ModelStatusResponse {
     struct ModelDetails {
         std::string name;
         std::string path;
-        bool loaded;
-        bool isHot; // Part of hot pool
-        size_t memoryMb;
-        size_t embeddingDim;
-        size_t maxSequenceLength;
-        uint64_t requestCount;
-        uint64_t errorCount;
+        bool loaded{};
+        bool isHot{}; // Part of hot pool
+        size_t memoryMb{};
+        size_t embeddingDim{};
+        size_t maxSequenceLength{};
+        uint64_t requestCount{};
+        uint64_t errorCount{};
         std::chrono::system_clock::time_point loadTime;
         std::chrono::steady_clock::time_point lastAccess;
     };
 
     std::vector<ModelDetails> models;
-    size_t totalMemoryMb;
-    size_t maxMemoryMb;
+    size_t totalMemoryMb{};
+    size_t maxMemoryMb{};
 };
 
 // ============================================================================

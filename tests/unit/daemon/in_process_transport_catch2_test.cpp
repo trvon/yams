@@ -5,11 +5,16 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <vector>
 
 #if __has_include(<boost/asio/co_spawn.hpp>)
@@ -21,6 +26,11 @@
 #include <boost/asio/io_context.hpp>
 #elif __has_include("boost/asio/io_context.hpp")
 #include "boost/asio/io_context.hpp"
+#endif
+#if __has_include(<boost/asio/thread_pool.hpp>)
+#include <boost/asio/thread_pool.hpp>
+#elif __has_include("boost/asio/thread_pool.hpp")
+#include "boost/asio/thread_pool.hpp"
 #endif
 #if __has_include(<boost/asio/use_future.hpp>)
 #include <boost/asio/use_future.hpp>
@@ -99,6 +109,35 @@ std::shared_ptr<yams::daemon::EmbeddedServiceHost> make_host_for_test(const fs::
     REQUIRE((host.has_value()));
     return host.value();
 }
+
+// Pauses whenever Asio starts tracking work on it. A caller about to wait on a timer is held up at
+// that point, so the response is always ready first.
+template <typename Inner> struct PausingExecutor {
+    Inner inner;
+
+    template <typename Property>
+    requires boost::asio::can_query_v<const Inner&, Property>
+    decltype(auto) query(Property property) const {
+        return boost::asio::query(inner, property);
+    }
+
+    template <typename Property>
+    requires boost::asio::can_require_v<const Inner&, Property>
+    auto require(Property property) const {
+        if constexpr (std::is_same_v<Property,
+                                     boost::asio::execution::outstanding_work_t::tracked_t>) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        auto next = boost::asio::require(inner, property);
+        return PausingExecutor<decltype(next)>{next};
+    }
+
+    template <typename Function> void execute(Function&& function) const {
+        inner.execute(std::forward<Function>(function));
+    }
+
+    bool operator==(const PausingExecutor&) const noexcept = default;
+};
 
 } // namespace
 
@@ -280,6 +319,60 @@ TEST_CASE("InProcessTransport orders callbacks for unary requests",
 
     auto shutdownResult = host->shutdown();
     REQUIRE((shutdownResult.has_value()));
+
+    std::error_code ec;
+    fs::remove_all(dataDir, ec);
+}
+
+TEST_CASE("InProcessTransport returns when the response beats the caller to the wait",
+          "[daemon][inprocess][lost-wakeup]") {
+#ifdef _WIN32
+    SKIP("InProcessTransport embedded host tests are unstable on Windows");
+#endif
+    const auto dataDir = yams::test::make_temp_dir("yams_in_process_wakeup_");
+
+    yams::test::ScopedEnvVar dataEnv("YAMS_DATA_DIR", dataDir.string());
+    yams::test::ScopedEnvVar storageEnv("YAMS_STORAGE", dataDir.string());
+    yams::test::ScopedEnvVar disableVectors("YAMS_DISABLE_VECTORS", std::string("1"));
+    yams::test::ScopedEnvVar skipModelLoading("YAMS_SKIP_MODEL_LOADING", std::string("1"));
+    yams::test::ScopedEnvVar disableWatcher("YAMS_DISABLE_SESSION_WATCHER", std::string("1"));
+
+    auto host = make_host_for_test(dataDir);
+    yams::daemon::InProcessTransport transport(host);
+
+    boost::asio::thread_pool callers(2);
+    const boost::asio::any_io_executor executor =
+        PausingExecutor<boost::asio::thread_pool::executor_type>{callers.get_executor()};
+
+    SECTION("single response") {
+        auto response = boost::asio::co_spawn(
+            executor, transport.send_request(yams::daemon::PingRequest{}), boost::asio::use_future);
+        REQUIRE((response.wait_for(std::chrono::seconds(10)) == std::future_status::ready));
+        CHECK((response.get().has_value()));
+    }
+    SECTION("streaming") {
+        std::atomic<bool> completed{false};
+        const yams::daemon::IClientTransport::HeaderCallback onHeader =
+            [](const yams::daemon::Response&) {};
+        const yams::daemon::IClientTransport::ChunkCallback onChunk =
+            [](const yams::daemon::Response&, bool) { return true; };
+        const yams::daemon::IClientTransport::ErrorCallback onError = [](const yams::Error&) {};
+        const yams::daemon::IClientTransport::CompleteCallback onComplete = [&] {
+            completed = true;
+        };
+        auto response = boost::asio::co_spawn(
+            executor,
+            transport.send_request_streaming(yams::daemon::PingRequest{}, onHeader, onChunk,
+                                             onError, onComplete),
+            boost::asio::use_future);
+        REQUIRE((response.wait_for(std::chrono::seconds(10)) == std::future_status::ready));
+        CHECK((response.get().has_value()));
+        CHECK(completed);
+    }
+
+    callers.stop();
+    callers.join();
+    REQUIRE((host->shutdown().has_value()));
 
     std::error_code ec;
     fs::remove_all(dataDir, ec);

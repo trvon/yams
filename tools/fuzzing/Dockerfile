@@ -40,6 +40,7 @@ RUN conan export conan/onnxruntime
 
 # Build fuzzers with AFL++ instrumentation
 RUN mkdir -p build/fuzzing && \
+    export YAMS_CPPSTD="$(scripts/cppstd.sh afl-clang-fast++)" && \
     conan install . -of build/fuzzing \
       --profile:host=conan/profiles/aflplusplus-docker \
       --profile:build=default \

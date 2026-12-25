@@ -32,7 +32,7 @@
 #   YAMS_ENABLE_MOBILE_BINDINGS - Build mobile C ABI shared library (true/false)
 #   YAMS_DISABLE_RE2         - Disable RE2 dependency and use std::regex fallback (true/false)
 #   YAMS_COMPILER            - Force compiler (clang or gcc)
-#   YAMS_CPPSTD              - C++ standard (17, 20, 23)
+#   YAMS_CPPSTD              - C++ standard (20, 23; default: scripts/cppstd.sh)
 #   YAMS_LIBCXX_HARDENING    - libc++ hardening mode (none, fast, extensive, debug)
 #   YAMS_INSTALL_PREFIX      - Installation prefix (default: /usr/local or Homebrew)
 #   YAMS_ONNX_GPU            - GPU provider for ONNX (auto|cuda|coreml|migraphx|none, default: auto)
@@ -201,56 +201,10 @@ if [[ "${ENABLE_COVERAGE}" == "true" ]] && [[ "${BUILD_TYPE}" != "Debug" ]]; the
 	exit 1
 fi
 
-# Select desired C++ standard.
-# Override with YAMS_CPPSTD=20/23.
-# macOS defaults to C++20 to stay aligned with the repo's supported Conan host
-# profiles and current CI dependency graph. Other platforms prefer C++23 when
-# the compiler supports constexpr containers.
-if [[ -z "${YAMS_CPPSTD:-}" ]]; then
-	if [[ "$(uname -s)" == "Darwin" ]]; then
-		CPPSTD_INPUT="20"
-		echo "macOS defaulting to C++20 for Conan/Meson compatibility"
-	else
-		# Test if compiler supports C++23 with constexpr containers
-		if echo '#include <vector>
-#if __cplusplus >= 202302L && defined(__cpp_lib_constexpr_vector) && __cpp_lib_constexpr_vector >= 201907L
-#define HAS_CPP23_CONTAINERS 1
-#else
-#define HAS_CPP23_CONTAINERS 0
-#endif
-#if !HAS_CPP23_CONTAINERS
-#error "No C++23 constexpr containers"
-#endif' | "${CXX:-c++}" -std=c++23 -fsyntax-only -x c++ - >/dev/null 2>&1; then
-			CPPSTD_INPUT="23"
-			echo "Auto-detected C++23 compiler support (constexpr containers available)"
-		else
-			CPPSTD_INPUT="20"
-			echo "C++23 not fully supported, using C++20"
-		fi
-	fi
-else
-	CPPSTD_INPUT="${YAMS_CPPSTD}"
-fi
-
-case "${CPPSTD_INPUT}" in
-17 | 20 | 23)
-	CPPSTD="${CPPSTD_INPUT}"
-	;;
-c++17 | c++20 | c++23)
-	CPPSTD="${CPPSTD_INPUT#c++}"
-	;;
-*)
-	echo "Unknown C++ standard: ${CPPSTD_INPUT}. Expected 17|20|23 or c++17|c++20|c++23." >&2
-	exit 1
-	;;
-esac
-# Value for Meson project option
-MESON_CPPSTD="c++${CPPSTD}"
-
 # libc++ hardening mode (only applies when using libc++)
 # Options: none, fast, extensive, debug
 # Override with YAMS_LIBCXX_HARDENING=fast|extensive|debug|none
-LIBCXX_HARDENING=${YAMS_LIBCXX_HARDENING:-none}
+LIBCXX_HARDENING=${YAMS_LIBCXX_HARDENING:-fast}
 
 # Check if using explicit Conan profile (CI mode)
 CONAN_HOST_PROFILE=${YAMS_CONAN_HOST_PROFILE:-}
@@ -319,6 +273,21 @@ COERCE_MAJOR() {
 }
 
 COMPILER_OVERRIDE=${YAMS_COMPILER:-}
+
+# Probe the compiler that will build, not whatever c++ happens to be.
+if [[ "${USE_PROFILE}" == "true" && "${CONAN_HOST_PROFILE}" == *apple-clang* && -x /usr/bin/clang++ ]]; then
+	CPPSTD_COMPILER="/usr/bin/clang++"
+elif [[ "${USE_PROFILE}" == "true" && -n "${CXX:-}" ]]; then
+	CPPSTD_COMPILER="${CXX}"
+elif [[ "${COMPILER_OVERRIDE:-clang}" == clang ]] && command -v clang++ >/dev/null 2>&1; then
+	CPPSTD_COMPILER="clang++"
+else
+	CPPSTD_COMPILER="g++"
+fi
+CPPSTD="$(./scripts/cppstd.sh "${CPPSTD_COMPILER}")"
+export YAMS_CPPSTD="${CPPSTD}" # read by conan/profiles
+MESON_CPPSTD="c++${CPPSTD}"
+echo "C++ standard: ${CPPSTD} (${CPPSTD_COMPILER})"
 
 # When using explicit profile, skip auto-detection of compiler settings
 if [[ "${USE_PROFILE}" == "true" ]]; then
@@ -960,10 +929,7 @@ if [[ -n "${YAMS_PROTOC_PATH}" ]]; then
 	MESON_OPTIONS+=("-Dprotoc-path=${YAMS_PROTOC_PATH}")
 fi
 
-# Add libc++ hardening mode if specified
-if [[ "${LIBCXX_HARDENING}" != "none" ]]; then
-	MESON_OPTIONS+=("-Dlibcxx-hardening=${LIBCXX_HARDENING}")
-fi
+MESON_OPTIONS+=("-Dlibcxx-hardening=${LIBCXX_HARDENING}")
 
 # Handle optional feature flags for Meson (must match Conan options)
 if [[ "${ENABLE_ONNX}" == "true" ]]; then
@@ -1204,6 +1170,19 @@ fi
 if [[ "${ENABLE_ONNX}" == "true" ]]; then
 	echo "Enabling Glint NL entity extractor plugin"
 	MESON_OPTIONS+=("-Dplugin-glint=true")
+fi
+
+# Prefer fast ELF linkers (mold > lld) on Linux when the caller has not pinned a linker.
+if [[ "$(uname -s)" == "Linux" ]] && [[ -z "${CC_LD:-}" ]] && [[ -z "${CXX_LD:-}" ]] && [[ "${LDFLAGS:-}" != *"-fuse-ld="* ]]; then
+	if command -v ld.mold >/dev/null 2>&1; then
+		export CC_LD="mold"
+		export CXX_LD="mold"
+		echo "Using mold linker for faster Linux links"
+	elif command -v ld.lld >/dev/null 2>&1; then
+		export CC_LD="lld"
+		export CXX_LD="lld"
+		echo "Using lld linker for faster Linux links"
+	fi
 fi
 
 echo "--- Running meson setup... ---"

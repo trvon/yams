@@ -571,6 +571,15 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     if (!privateKey) {
         return privateKey.error();
     }
+    // Hydrate persisted peer Ed25519 public keys from p2p_peers BEFORE local op-store recovery
+    // (syncFully -> sweep) so records authored by first-contact or enrolled peers verify cleanly
+    // across daemon restarts instead of being quarantined.
+    if (auto restored =
+            p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *memorySync_);
+        !restored) {
+        spdlog::warn("[ServiceManager] could not restore P2P peer keys: {}",
+                     restored.error().message);
+    }
     auto synchronized = memorySync_->syncFully();
     if (!synchronized) {
         return Error{synchronized.error().code,

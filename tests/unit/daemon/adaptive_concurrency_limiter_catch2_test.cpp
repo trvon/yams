@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <yams/daemon/components/AdaptiveConcurrencyLimiter.h>
+#include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/TuneAdvisor.h>
 
@@ -13,9 +14,32 @@
 #include <vector>
 
 using yams::daemon::AdaptiveConcurrencyLimiter;
+using yams::daemon::RequestDispatcher;
 using yams::daemon::ResourceGovernor;
 using yams::daemon::ResourcePressureLevel;
 using yams::daemon::TuneAdvisor;
+
+namespace {
+class HardwareConcurrencyGuard {
+public:
+    explicit HardwareConcurrencyGuard(unsigned hardwareConcurrency)
+        : previous_(TuneAdvisor::hardwareConcurrency()) {
+        TuneAdvisor::setHardwareConcurrencyForTests(hardwareConcurrency);
+    }
+
+    ~HardwareConcurrencyGuard() { TuneAdvisor::setHardwareConcurrencyForTests(previous_); }
+
+private:
+    unsigned previous_;
+};
+} // namespace
+
+TEST_CASE("RequestDispatcher accepts lane baselines above its adaptive growth ceiling",
+          "[daemon][concurrency][adaptive]") {
+    HardwareConcurrencyGuard hardwareGuard(48);
+    REQUIRE(TuneAdvisor::searchConcurrencyLimit() > 16);
+    CHECK_NOTHROW(RequestDispatcher(nullptr, nullptr, nullptr));
+}
 
 TEST_CASE("AdaptiveConcurrencyLimiter scales up when saturated with flat latency",
           "[daemon][concurrency][adaptive]") {

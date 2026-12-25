@@ -123,6 +123,19 @@ vector_persistence_warm_start_bench = executable('vector_persistence_warm_start_
 
 alias_target('bench_vector_persistence_warm_start', vector_persistence_warm_start_bench)
 
+vector_stack_bench = executable('vector_stack_bench',
+  files('vector_stack_bench.cpp'),
+  include_directories: incs,
+  dependencies: tune_advisor_testing_link + [
+    dependency('yams_vector'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  install: false,
+)
+
+alias_target('bench_vector_stack', vector_stack_bench)
+
 # Large-scale ingestion benchmark (requires google-benchmark and provides its own main)
 if benchmark_dep.found()
   large_scale_ingestion_bench_deps = tune_advisor_testing_link + [
@@ -422,6 +435,85 @@ ipc_stream_bench = executable('ipc_stream_bench', files('ipc_streaming_bench.cpp
 
 alias_target('bench_ipc_stream', ipc_stream_bench)
 
+mcp_stream_dispatch_bench = executable('mcp_stream_dispatch_bench',
+  files('mcp_stream_dispatch_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    boost_dep,
+    dependency('yams_daemon'),
+    dependency('yams_daemon_client'),
+    dependency('yams_mcp'),
+    dependency('nlohmann_json'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_mcp_stream_dispatch', mcp_stream_dispatch_bench)
+
+ipc_proto_serializer_bench = executable('ipc_proto_serializer_bench',
+  files('ipc_proto_serializer_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_daemon'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_ipc_proto_serializer', ipc_proto_serializer_bench)
+
+topology_codec_bench = executable('topology_codec_bench',
+  files('topology_codec_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_topology'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_topology_codec', topology_codec_bench)
+
+sqlite_runtime_bench = executable('sqlite_runtime_bench',
+  files('sqlite_runtime_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_metadata'),
+    dependency('yams_reference_counter'),
+    dependency('nlohmann_json'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_sqlite_runtime', sqlite_runtime_bench)
+
+refcount_content_store_bench = executable('refcount_content_store_bench',
+  files('refcount_content_store_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_api'),
+    dependency('yams_storage_engine'),
+    dependency('yams_reference_counter'),
+    dependency('nlohmann_json'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_refcount_content_store', refcount_content_store_bench)
+
 # Socket accept and metrics performance benchmark (Catch2-based)
 _catch2_with_main_dep_bench = dependency('catch2-with-main', required: false)
 if _catch2_with_main_dep_bench.found()
@@ -706,6 +798,137 @@ if catch2_with_main_dep.found()
     build_rpath: ':'.join(_test_rpaths),
     install: false,
   )
+
+  # Direct-P2P handshake, control-frame validation, delta exchange, and query benchmark.
+  p2p_protocol_bench = executable('p2p_protocol_bench',
+    files('p2p_protocol_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_p2p'),
+      dependency('yams_core'),
+      dependency('threads'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_p2p_protocol', p2p_protocol_bench)
+
+  # Clean-room Slice 5 benchmark: MemorySyncLoop publish/sync, delta export/apply,
+  # erase outbox, cold bootstrap, and runtime-trust verification.
+  memory_sync_core_bench = executable('memory_sync_core_bench',
+    files('memory_sync_core_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_storage_engine'),
+      dependency('yams_crypto'),
+      dependency('yams_memory_sync'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_memory_sync_core', memory_sync_core_bench)
+
+  # Clean-room Slice 6 benchmark: DaemonClientPool concurrency, shared lease, lifecycle & heuristics.
+  cli_pool_dispatch_bench = executable('cli_pool_dispatch_bench',
+    files('cli_pool_dispatch_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_cli'),
+      dependency('yams_daemon_client'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_cli_pool_dispatch', cli_pool_dispatch_bench)
+
+  # Clean-room Slice 8B benchmark: MCP ToolRegistry, ToolWrapper, and DTO JSON codecs.
+  mcp_tool_registry_bench = executable('mcp_tool_registry_bench',
+    files('mcp_tool_registry_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('boost'),
+      dependency('yams_mcp'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_mcp_tool_registry', mcp_tool_registry_bench)
+  # TuneAdvisor benchmark: production compatibility-env snapshot & hot-path knob reads (no YAMS_TESTING).
+  tune_advisor_bench = executable('tune_advisor_bench',
+    files('tune_advisor_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('yams_tune_advisor'),
+      dependency('yams_config'),
+      dependency('yams_core'),
+    ],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_tune_advisor', tune_advisor_bench)
+
+  # Config core & ConfigResolver benchmark: TOML caching, runtime paths, and policy resolution.
+  config_core_bench = executable('config_core_bench',
+    files('config_core_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('yams_daemon'),
+      dependency('yams_config'),
+      dependency('yams_core'),
+    ],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_config_core', config_core_bench)
+
+  daemon_metrics_status_bench = executable('daemon_metrics_status_bench',
+    files('daemon_metrics_status_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_daemon'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_daemon_metrics_status', daemon_metrics_status_bench)
+
+  repair_governed_scan_bench = executable('repair_governed_scan_bench',
+    files('repair_governed_scan_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_daemon'),
+      dependency('yams_storage_engine'),
+      dependency('yams_metadata'),
+      dependency('yams_api'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_repair_governed_scan', repair_governed_scan_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif

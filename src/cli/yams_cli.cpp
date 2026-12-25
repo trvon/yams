@@ -1,6 +1,5 @@
 #include <spdlog/spdlog.h>
 #include <array>
-#include <future>
 #include <iostream>
 #include <map>
 #include <set>
@@ -22,6 +21,7 @@
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/components/ConfigResolver.h>
+#include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/daemon.h>
 #include <yams/daemon/resource/abi_model_provider_adapter.h>
 #include <yams/daemon/resource/abi_plugin_loader.h>
@@ -41,10 +41,6 @@
 #include <yams/version.hpp>
 // Error hints for actionable error messages
 #include <yams/cli/error_hints.h>
-// Generated version header (builddir/version_generated.h via generated_inc)
-#if __has_include(<version_generated.h>)
-#include <version_generated.h>
-#endif
 
 namespace fs = std::filesystem;
 
@@ -99,10 +95,6 @@ namespace fs = std::filesystem;
 #include <string>
 #include <string_view>
 #include <vector>
-// Async runner for deferred command execution
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
 
 namespace yams::cli {
 // NOTE: KG store is now managed as an instance member on YamsCLI (kgStore_)
@@ -187,6 +179,18 @@ std::filesystem::path YamsCLI::resolveConfiguredDaemonSocketPath() {
     return yams::daemon::DaemonClient::resolveSocketPathConfigFirst();
 }
 
+void YamsCLI::loadTuningSettings() {
+    daemon::TuneAdvisor::refreshCompatibilityEnvironmentSnapshot();
+    const auto configPath = config::get_config_path();
+    std::error_code ec;
+    if (!std::filesystem::exists(configPath, ec)) {
+        return;
+    }
+    if (auto parsed = config::ConfigMigrator{}.parseTomlConfig(configPath)) {
+        daemon::ConfigResolver::applyRuntimeTuning(parsed.value(), {});
+    }
+}
+
 std::filesystem::path YamsCLI::resolveConfiguredDaemonPidFilePath() {
     auto pidPath = yams::config::resolve_pid_file_from_config();
     if (!pidPath.empty()) {
@@ -211,27 +215,7 @@ YamsCLI::YamsCLI(boost::asio::any_io_executor executor) : executor_(std::move(ex
     // A later token that happens to name a command is an argument to the selected
     // command, not a second top-level invocation (`yams grep completion`).
     app_->require_subcommand(0, 1);
-    // Prefer generated effective version if present; otherwise fallback to existing macros.
-#if __has_include(<version_generated.h>)
-    {
-        yams::VersionInfo ver{};
-        std::string long_version = std::string(ver.effective_version);
-        // Show commit hash if available (for dev builds)
-        std::string commit = ver.git_commit ? std::string(ver.git_commit) : "";
-        if (!commit.empty()) {
-            long_version += " (commit: " + commit + ")";
-        } else if (std::string(ver.git_describe).size()) {
-            // Fallback to git describe if commit not available
-            long_version += " (" + std::string(ver.git_describe) + ")";
-        }
-        long_version += " built:" + std::string(ver.build_timestamp);
-        app_->set_version_flag("--version", long_version);
-    }
-#elif defined(YAMS_VERSION_LONG_STRING)
-    app_->set_version_flag("--version", YAMS_VERSION_LONG_STRING);
-#else
-    app_->set_version_flag("--version", YAMS_VERSION_STRING);
-#endif
+    app_->set_version_flag("--version", yams::version::cli_version_string());
 
     // Global options use the shared runtime-path snapshot. If aliases conflict, keep a harmless
     // display default here; applyParsedDataDirPrecedence() reports the conflict after CLI parsing,
@@ -677,30 +661,12 @@ int YamsCLI::runPendingCommand() {
         return 0;
     }
 
-    std::promise<Result<void>> prom;
-    auto fut = prom.get_future();
     const auto execStart = std::chrono::steady_clock::now();
-    boost::asio::co_spawn(
-        executor_,
-        [this, &prom]() -> boost::asio::awaitable<void> {
-            auto r = co_await pendingCommand_->executeAsync();
-            prom.set_value(std::move(r));
-            co_return;
-        },
-        boost::asio::detached);
-
-    auto status = fut.wait_for(std::chrono::minutes(10));
-    if (status != std::future_status::ready) {
-        cli_perf_trace("cli.command_wait.timeout",
-                       std::chrono::duration_cast<std::chrono::microseconds>(
-                           std::chrono::steady_clock::now() - execStart));
-        spdlog::error("Command timed out");
-        std::cerr << formatErrorWithHint(ErrorCode::Timeout, "Command timed out") << "\n";
-        return 1;
-    }
-
-    auto result = fut.get();
-    cli_perf_trace("cli.command_wait.complete",
+    auto result = yams::daemon::detail::awaitResultSyncDrained<void>(
+        executor_, [this] { return pendingCommand_->executeAsync(); }, std::chrono::minutes(10),
+        "Command");
+    cli_perf_trace(result || result.error().code != ErrorCode::Timeout ? "cli.command_wait.complete"
+                                                                       : "cli.command_wait.timeout",
                    std::chrono::duration_cast<std::chrono::microseconds>(
                        std::chrono::steady_clock::now() - execStart));
     if (!result) {

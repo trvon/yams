@@ -91,6 +91,13 @@ public:
                                                 std::vector<std::uint8_t> frame,
                                                 ConnectionFsm* fsm = nullptr);
 
+    // Enqueue the connection's last frame. It is written next; drain() then latches
+    // connection_closing, drops everything still queued and returns, so the caller is not
+    // kept writing for requests that are still streaming.
+    [[nodiscard]] Result<bool> enqueue_final(std::uint64_t request_id,
+                                             std::vector<std::uint8_t> frame,
+                                             ConnectionFsm* fsm = nullptr);
+
     // Drain queued frames round-robin until the queues empty or a write fails /
     // times out; on failure the connection_closing flag is latched, all queued
     // state is dropped, and every queued byte is flushed from fsm. Must run on
@@ -104,7 +111,11 @@ private:
     struct PriorityFrameItem {
         std::uint64_t request_id{0};
         std::vector<std::uint8_t> data;
+        bool final{false};
     };
+
+    // Requires rr_mutex_. Returns should_start.
+    bool push_priority_locked(PriorityFrameItem item, ConnectionFsm* fsm);
 
     void drop_all_queued(ConnectionFsm* fsm, std::size_t extra_unflushed = 0);
 

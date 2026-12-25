@@ -7,6 +7,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <string_view>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
@@ -23,6 +24,15 @@
 #include <yams/daemon/ipc/ipc_protocol.h>
 
 namespace yams::cli {
+
+namespace {
+
+// Outside foreground mode the daemon only queues embedding work, and says so in the message.
+bool onlyQueued(std::string_view operation, std::string_view message) {
+    return operation == "embeddings" && message.starts_with("Queued ");
+}
+
+} // namespace
 
 class RepairCommand : public ICommand {
 public:
@@ -247,7 +257,9 @@ public:
             // Phase-based rendering
             if (ev.phase == "completed") {
                 progressState->liveLine.finish();
-                if (ev.succeeded > 0 || ev.failed > 0) {
+                if (onlyQueued(ev.operation, ev.message)) {
+                    std::cout << "    " << ui::status_info(ev.message) << "\n";
+                } else if (ev.succeeded > 0 || ev.failed > 0) {
                     std::cout << "    " << ui::status_ok("Done") << "  processed=" << ev.processed
                               << " ok=" << ev.succeeded << " failed=" << ev.failed;
                     if (ev.skipped > 0)
@@ -410,7 +422,8 @@ public:
                 std::vector<ui::Row> rows;
                 rows.push_back({op.operation, "", ""});
                 rows.push_back({"  Processed", std::to_string(op.processed), ""});
-                rows.push_back({"  Succeeded", std::to_string(op.succeeded), ""});
+                rows.push_back({onlyQueued(op.operation, op.message) ? "  Queued" : "  Succeeded",
+                                std::to_string(op.succeeded), ""});
                 if (op.failed > 0)
                     rows.push_back(
                         {"  Failed", ui::colorize(std::to_string(op.failed), ui::Ansi::RED), ""});

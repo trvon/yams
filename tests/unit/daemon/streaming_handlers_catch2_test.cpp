@@ -232,3 +232,56 @@ TEST_CASE("SuccessHandler onChunkReceived logic", "[daemon][streaming][unit]") {
         REQUIRE(handler->hasError() == true);
     }
 }
+
+TEST_CASE("StreamingList/Search/Grep handlers uniformly map StatusResponse to InvalidState",
+          "[daemon][streaming][status-not-ready]") {
+    StatusResponse notReady{};
+    notReady.ready = false;
+    notReady.overallStatus = "initializing";
+    Response statusFrame{notReady};
+
+    SECTION("StreamingSearchHandler maps StatusResponse on header and chunk") {
+        DaemonClient::StreamingSearchHandler hHeader;
+        hHeader.onHeaderReceived(statusFrame);
+        auto resHeader = hHeader.getResults();
+        REQUIRE_FALSE(resHeader.has_value());
+        CHECK(resHeader.error().code == ErrorCode::InvalidState);
+
+        DaemonClient::StreamingSearchHandler hChunk;
+        hChunk.onHeaderReceived(Response{SearchResponse{}});
+        CHECK_FALSE(hChunk.onChunkReceived(statusFrame, false));
+        auto resChunk = hChunk.getResults();
+        REQUIRE_FALSE(resChunk.has_value());
+        CHECK(resChunk.error().code == ErrorCode::InvalidState);
+    }
+
+    SECTION("StreamingGrepHandler maps StatusResponse on header and chunk") {
+        DaemonClient::StreamingGrepHandler hHeader;
+        hHeader.onHeaderReceived(statusFrame);
+        auto resHeader = hHeader.getResults();
+        REQUIRE_FALSE(resHeader.has_value());
+        CHECK(resHeader.error().code == ErrorCode::InvalidState);
+
+        DaemonClient::StreamingGrepHandler hChunk;
+        hChunk.onHeaderReceived(Response{GrepResponse{}});
+        CHECK_FALSE(hChunk.onChunkReceived(statusFrame, false));
+        auto resChunk = hChunk.getResults();
+        REQUIRE_FALSE(resChunk.has_value());
+        CHECK(resChunk.error().code == ErrorCode::InvalidState);
+    }
+
+    SECTION("StreamingListHandler maps StatusResponse on header and chunk") {
+        DaemonClient::StreamingListHandler hHeader;
+        hHeader.onHeaderReceived(statusFrame);
+        auto resHeader = hHeader.getResults();
+        REQUIRE_FALSE(resHeader.has_value());
+        CHECK(resHeader.error().code == ErrorCode::InvalidState);
+
+        DaemonClient::StreamingListHandler hChunk;
+        hChunk.onHeaderReceived(Response{ListResponse{}});
+        CHECK_FALSE(hChunk.onChunkReceived(statusFrame, false));
+        auto resChunk = hChunk.getResults();
+        REQUIRE_FALSE(resChunk.has_value());
+        CHECK(resChunk.error().code == ErrorCode::InvalidState);
+    }
+}

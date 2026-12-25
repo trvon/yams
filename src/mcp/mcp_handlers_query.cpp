@@ -120,9 +120,6 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
     dreq.afterContext = req.afterContext;
     dreq.context = req.context;
 
-    // Send early progress notification
-    sendProgress("search", 0.0, "search started");
-
     // If keyword search was explicitly requested, skip vector scoring entirely
     if (dreq.searchType == "keyword") {
         dreq.similarity = 0.0; // disable vector path
@@ -187,7 +184,6 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
                 }
                 partial["params"] = std::move(params);
                 sendResponse(partial);
-                sendProgress("search", 25.0, "keyword candidates ready");
             }
         }
     }
@@ -420,7 +416,6 @@ MCPServer::handleSearchDocuments(const MCPSearchRequest& req) {
             }
         }
     }
-    sendProgress("search", 100.0, "done");
     co_return out;
 }
 

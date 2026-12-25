@@ -407,6 +407,26 @@ public:
     std::string pin;
 };
 
+Result<std::string> computeSpkiPinFromPublicKeyPem(std::string_view publicKeyPem) {
+    if (publicKeyPem.empty()) {
+        return Error{ErrorCode::InvalidData, "peer Ed25519 public key PEM is invalid"};
+    }
+    auto* bio = BIO_new_mem_buf(publicKeyPem.data(), static_cast<int>(publicKeyPem.size()));
+    if (bio == nullptr) {
+        return Error{ErrorCode::InternalError, "failed to allocate OpenSSL BIO"};
+    }
+    std::unique_ptr<BIO, decltype(&BIO_free)> bioGuard(bio, BIO_free);
+    EVP_PKEY* raw = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);
+    if (raw == nullptr) {
+        return Error{ErrorCode::InvalidData, "peer Ed25519 public key PEM is invalid"};
+    }
+    Pkey key(raw, PkeyDeleter{});
+    if (EVP_PKEY_base_id(key.get()) != EVP_PKEY_ED25519) {
+        return Error{ErrorCode::InvalidData, "peer Ed25519 public key PEM is invalid"};
+    }
+    return computeSpkiPin(key.get());
+}
+
 Result<TlsIdentity> TlsIdentity::fromPrivateKeyPem(std::string nodeId, std::string privateKeyPem) {
     if (nodeId.empty() || nodeId.size() > 255 || nodeId.find('\0') != std::string::npos) {
         return Error{ErrorCode::InvalidArgument,
@@ -1214,6 +1234,13 @@ void P2pListener::allowPeerPin(std::string spkiPin) {
                   spkiPin) == impl_->options.allowedPeerPins.end()) {
         impl_->options.allowedPeerPins.push_back(std::move(spkiPin));
     }
+}
+void P2pListener::disallowPeerPin(std::string_view spkiPin) {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(impl_->allowedPinsMutex);
+    std::erase(impl_->options.allowedPeerPins, spkiPin);
 }
 void P2pListener::setHandler(SessionHandler handler) {
     if (impl_) {

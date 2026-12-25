@@ -80,10 +80,10 @@ std::string ConfigResolver::resolveEmbeddingBackend(const std::string& defaultVa
     }
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath = resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
+        const auto cfgPath = resolveDefaultConfigPath();
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             auto it = kv.find("embeddings.backend");
             if (it != kv.end() && !it->second.empty()) {
                 return normalizeEmbeddingBackend(it->second);
@@ -100,10 +100,10 @@ ConfigResolver::SimeonEncoderPolicy ConfigResolver::resolveSimeonEncoderPolicy()
     SimeonEncoderPolicy policy;
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath = resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
+        const auto cfgPath = resolveDefaultConfigPath();
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             if (auto it = kv.find("embeddings.simeon.encoder_profile");
                 it != kv.end() && !it->second.empty())
                 policy.encoderProfile = it->second;
@@ -155,10 +155,10 @@ ConfigResolver::SimeonBm25Policy ConfigResolver::resolveSimeonBm25Policy() {
     SimeonBm25Policy policy;
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath = resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
+        const auto cfgPath = resolveDefaultConfigPath();
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             if (auto it = kv.find("embeddings.simeon.bm25.enabled"); it != kv.end())
                 policy.enabled = parseTomlBool(it->second);
             if (auto it = kv.find("embeddings.simeon.bm25.variant");

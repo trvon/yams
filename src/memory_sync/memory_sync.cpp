@@ -30,6 +30,35 @@ namespace {
 constexpr std::chrono::seconds kSweepBackoffBase{5};
 constexpr std::chrono::seconds kSweepBackoffCap{600};
 
+std::span<const std::byte> asBytes(std::string_view text) noexcept {
+    return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
+}
+
+std::string_view asText(std::span<const std::byte> bytes) noexcept {
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::string hashText(std::string_view text) {
+    return MemorySyncLoop::hashContent(asBytes(text));
+}
+
+Result<std::map<NodeId, WriterHistoryCommitment>>
+parseCommitmentsJson(const nlohmann::json& entries, std::size_t maxEntries,
+                     std::string_view errorMessage) {
+    std::map<NodeId, WriterHistoryCommitment> commitments;
+    for (const auto& entry : entries) {
+        const auto writer = entry.at("writer_id").get<std::string>();
+        WriterHistoryCommitment commitment{.counter = entry.at("counter").get<std::uint64_t>(),
+                                           .digest = entry.at("digest").get<std::string>()};
+        if (writer.empty() || commitment.counter == 0 || !isSha256Digest(commitment.digest) ||
+            commitments.size() >= maxEntries ||
+            !commitments.emplace(writer, std::move(commitment)).second) {
+            return Error{ErrorCode::InvalidData, std::string(errorMessage)};
+        }
+    }
+    return commitments;
+}
+
 /// Order a multi-writer delta batch causally via Kahn's topological sort over
 /// version-vector dependencies, tie-breaking deterministically by
 /// `(origin, vv[origin], originalIndex)`. Any cycle members (impossible in valid
@@ -285,20 +314,10 @@ void MemorySyncLoop::WriteCountingBackend::unaccountKeys(
     }
 }
 
-void MemorySyncLoop::WriteCountingBackend::invalidateIncompleteListings(std::string_view key) {
+void MemorySyncLoop::WriteCountingBackend::invalidatePrefixListings(std::string_view key,
+                                                                    bool complete) {
     for (auto it = prefixListings_.begin(); it != prefixListings_.end();) {
-        if (!it->second.complete && key.starts_with(it->first)) {
-            unaccountKeys(it->second.keys);
-            it = prefixListings_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-void MemorySyncLoop::WriteCountingBackend::invalidateCompleteListings(std::string_view key) {
-    for (auto it = prefixListings_.begin(); it != prefixListings_.end();) {
-        if (it->second.complete && key.starts_with(it->first)) {
+        if (it->second.complete == complete && key.starts_with(it->first)) {
             unaccountKeys(it->second.keys);
             it = prefixListings_.erase(it);
         } else {
@@ -357,7 +376,7 @@ void MemorySyncLoop::WriteCountingBackend::beforeMutation(std::string_view key) 
     if (filesystemSnapshotEligible()) {
         // A partial traversal cannot be certified across any matching mutation, including a
         // failed call whose backend may have applied a partial side effect.
-        invalidateIncompleteListings(key);
+        invalidatePrefixListings(key, /*complete=*/false);
     }
 }
 
@@ -369,7 +388,7 @@ void MemorySyncLoop::WriteCountingBackend::finishStore(std::string_view key, boo
         if (success) {
             updateCompleteListingsAfterStore(key);
         } else {
-            invalidateCompleteListings(key);
+            invalidatePrefixListings(key, /*complete=*/true);
         }
     } catch (...) {
         // This optimization must not turn a committed store into a publication failure
@@ -388,7 +407,7 @@ void MemorySyncLoop::WriteCountingBackend::finishRemove(std::string_view key, bo
             std::erase_if(declinedSnapshots_,
                           [&](const std::string& prefix) { return key.starts_with(prefix); });
         } else {
-            invalidateCompleteListings(key);
+            invalidatePrefixListings(key, /*complete=*/true);
         }
     } catch (...) {
         clearListingCaches();
@@ -712,16 +731,51 @@ bool verifyRecordWithRuntimeTrust(const RuntimeTrustStore& trust,
     if (!peer) {
         return false;
     }
-    WriterAuthConfig cfg;
-    cfg.required = false;
-    cfg.trustedKeys.push_back(TrustedWriterKey{
-        .writerId = peer->nodeId,
-        .keyId = record.signingKeyId,
-        .publicKeyPem = peer->publicKeyPem,
-        .revoked = false,
-    });
-    auto verifier = WriterAuthenticator::create(std::move(cfg), corpusId, corpusEpoch);
-    return verifier.has_value() && verifier.value()->verify(record);
+    try {
+        constexpr std::size_t kMaxCachedRuntimeVerifiers = 256;
+        static std::mutex cacheMu;
+        static std::unordered_map<std::string, std::shared_ptr<const WriterAuthenticator>> cache;
+
+        std::string cacheKey;
+        cacheKey.reserve(corpusId.size() + peer->nodeId.size() + record.signingKeyId.size() +
+                         peer->publicKeyPem.size() + 32);
+        cacheKey.append(corpusId).push_back('\0');
+        cacheKey.append(std::to_string(corpusEpoch)).push_back('\0');
+        cacheKey.append(peer->nodeId).push_back('\0');
+        cacheKey.append(record.signingKeyId).push_back('\0');
+        cacheKey.append(peer->publicKeyPem);
+
+        std::shared_ptr<const WriterAuthenticator> verifier;
+        {
+            std::lock_guard lock(cacheMu);
+            if (auto it = cache.find(cacheKey); it != cache.end()) {
+                verifier = it->second;
+            }
+        }
+        if (!verifier) {
+            WriterAuthConfig cfg;
+            cfg.required = false;
+            cfg.trustedKeys.push_back(TrustedWriterKey{
+                .writerId = peer->nodeId,
+                .keyId = record.signingKeyId,
+                .publicKeyPem = peer->publicKeyPem,
+                .revoked = false,
+            });
+            auto created = WriterAuthenticator::create(std::move(cfg), corpusId, corpusEpoch);
+            if (!created) {
+                return false;
+            }
+            verifier = std::move(created.value());
+            std::lock_guard lock(cacheMu);
+            if (cache.size() >= kMaxCachedRuntimeVerifiers) {
+                cache.clear();
+            }
+            cache.emplace(std::move(cacheKey), verifier);
+        }
+        return verifier->verify(record);
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace
@@ -1135,20 +1189,8 @@ Result<void> MemorySyncLoop::publishStagedErase(std::string_view logicalKey,
             return Error{ErrorCode::Unauthorized,
                          "erase intent lost its signed readiness authorization"};
         }
-        auto prepared = prepareEraseRecord(intent.logicalKey, intent.tombstonePayload);
-        if (!prepared) {
+        if (auto prepared = prepareEraseIntent(intent); !prepared) {
             return prepared.error();
-        }
-        intent.ready = true;
-        intent.record = std::move(prepared.value());
-        intent.recordHash = hashContent(serialize(*intent.record));
-        auto commitment = preparedEraseCommitment(*intent.record, intent.recordHash);
-        if (!commitment) {
-            return commitment.error();
-        }
-        intent.preparedCommitment = std::move(commitment.value());
-        if (auto stored = storeEraseIntent(intent); !stored) {
-            return stored.error();
         }
     } else if (auto reconciled = reconcileBeforeWrite(true); !reconciled) {
         return reconciled.error();
@@ -1228,18 +1270,41 @@ Result<std::size_t> MemorySyncLoop::replayReadyErases() {
     return static_cast<std::size_t>(ready);
 }
 
+bool MemorySyncLoop::requiresRecordAuth(const MemoryIndexRecord& record) const noexcept {
+    return record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion ||
+           (writerAuth_ && writerAuth_->required()) || runtimeTrust_ != nullptr;
+}
+
+bool MemorySyncLoop::verifyRecordSignature(const MemoryIndexRecord& record) const noexcept {
+    return (writerAuth_ && writerAuth_->verify(record)) ||
+           (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
+                                                          corpusEpoch_, record));
+}
+
 bool MemorySyncLoop::verifiedEnvelope(const std::string& envelopeHash,
                                       const MemoryIndexRecord& record) {
     if (verifiedEnvelopes_.find(envelopeHash) != verifiedEnvelopes_.end()) {
         return true;
     }
     ++fixedLayoutVerifyAttempts_; // counts real verifications, not lookups
+    const bool staticVerified = writerAuth_ && writerAuth_->verify(record);
     const bool verified =
-        (writerAuth_ && writerAuth_->verify(record)) ||
+        staticVerified ||
         (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
                                                        corpusEpoch_, record));
     if (!verified) {
         return false;
+    }
+    if (staticVerified && runtimeTrustHolder_ && limits_.maxVerifiedEnvelopes > 0) {
+        try {
+            std::lock_guard lock(runtimeTrustHolder_->mutex);
+            if (runtimeTrustHolder_->verifiedStaticAuthDigests.size() >=
+                limits_.maxVerifiedEnvelopes) {
+                runtimeTrustHolder_->verifiedStaticAuthDigests.clear();
+            }
+            runtimeTrustHolder_->verifiedStaticAuthDigests.insert(envelopeHash);
+        } catch (...) {
+        }
     }
     try {
         if (verifiedEnvelopes_.size() >= limits_.maxVerifiedEnvelopes) {
@@ -1362,7 +1427,8 @@ void MemorySyncLoop::testingSetScratchAllocationObserver(std::function<void()> o
 
 Result<std::shared_ptr<MemorySyncLoop::SweepStore>> MemorySyncLoop::makeSweepStore() {
     auto verifier = [auth = writerAuth_, trustHolder = runtimeTrustHolder_, corpus = corpusId_,
-                     epoch = corpusEpoch_](const MemoryIndexRecord& record) {
+                     epoch = corpusEpoch_, maxVerified = limits_.maxVerifiedEnvelopes](
+                        const MemoryIndexRecord& record, std::string_view encoded) {
         if (!record.hasValidIdentity(corpus, epoch, record.logicalKey)) {
             return false;
         }
@@ -1375,8 +1441,31 @@ Result<std::shared_ptr<MemorySyncLoop::SweepStore>> MemorySyncLoop::makeSweepSto
         if (!(signedRecord || (auth && auth->required()) || trust != nullptr)) {
             return true;
         }
-        return (auth && auth->verify(record)) ||
-               (trust && verifyRecordWithRuntimeTrust(*trust, auth, corpus, epoch, record));
+        if (auth) {
+            // Keyed by SHA-256 of the exact serialized row bytes read from SweepStore: any
+            // 1-bit disk tamper misses the memo and falls through to full Ed25519 verify.
+            const auto rowDigest = hashText(encoded);
+            if (trustHolder && maxVerified > 0) {
+                std::lock_guard<std::mutex> lock(trustHolder->mutex);
+                if (trustHolder->verifiedStaticAuthDigests.contains(rowDigest)) {
+                    return true;
+                }
+            }
+            if (auth->verify(record)) {
+                if (trustHolder && maxVerified > 0) {
+                    try {
+                        std::lock_guard<std::mutex> lock(trustHolder->mutex);
+                        if (trustHolder->verifiedStaticAuthDigests.size() >= maxVerified) {
+                            trustHolder->verifiedStaticAuthDigests.clear();
+                        }
+                        trustHolder->verifiedStaticAuthDigests.insert(rowDigest);
+                    } catch (...) {
+                    }
+                }
+                return true;
+            }
+        }
+        return trust && verifyRecordWithRuntimeTrust(*trust, auth, corpus, epoch, record);
     };
     const auto rowBytes = std::max<std::size_t>(
         4096,
@@ -1511,6 +1600,31 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
             }
         }
 
+        auto checkIdentityAndRuntimeTrust = [&](const MemoryIndexRecord& rec) -> bool {
+            if (!rec.hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
+                quarantine(key,
+                           "record identity does not match configured corpus or causal origin");
+                return false;
+            }
+            if (runtimeTrust_) {
+                const auto trustDecision =
+                    runtimeTrust_->authorizeRecord(rec.origin, rec.vv.get(rec.origin));
+                if (trustDecision == TrustDecision::ReaderWriteRejected) {
+                    return false;
+                }
+                if (trustDecision == TrustDecision::Revoked) {
+                    quarantine(key, "writer is revoked after counter");
+                    return false;
+                }
+                if (trustDecision == TrustDecision::Unauthorized &&
+                    !(writerAuth_ && writerAuth_->verify(rec))) {
+                    quarantine(key, "writer is not authorized");
+                    return false;
+                }
+            }
+            return true;
+        };
+
         if (!cacheHit) {
             if (auto ready = beforeRemoteWork(); !ready) {
                 return ready.error();
@@ -1541,7 +1655,7 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
             }
             envelopeBytes = fetched.value().size();
             if (record.value().schemaVersion < kMemoryIndexSchemaVersion) {
-                if (!allowLegacyUnbound_ || (writerAuth_ && writerAuth_->required())) {
+                if (!allowLegacyUnbound_ || authenticationRequired) {
                     quarantine(key, "legacy envelope lacks authenticated corpus binding");
                     continue;
                 }
@@ -1573,31 +1687,11 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
                     }
                 }
             }
-            if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
-                quarantine(key,
-                           "record identity does not match configured corpus or causal origin");
+            if (!checkIdentityAndRuntimeTrust(record.value())) {
                 continue;
             }
-            if (runtimeTrust_) {
-                const auto trustDecision = runtimeTrust_->authorizeRecord(
-                    record.value().origin, record.value().vv.get(record.value().origin));
-                if (trustDecision == TrustDecision::ReaderWriteRejected) {
-                    continue;
-                }
-                if (trustDecision == TrustDecision::Revoked) {
-                    quarantine(key, "writer is revoked after counter");
-                    continue;
-                }
-                if (trustDecision == TrustDecision::Unauthorized &&
-                    !(writerAuth_ && writerAuth_->verify(record.value()))) {
-                    quarantine(key, "writer is not authorized");
-                    continue;
-                }
-            }
-            const bool authenticatedSchema =
-                record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-            if ((authenticatedSchema || authenticationRequired || runtimeTrust_ != nullptr) &&
-                !verifiedEnvelope(envelopeHash, record.value())) {
+            const bool needsAuth = requiresRecordAuth(record.value());
+            if (needsAuth && !verifiedEnvelope(envelopeHash, record.value())) {
                 recordAuthFailure();
                 quarantine(key, "writer authentication failed");
                 continue;
@@ -1605,8 +1699,7 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
             // Memoize verified non-legacy envelopes so subsequent sync cycles skip retrieve().
             if (candidateRecordHash == expectedRecordHash &&
                 record.value().schemaVersion >= kMemoryIndexSchemaVersion) {
-                if (!authenticatedSchema && !authenticationRequired && runtimeTrust_ == nullptr &&
-                    limits_.maxVerifiedEnvelopes > 0) {
+                if (!needsAuth && limits_.maxVerifiedEnvelopes > 0) {
                     try {
                         if (verifiedEnvelopes_.size() >= limits_.maxVerifiedEnvelopes) {
                             verifiedEnvelopes_.clear();
@@ -1620,28 +1713,8 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
                     storeCachedEnvelope(expectedRecordHash, record.value(), envelopeBytes);
                 }
             }
-        } else {
-            if (!record.value().hasValidCausalIdentity(corpusId_, corpusEpoch_)) {
-                quarantine(key,
-                           "record identity does not match configured corpus or causal origin");
-                continue;
-            }
-            if (runtimeTrust_) {
-                const auto trustDecision = runtimeTrust_->authorizeRecord(
-                    record.value().origin, record.value().vv.get(record.value().origin));
-                if (trustDecision == TrustDecision::ReaderWriteRejected) {
-                    continue;
-                }
-                if (trustDecision == TrustDecision::Revoked) {
-                    quarantine(key, "writer is revoked after counter");
-                    continue;
-                }
-                if (trustDecision == TrustDecision::Unauthorized &&
-                    !(writerAuth_ && writerAuth_->verify(record.value()))) {
-                    quarantine(key, "writer is not authorized");
-                    continue;
-                }
-            }
+        } else if (!checkIdentityAndRuntimeTrust(record.value())) {
+            continue;
         }
 
         // Charge every causally valid observation BEFORE retaining identities, including
@@ -1801,37 +1874,32 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
     const auto previousMerged = merged_;
     auto merged = merged_;
     auto nextVersion = version_;
-    if (auto selected = visitCandidates([&](const ScanCandidate& candidate,
-                                            bool forked) -> Result<void> {
-            if (auto ready = beforeRemoteWork(); !ready) {
-                return ready.error();
-            }
-            if (writerQuarantined(candidate.record.origin)) {
-                quarantine(candidate.indexKey, "writer is durably quarantined");
-                return {};
-            }
-            if (forked) {
-                quarantine(candidate.indexKey, "duplicate writer operation fork");
-                return {};
-            }
-            nextVersion.merge(candidate.record.vv);
-            const auto it = merged.find(candidate.logicalKey);
-            if (it == merged.end()) {
-                if (merged.size() >= limits_.maxMergedKeys) {
-                    if (sweepStore_) {
-                        sweepBoundExhausted_ = true;
-                        return Error{ErrorCode::ResourceExhausted,
-                                     "memory sync exclusive recovery live-key budget exhausted"};
-                    }
-                    quarantine(candidate.indexKey, "merged key limit reached");
+    if (auto selected =
+            visitCandidates([&](const ScanCandidate& candidate, bool forked) -> Result<void> {
+                if (auto ready = beforeRemoteWork(); !ready) {
+                    return ready.error();
+                }
+                if (writerQuarantined(candidate.record.origin)) {
+                    quarantine(candidate.indexKey, "writer is durably quarantined");
                     return {};
                 }
-                merged[candidate.logicalKey] = candidate.record;
-            } else if (resolveLww(candidate.record, it->second) == LwwDecision::First) {
-                merged[candidate.logicalKey] = candidate.record;
-            }
-            return {};
-        });
+                if (forked) {
+                    quarantine(candidate.indexKey, "duplicate writer operation fork");
+                    return {};
+                }
+                nextVersion.merge(candidate.record.vv);
+                const auto it = merged.find(candidate.logicalKey);
+                if (it == merged.end()) {
+                    if (merged.size() >= limits_.maxMergedKeys) {
+                        quarantine(candidate.indexKey, "merged key limit reached");
+                        return {};
+                    }
+                    merged[candidate.logicalKey] = candidate.record;
+                } else if (resolveLww(candidate.record, it->second) == LwwDecision::First) {
+                    merged[candidate.logicalKey] = candidate.record;
+                }
+                return {};
+            });
         !selected) {
         return selected.error();
     }
@@ -1877,11 +1945,6 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
         }
         const bool valid = blob && blob.value().size() <= limits_.maxValueBytes &&
                            hashContent(blob.value()) == hash;
-        if (sweepStore_ && valid && projectedCacheBytes > limits_.maxCacheBytes) {
-            sweepBoundExhausted_ = true;
-            return Error{ErrorCode::ResourceExhausted,
-                         "memory sync exclusive recovery value-cache budget exhausted"};
-        }
         if (!valid || projectedCacheBytes > limits_.maxCacheBytes) {
             quarantine("index/" + it->first,
                        !blob ? blob.error().message
@@ -1907,31 +1970,11 @@ Result<std::map<std::string, MemoryIndexRecord>> MemorySyncLoop::syncImpl() {
     version_ = std::move(nextVersion);
     merged_ = std::move(merged);
     for (const auto& [_, record] : merged_) {
-        if (record.isTombstone() && tombstoneGc_.requiredPeers.contains(nodeId_)) {
-            if (auto ready = beforeRemoteWork(); !ready) {
-                return ready.error();
-            }
-            if (auto acknowledged = backend_->store(acknowledgementKey(record.operationId, nodeId_),
-                                                    std::span<const std::byte>{});
-                !acknowledged) {
-                return acknowledged.error();
-            }
+        if (auto ack = acknowledgeTombstoneIfRequired(record); !ack) {
+            return ack.error();
         }
     }
-    std::set<std::string> winningHashes;
-    for (const auto& [_, record] : merged_) {
-        if (!record.isTombstone()) {
-            winningHashes.insert(record.entryHash);
-        }
-    }
-    for (auto it = cachedBlobs_.begin(); it != cachedBlobs_.end();) {
-        if (!winningHashes.contains(it->first)) {
-            cachedBytes_ -= it->second.size();
-            it = cachedBlobs_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    pruneUnreferencedCachedBlobs();
     // Stamp after the scan's own writes (acknowledgements, legacy upgrades) so they do
     // not force another pass over the same store.
     completeScan_ = CompleteScanStamp{countedBackend_->writes(), durableQuarantineGeneration_};
@@ -1947,37 +1990,15 @@ Result<void> MemorySyncLoop::finalizeExclusiveSweep() {
     auto nextVersion = version_;
     // Trusted ingress can land behind an in-flight filesystem cursor. Retain its
     // already-validated winners, but only after this sweep's complete fork decision.
-    if (committedStore_) {
-        std::string retainedCursor;
-        for (;;) {
-            if (auto ready = beforeRemoteWork(); !ready) {
-                return ready.error();
-            }
-            auto page = committedStore_->page("", retainedCursor, limits_.maxIndexObjectsPerSync);
-            if (!page) {
-                return page.error();
-            }
-            if (page.value().empty()) {
-                break;
-            }
-            for (const auto& [key, record] : page.value()) {
-                retainedCursor = key;
+    if (auto retained = forEachCommittedWinner(
+            [&](const std::string&, const MemoryIndexRecord& record) -> Result<void> {
                 if (!writerQuarantined(record.origin)) {
-                    if (auto selected = sweepStore_->select(record); !selected) {
-                        return selected.error();
-                    }
+                    return sweepStore_->select(record);
                 }
-            }
-        }
-    } else {
-        for (const auto& [key, record] : merged_) {
-            (void)key;
-            if (!writerQuarantined(record.origin)) {
-                if (auto selected = sweepStore_->select(record); !selected) {
-                    return selected.error();
-                }
-            }
-        }
+                return {};
+            });
+        !retained) {
+        return retained.error();
     }
     if (auto selected =
             sweepStore_->visit([&](const ScanCandidate& candidate, bool forked) -> Result<void> {
@@ -2017,13 +2038,8 @@ Result<void> MemorySyncLoop::finalizeExclusiveSweep() {
                 return ready.error();
             }
             cursor = key;
-            if (record.isTombstone() && tombstoneGc_.requiredPeers.contains(nodeId_)) {
-                if (auto acknowledged =
-                        backend_->store(acknowledgementKey(record.operationId, nodeId_),
-                                        std::span<const std::byte>{});
-                    !acknowledged) {
-                    return acknowledged.error();
-                }
+            if (auto ack = acknowledgeTombstoneIfRequired(record); !ack) {
+                return ack.error();
             }
             if (resident.size() >= limits_.maxMergedKeys) {
                 continue;
@@ -2133,13 +2149,7 @@ Result<MemoryDeltaBatch> MemorySyncLoop::exportLocalDeltasAfter(const VersionVec
     deltas.reserve(count);
     for (std::size_t offset = 1; offset <= count; ++offset) {
         const auto counter = peerCounter + static_cast<std::uint64_t>(offset);
-        auto entry = loadHistoryEntry(nodeId_, counter);
-        if (!entry && entry.error().code == ErrorCode::NotFound) {
-            if (auto rebuilt = ensureHistoryEntries(nodeId_, durableCounter, true); !rebuilt) {
-                return rebuilt.error();
-            }
-            entry = loadHistoryEntry(nodeId_, counter);
-        }
+        auto entry = loadHistoryEntryWithRebuild(nodeId_, counter, durableCounter);
         if (!entry) {
             return entry.error();
         }
@@ -2216,14 +2226,8 @@ MemorySyncLoop::exportAllDeltasAfter(const VersionVector& peerVersion, std::size
             writer.nextLogicalKey.clear();
             return {};
         }
-        auto entry = loadHistoryEntry(writer.writerId, writer.nextCounter);
-        if (!entry && entry.error().code == ErrorCode::NotFound) {
-            if (auto rebuilt = ensureHistoryEntries(writer.writerId, writer.targetCounter, true);
-                !rebuilt) {
-                return rebuilt.error();
-            }
-            entry = loadHistoryEntry(writer.writerId, writer.nextCounter);
-        }
+        auto entry =
+            loadHistoryEntryWithRebuild(writer.writerId, writer.nextCounter, writer.targetCounter);
         if (!entry) {
             return entry.error();
         }
@@ -2282,14 +2286,10 @@ MemorySyncLoop::exportAllDeltasAfter(const VersionVector& peerVersion, std::size
         auto record = std::move(*selected.nextRecord);
         std::vector<std::byte> payload;
         if (!record.isTombstone()) {
-            auto blob = backend_->retrieve(blobKey(record.entryHash));
+            auto blob = loadVerifiedBlob(record.entryHash, limits_.maxValueBytes,
+                                         "local direct-delta payload failed integrity validation");
             if (!blob) {
                 return blob.error();
-            }
-            if (blob.value().size() > limits_.maxValueBytes ||
-                hashContent(blob.value()) != record.entryHash) {
-                return Error{ErrorCode::HashMismatch,
-                             "local direct-delta payload failed integrity validation"};
             }
             payload = std::move(blob.value());
         }
@@ -2340,14 +2340,20 @@ Result<ColdBootstrapSnapshot> MemorySyncLoop::exportColdBootstrap(const Replicat
         }
         MemoryDelta delta{.logicalKey = logicalKey, .record = record};
         if (!record.isTombstone()) {
-            auto payload = backend_->retrieve(blobKey(record.entryHash));
+            const auto bound = std::min(limits_.maxValueBytes, maxPayloadBytes);
+            auto payload =
+                loadVerifiedBlob(record.entryHash, bound,
+                                 "cold bootstrap payload exceeds bounds or failed integrity",
+                                 ErrorCode::ResourceExhausted,
+                                 "cold bootstrap payload exceeds bounds or failed integrity");
             if (!payload) {
+                if (payload.error().code == ErrorCode::HashMismatch) {
+                    return Error{ErrorCode::ResourceExhausted,
+                                 "cold bootstrap payload exceeds bounds or failed integrity"};
+                }
                 return payload.error();
             }
-            if (payload.value().size() > limits_.maxValueBytes ||
-                payload.value().size() > maxPayloadBytes ||
-                payloadBytes > maxPayloadBytes - payload.value().size() ||
-                hashContent(payload.value()) != record.entryHash) {
+            if (payloadBytes > maxPayloadBytes - payload.value().size()) {
                 return Error{ErrorCode::ResourceExhausted,
                              "cold bootstrap payload exceeds bounds or failed integrity"};
             }
@@ -2361,33 +2367,8 @@ Result<ColdBootstrapSnapshot> MemorySyncLoop::exportColdBootstrap(const Replicat
         snapshot.winners.push_back(std::move(delta));
         return {};
     };
-    if (committedStore_) {
-        const auto view = committedStore_->view();
-        std::string cursor;
-        for (;;) {
-            if (auto ready = beforeRemoteWork(); !ready) {
-                return ready.error();
-            }
-            auto page = view->page("", cursor, limits_.maxIndexObjectsPerSync);
-            if (!page) {
-                return page.error();
-            }
-            if (page.value().empty()) {
-                break;
-            }
-            for (const auto& [key, record] : page.value()) {
-                if (auto added = append(key, record); !added) {
-                    return added.error();
-                }
-                cursor = key;
-            }
-        }
-    } else {
-        for (const auto& [key, record] : merged_) {
-            if (auto added = append(key, record); !added) {
-                return added.error();
-            }
-        }
+    if (auto visited = forEachCommittedWinner(append); !visited) {
+        return visited.error();
     }
     // Never attest to a silently clipped manifest, even if a disk view becomes unreadable.
     if (snapshot.winners.size() != expectedWinners) {
@@ -2938,34 +2919,8 @@ Result<std::size_t> MemorySyncLoop::collectTombstoneGarbage(std::uint64_t now) {
         ++collected;
         return {};
     };
-    if (committedStore_) {
-        const auto view = committedStore_->view();
-        std::string cursor;
-        for (;;) {
-            if (auto ready = beforeRemoteWork(); !ready) {
-                return ready.error();
-            }
-            auto page = view->page("", cursor, limits_.maxIndexObjectsPerSync);
-            if (!page) {
-                return page.error();
-            }
-            if (page.value().empty()) {
-                break;
-            }
-            for (const auto& [key, record] : page.value()) {
-                cursor = key;
-                if (auto result = collect(key, record); !result) {
-                    return result.error();
-                }
-            }
-        }
-    } else {
-        for (auto it = merged_.begin(); it != merged_.end();) {
-            const auto current = it++;
-            if (auto result = collect(current->first, current->second); !result) {
-                return result.error();
-            }
-        }
+    if (auto visited = forEachCommittedWinner(collect); !visited) {
+        return visited.error();
     }
     pruneUnreferencedCachedBlobs();
     return collected;
@@ -3097,6 +3052,81 @@ void MemorySyncLoop::cacheWinner(std::string_view key, const MemoryIndexRecord& 
     cachedBytes_ += payload.size();
 }
 
+template <typename Fn> Result<void> MemorySyncLoop::forEachCommittedWinner(Fn&& fn) const {
+    if (committedStore_) {
+        const auto view = committedStore_->view();
+        std::string cursor;
+        for (;;) {
+            if (auto ready = beforeRemoteWork(); !ready) {
+                return ready.error();
+            }
+            auto page = view->page("", cursor, limits_.maxIndexObjectsPerSync);
+            if (!page) {
+                return page.error();
+            }
+            if (page.value().empty()) {
+                break;
+            }
+            for (const auto& [key, record] : page.value()) {
+                cursor = key;
+                if (auto res = fn(key, record); !res) {
+                    return res.error();
+                }
+            }
+        }
+        return {};
+    }
+    for (auto it = merged_.begin(); it != merged_.end();) {
+        const auto current = it++;
+        if (auto res = fn(current->first, current->second); !res) {
+            return res.error();
+        }
+    }
+    return {};
+}
+
+Result<std::vector<std::byte>>
+MemorySyncLoop::loadVerifiedBlob(std::string_view hash, std::size_t maxBytes,
+                                 std::string_view integrityMessage, ErrorCode sizeErrorCode,
+                                 std::string_view sizeMessage) const {
+    auto blob = backend_->retrieve(blobKey(hash));
+    if (!blob) {
+        return blob.error();
+    }
+    if (blob.value().size() > maxBytes) {
+        return Error{sizeErrorCode,
+                     std::string(sizeMessage.empty() ? integrityMessage : sizeMessage)};
+    }
+    if (hashContent(blob.value()) != hash) {
+        return Error{ErrorCode::HashMismatch, std::string(integrityMessage)};
+    }
+    return blob;
+}
+
+Result<MemorySyncLoop::HistoryEntry>
+MemorySyncLoop::loadHistoryEntryWithRebuild(std::string_view writerId, std::uint64_t counter,
+                                            std::uint64_t rebuildTarget) {
+    auto entry = loadHistoryEntry(writerId, counter);
+    if (!entry && entry.error().code == ErrorCode::NotFound) {
+        if (auto rebuilt = ensureHistoryEntries(writerId, rebuildTarget, true); !rebuilt) {
+            return rebuilt.error();
+        }
+        entry = loadHistoryEntry(writerId, counter);
+    }
+    return entry;
+}
+
+Result<void> MemorySyncLoop::acknowledgeTombstoneIfRequired(const MemoryIndexRecord& record) {
+    if (!record.isTombstone() || !tombstoneGc_.requiredPeers.contains(nodeId_)) {
+        return {};
+    }
+    if (auto ready = beforeRemoteWork(); !ready) {
+        return ready.error();
+    }
+    return backend_->store(acknowledgementKey(record.operationId, nodeId_),
+                           std::span<const std::byte>{});
+}
+
 Result<std::vector<std::byte>> MemorySyncLoop::readCommitted(std::string_view key) {
     if (auto valid = validateLogicalKey(key); !valid) {
         return valid.error();
@@ -3121,17 +3151,12 @@ Result<std::vector<std::byte>> MemorySyncLoop::readCommitted(std::string_view ke
     if (auto ready = beforeRemoteWork(); !ready) {
         return ready.error();
     }
-    auto value = backend_->retrieve(blobKey(record.value().entryHash));
+    auto value = loadVerifiedBlob(
+        record.value().entryHash, std::min(limits_.maxValueBytes, limits_.maxCacheBytes),
+        "committed winning blob digest mismatch", ErrorCode::ResourceExhausted,
+        "winning value exceeds the resident value budget");
     if (!value) {
         return value.error();
-    }
-    if (value.value().size() > limits_.maxValueBytes ||
-        value.value().size() > limits_.maxCacheBytes) {
-        return Error{ErrorCode::ResourceExhausted,
-                     "winning value exceeds the resident value budget"};
-    }
-    if (hashContent(value.value()) != record.value().entryHash) {
-        return Error{ErrorCode::HashMismatch, "committed winning blob digest mismatch"};
     }
     if (committedStore_) {
         cacheWinner(key, record.value(), value.value());
@@ -3178,20 +3203,11 @@ MemorySyncLoop::fetchPinnedPayload(const MemoryIndexRecord& record) const {
         return Error{ErrorCode::ResourceExhausted,
                      "memory sync remote work denied by resource governor"};
     }
-    auto value = backend_->retrieve(blobKey(record.entryHash));
-    if (!value) {
-        return value.error();
-    }
-    if (value.value().size() > limits_.maxValueBytes ||
-        value.value().size() > limits_.maxCacheBytes) {
-        return Error{ErrorCode::ResourceExhausted,
-                     "pinned value exceeds the resident value budget"};
-    }
-    if (hashContent(value.value()) != record.entryHash) {
-        return Error{ErrorCode::HashMismatch, "pinned adapter blob digest mismatch"};
-    }
     // Do not regress current resident metadata when a callback reads an older generation.
-    return value;
+    return loadVerifiedBlob(record.entryHash,
+                            std::min(limits_.maxValueBytes, limits_.maxCacheBytes),
+                            "pinned adapter blob digest mismatch", ErrorCode::ResourceExhausted,
+                            "pinned value exceeds the resident value budget");
 }
 
 Result<void> MemorySyncLoop::validateFrontierCommitments(
@@ -3270,24 +3286,18 @@ std::string MemorySyncLoop::coldBootstrapRoot(const ColdBootstrapSnapshot& snaps
               winner->record.isTombstone() ? std::string{} : hashContent(winner->payload)},
              {"payload_size", winner->payload.size()}});
     }
-    const std::string canonical = nlohmann::json{
-        {"domain", "yams-cold-bootstrap-v1"},
-        {"corpus_id", corpusId_},
-        {"corpus_epoch", corpusEpoch_},
-        {"frontier", snapshot.frontier},
-        {"commitments", std::move(commitmentJson)},
-        {"winners",
-         std::move(winnerJson)}}.dump();
-    return hashContent(std::span<const std::byte>{
-        reinterpret_cast<const std::byte*>(canonical.data()), canonical.size()});
+    return hashText(nlohmann::json{{"domain", "yams-cold-bootstrap-v1"},
+                                   {"corpus_id", corpusId_},
+                                   {"corpus_epoch", corpusEpoch_},
+                                   {"frontier", snapshot.frontier},
+                                   {"commitments", std::move(commitmentJson)},
+                                   {"winners", std::move(winnerJson)}}
+                        .dump());
 }
 
 std::string MemorySyncLoop::coldBootstrapPrefix() const {
-    const std::string scope = corpusId_ + ":" + std::to_string(corpusEpoch_) + ":" + nodeId_;
     return "state/bootstrap/" +
-           hashContent(std::span<const std::byte>{reinterpret_cast<const std::byte*>(scope.data()),
-                                                  scope.size()}) +
-           "/";
+           hashText(corpusId_ + ":" + std::to_string(corpusEpoch_) + ":" + nodeId_) + "/";
 }
 
 std::string MemorySyncLoop::coldBootstrapJournalKey() const {
@@ -3341,52 +3351,31 @@ Result<void> MemorySyncLoop::clearColdBootstrapAfterCommit() {
 
 Result<void> MemorySyncLoop::persistColdBootstrapJournal(const ColdBootstrapSnapshot& snapshot,
                                                          std::string_view witness) {
-    nlohmann::json commitments = nlohmann::json::array();
-    for (const auto& [writer, commitment] : snapshot.commitments) {
-        commitments.push_back({{"writer_id", writer},
-                               {"counter", commitment.counter},
-                               {"digest", commitment.digest}});
-    }
-    auto artifact = nlohmann::json{{"schema_version", 1},
-                                   {"corpus_id", corpusId_},
-                                   {"corpus_epoch", corpusEpoch_},
-                                   {"witness", std::string(witness)},
-                                   {"frontier", snapshot.frontier},
-                                   {"commitments", std::move(commitments)},
-                                   {"record_count", snapshot.winners.size()},
-                                   {"root_digest", snapshot.rootDigest},
-                                   {"witness_key_id", snapshot.witnessSignature.keyId},
-                                   {"witness_algorithm", snapshot.witnessSignature.algorithm},
-                                   {"witness_signature", snapshot.witnessSignature.signature}};
-    if (auto signedArtifact = signControlArtifact(artifact, "cold-bootstrap-journal-v1");
-        !signedArtifact) {
-        return signedArtifact.error();
-    }
-    const auto encoded = artifact.dump();
-    if (encoded.size() > limits_.maxEnvelopeBytes) {
-        return Error{ErrorCode::ResourceExhausted, "cold bootstrap journal exceeds envelope bound"};
-    }
-    return backend_->store(coldBootstrapJournalKey(),
-                           std::span<const std::byte>{
-                               reinterpret_cast<const std::byte*>(encoded.data()), encoded.size()});
+    return storeSignedArtifact(
+        coldBootstrapJournalKey(), "cold-bootstrap-journal-v1",
+        nlohmann::json{{"schema_version", 1},
+                       {"corpus_id", corpusId_},
+                       {"corpus_epoch", corpusEpoch_},
+                       {"witness", std::string(witness)},
+                       {"frontier", snapshot.frontier},
+                       {"commitments", commitmentsJson(snapshot.commitments)},
+                       {"record_count", snapshot.winners.size()},
+                       {"root_digest", snapshot.rootDigest},
+                       {"witness_key_id", snapshot.witnessSignature.keyId},
+                       {"witness_algorithm", snapshot.witnessSignature.algorithm},
+                       {"witness_signature", snapshot.witnessSignature.signature}},
+        limits_.maxEnvelopeBytes, "cold bootstrap journal exceeds envelope bound");
 }
 
 Result<ColdBootstrapSnapshot> MemorySyncLoop::loadColdBootstrapJournal(std::string& witness) {
-    auto encoded = backend_->retrieve(coldBootstrapJournalKey());
-    if (!encoded) {
-        return encoded.error();
-    }
-    if (encoded.value().size() > limits_.maxEnvelopeBytes) {
-        return Error{ErrorCode::InvalidData, "cold bootstrap journal exceeds bound"};
+    auto loaded = loadSignedArtifact(coldBootstrapJournalKey(), "cold-bootstrap-journal-v1",
+                                     /*requireLocalSigner=*/true, limits_.maxEnvelopeBytes,
+                                     "cold bootstrap journal");
+    if (!loaded) {
+        return loaded.error();
     }
     try {
-        const std::string_view text(reinterpret_cast<const char*>(encoded.value().data()),
-                                    encoded.value().size());
-        const auto json = nlohmann::json::parse(text);
-        if (auto authenticated = verifyControlArtifact(json, "cold-bootstrap-journal-v1");
-            !authenticated) {
-            return authenticated.error();
-        }
+        const auto& json = loaded.value();
         if (!json.is_object() || json.at("schema_version").get<std::uint32_t>() != 1 ||
             json.at("corpus_id").get<std::string>() != corpusId_ ||
             json.at("corpus_epoch").get<std::uint64_t>() != corpusEpoch_ ||
@@ -3407,16 +3396,13 @@ Result<ColdBootstrapSnapshot> MemorySyncLoop::loadColdBootstrapJournal(std::stri
             recordCount > limits_.maxMergedKeys) {
             return Error{ErrorCode::InvalidData, "cold bootstrap journal violates bounds"};
         }
-        for (const auto& entry : json.at("commitments")) {
-            const auto writer = entry.at("writer_id").get<std::string>();
-            WriterHistoryCommitment commitment{.counter = entry.at("counter").get<std::uint64_t>(),
-                                               .digest = entry.at("digest").get<std::string>()};
-            if (writer.empty() || commitment.counter == 0 || !isSha256Digest(commitment.digest) ||
-                !snapshot.commitments.emplace(writer, std::move(commitment)).second) {
-                return Error{ErrorCode::InvalidData,
-                             "cold bootstrap journal commitment is invalid"};
-            }
+        auto parsedCommitments =
+            parseCommitmentsJson(json.at("commitments"), std::numeric_limits<std::size_t>::max(),
+                                 "cold bootstrap journal commitment is invalid");
+        if (!parsedCommitments) {
+            return parsedCommitments.error();
         }
+        snapshot.commitments = std::move(parsedCommitments.value());
         snapshot.winners.reserve(recordCount);
         for (std::size_t index = 0; index < recordCount; ++index) {
             auto recordBytes = backend_->retrieve(coldBootstrapEntryKey(index));
@@ -3569,17 +3555,9 @@ MemorySyncLoop::loadWriterRecord(const std::string& key, std::string_view expect
         return Error{ErrorCode::InvalidData,
                      "local direct-delta envelope has invalid causal identity"};
     }
-    const bool authenticated =
-        record.value().schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-    if (authenticated || (writerAuth_ && writerAuth_->required()) || runtimeTrust_) {
-        const bool verified =
-            (writerAuth_ && writerAuth_->verify(record.value())) ||
-            (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
-                                                           corpusEpoch_, record.value()));
-        if (!verified) {
-            return Error{ErrorCode::Unauthorized,
-                         "local direct-delta envelope failed writer authentication"};
-        }
+    if (requiresRecordAuth(record.value()) && !verifyRecordSignature(record.value())) {
+        return Error{ErrorCode::Unauthorized,
+                     "local direct-delta envelope failed writer authentication"};
     }
     return std::optional<MemoryIndexRecord>{std::move(record.value())};
 }
@@ -3599,15 +3577,10 @@ MemorySyncLoop::loadWriterDelta(const std::string& key, std::string_view expecte
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
     if (!record.value()->isTombstone()) {
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-        auto blob = backend_->retrieve(blobKey(record.value()->entryHash));
+        auto blob = loadVerifiedBlob(record.value()->entryHash, limits_.maxValueBytes,
+                                     "local direct-delta payload failed integrity validation");
         if (!blob) {
             return blob.error();
-        }
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
-        if (blob.value().size() > limits_.maxValueBytes ||
-            hashContent(blob.value()) != record.value()->entryHash) {
-            return Error{ErrorCode::HashMismatch,
-                         "local direct-delta payload failed integrity validation"};
         }
         payload = std::move(blob.value());
     }
@@ -3629,16 +3602,9 @@ MemorySyncLoop::validateDirectDelta(const MemoryDelta& delta) {
     if (record.schemaVersion < kMemoryIndexSchemaVersion) {
         return Error{ErrorCode::NotSupported, "direct delta schema is unsupported"};
     }
-    const bool authenticated = record.schemaVersion == kAuthenticatedMemoryIndexSchemaVersion;
-    if (authenticated || (writerAuth_ && writerAuth_->required()) || runtimeTrust_) {
-        const bool verified =
-            (writerAuth_ && writerAuth_->verify(record)) ||
-            (runtimeTrust_ && verifyRecordWithRuntimeTrust(*runtimeTrust_, writerAuth_, corpusId_,
-                                                           corpusEpoch_, record));
-        if (!verified) {
-            recordAuthFailure();
-            return Error{ErrorCode::Unauthorized, "direct delta writer authentication failed"};
-        }
+    if (requiresRecordAuth(record) && !verifyRecordSignature(record)) {
+        recordAuthFailure();
+        return Error{ErrorCode::Unauthorized, "direct delta writer authentication failed"};
     }
     const bool invalidPayload = record.isTombstone()
                                     ? !delta.payload.empty()
@@ -3831,18 +3797,15 @@ std::size_t MemorySyncLoop::maxEraseOutboxBytes() const {
 }
 
 std::string MemorySyncLoop::eraseOutboxPrefix() const {
-    const std::string identity =
-        nlohmann::json::array({"yams-erase-outbox-v1", corpusId_, corpusEpoch_, nodeId_}).dump();
     return "outbox/erase-v1/" +
-           hashContent(std::span<const std::byte>{
-               reinterpret_cast<const std::byte*>(identity.data()), identity.size()}) +
+           hashText(
+               nlohmann::json::array({"yams-erase-outbox-v1", corpusId_, corpusEpoch_, nodeId_})
+                   .dump()) +
            "/";
 }
 
 std::string MemorySyncLoop::eraseOutboxKey(std::string_view logicalKey) const {
-    const std::string key(logicalKey);
-    return eraseOutboxPrefix() + hashContent(std::span<const std::byte>{
-                                     reinterpret_cast<const std::byte*>(key.data()), key.size()});
+    return eraseOutboxPrefix() + hashText(logicalKey);
 }
 
 Result<MemorySyncLoop::EraseIntentState>
@@ -4265,11 +4228,9 @@ std::string MemorySyncLoop::recordHashFromIndexKey(std::string_view key) {
 }
 
 std::string MemorySyncLoop::historyScopeHash(std::string_view writerId) const {
-    const std::string scope = nlohmann::json::array({"yams-history-counter-index-v1", corpusId_,
-                                                     corpusEpoch_, std::string(writerId)})
-                                  .dump();
-    return hashContent(
-        std::span<const std::byte>{reinterpret_cast<const std::byte*>(scope.data()), scope.size()});
+    return hashText(nlohmann::json::array({"yams-history-counter-index-v1", corpusId_, corpusEpoch_,
+                                           std::string(writerId)})
+                        .dump());
 }
 
 std::string MemorySyncLoop::paddedCounter(std::uint64_t counter) {
@@ -4287,10 +4248,7 @@ Result<void> MemorySyncLoop::signControlArtifact(nlohmann::json& artifact,
     if (!required) {
         return {};
     }
-    const auto canonical = artifact.dump();
-    const auto digest = hashContent(std::span<const std::byte>{
-        reinterpret_cast<const std::byte*>(canonical.data()), canonical.size()});
-    auto signature = writerAuth_->signDigest(domain, digest);
+    auto signature = writerAuth_->signDigest(domain, hashText(artifact.dump()));
     if (!signature) {
         return signature.error();
     }
@@ -4328,16 +4286,51 @@ Result<void> MemorySyncLoop::verifyControlArtifact(const nlohmann::json& artifac
         }
         auto unsignedArtifact = artifact;
         unsignedArtifact.erase("control_signature");
-        const auto canonical = unsignedArtifact.dump();
-        const auto digest = hashContent(std::span<const std::byte>{
-            reinterpret_cast<const std::byte*>(canonical.data()), canonical.size()});
-        if (!writerAuth_->verifyDigest(signature, domain, digest)) {
+        if (!writerAuth_->verifyDigest(signature, domain, hashText(unsignedArtifact.dump()))) {
             return Error{ErrorCode::Unauthorized, "control artifact writer signature is invalid"};
         }
         return {};
     } catch (const std::exception& error) {
         return Error{ErrorCode::InvalidData,
                      std::string("control artifact signature is malformed: ") + error.what()};
+    }
+}
+
+Result<void> MemorySyncLoop::storeSignedArtifact(std::string_view key, std::string_view domain,
+                                                 nlohmann::json artifact, std::size_t maxBytes,
+                                                 std::string_view overflowMessage) {
+    if (auto signedArtifact = signControlArtifact(artifact, domain); !signedArtifact) {
+        return signedArtifact.error();
+    }
+    const auto encoded = artifact.dump();
+    if (maxBytes != 0 && encoded.size() > maxBytes) {
+        return Error{ErrorCode::ResourceExhausted, std::string(overflowMessage)};
+    }
+    return backend_->store(key, asBytes(encoded));
+}
+
+Result<nlohmann::json> MemorySyncLoop::loadSignedArtifact(std::string_view key,
+                                                          std::string_view domain,
+                                                          bool requireLocalSigner,
+                                                          std::size_t maxBytes,
+                                                          std::string_view context) const {
+    auto encoded = backend_->retrieve(key);
+    if (!encoded) {
+        return encoded.error();
+    }
+    if (maxBytes != 0 && encoded.value().size() > maxBytes) {
+        return Error{ErrorCode::InvalidData, std::string(context) + " exceeds limit"};
+    }
+    try {
+        auto json = nlohmann::json::parse(asText(encoded.value()));
+        if (auto authenticated = verifyControlArtifact(json, domain, requireLocalSigner);
+            !authenticated) {
+            return authenticated.error();
+        }
+        return json;
+    } catch (const std::exception& error) {
+        return Error{ErrorCode::InvalidData,
+                     "invalid " + std::string(context) + ": " + error.what()};
     }
 }
 
@@ -4358,31 +4351,22 @@ std::string MemorySyncLoop::historyMigrationCandidateKey(std::string_view writer
 
 Result<MemorySyncLoop::HistoryEntry> MemorySyncLoop::loadHistoryEntry(std::string_view writerId,
                                                                       std::uint64_t counter) const {
-    auto encoded = backend_->retrieve(historyEntryKey(writerId, counter));
-    if (!encoded) {
-        return encoded.error();
-    }
-    if (encoded.value().size() > limits_.maxEnvelopeBytes) {
-        return Error{ErrorCode::InvalidData, "writer counter entry exceeds envelope limit"};
+    auto loaded = loadSignedArtifact(historyEntryKey(writerId, counter), "history-entry-v1",
+                                     /*requireLocalSigner=*/false, limits_.maxEnvelopeBytes,
+                                     "writer counter entry");
+    if (!loaded) {
+        return loaded.error();
     }
     try {
-        const std::string_view text(reinterpret_cast<const char*>(encoded.value().data()),
-                                    encoded.value().size());
-        const auto json = nlohmann::json::parse(text);
-        if (auto authenticated = verifyControlArtifact(json, "history-entry-v1", false);
-            !authenticated) {
-            return authenticated.error();
-        }
+        const auto& json = loaded.value();
         HistoryEntry entry{.writerId = json.at("writer_id").get<std::string>(),
                            .counter = json.at("counter").get<std::uint64_t>(),
                            .logicalKey = json.at("logical_key").get<std::string>(),
                            .recordHash = json.at("record_hash").get<std::string>(),
                            .prefixDigest = json.at("prefix_digest").get<std::string>()};
-        if (json.at("schema_version").get<std::uint32_t>() != 1 ||
-            json.value("authenticated_writers", false) !=
-                (writerAuth_ && writerAuth_->required()) ||
-            entry.writerId != writerId || entry.counter != counter ||
-            !isSha256Digest(entry.recordHash) || !isSha256Digest(entry.prefixDigest) ||
+        if (json.at("schema_version").get<std::uint32_t>() != 1 || entry.writerId != writerId ||
+            entry.counter != counter || !isSha256Digest(entry.recordHash) ||
+            !isSha256Digest(entry.prefixDigest) ||
             !validateLogicalKey(entry.logicalKey).has_value()) {
             return Error{ErrorCode::InvalidData, "writer counter entry is inconsistent"};
         }
@@ -4427,40 +4411,28 @@ Result<void> MemorySyncLoop::storeHistoryEntry(const MemoryIndexRecord& record,
         }
         return {};
     }
-    auto json = nlohmann::json{{"schema_version", 1},
-                               {"writer_id", expected.writerId},
-                               {"counter", expected.counter},
-                               {"logical_key", expected.logicalKey},
-                               {"record_hash", expected.recordHash},
-                               {"prefix_digest", expected.prefixDigest}};
-    if (auto signedArtifact = signControlArtifact(json, "history-entry-v1"); !signedArtifact) {
-        return signedArtifact.error();
-    }
-    const auto text = json.dump();
-    if (text.size() > limits_.maxEnvelopeBytes) {
-        return Error{ErrorCode::ResourceExhausted, "writer counter entry exceeds envelope limit"};
-    }
-    return backend_->store(key, std::span<const std::byte>{
-                                    reinterpret_cast<const std::byte*>(text.data()), text.size()});
+    return storeSignedArtifact(key, "history-entry-v1",
+                               nlohmann::json{{"schema_version", 1},
+                                              {"writer_id", expected.writerId},
+                                              {"counter", expected.counter},
+                                              {"logical_key", expected.logicalKey},
+                                              {"record_hash", expected.recordHash},
+                                              {"prefix_digest", expected.prefixDigest}},
+                               limits_.maxEnvelopeBytes,
+                               "writer counter entry exceeds envelope limit");
 }
 
 Result<void> MemorySyncLoop::storeHistoryMigrationState(std::string_view writerId,
                                                         const HistoryMigrationState& state) {
-    auto json = nlohmann::json{{"schema_version", 1},
-                               {"writer_id", writerId},
-                               {"phase", state.phase},
-                               {"cursor", state.cursor},
-                               {"target_counter", state.targetCounter},
-                               {"next_counter", state.nextCounter},
-                               {"prefix_digest", state.prefixDigest}};
-    if (auto signedArtifact = signControlArtifact(json, "history-migration-state-v1");
-        !signedArtifact) {
-        return signedArtifact.error();
-    }
-    const auto encoded = json.dump();
-    return backend_->store(historyMigrationStateKey(writerId),
-                           std::span<const std::byte>{
-                               reinterpret_cast<const std::byte*>(encoded.data()), encoded.size()});
+    return storeSignedArtifact(historyMigrationStateKey(writerId), "history-migration-state-v1",
+                               nlohmann::json{{"schema_version", 1},
+                                              {"writer_id", writerId},
+                                              {"phase", state.phase},
+                                              {"cursor", state.cursor},
+                                              {"target_counter", state.targetCounter},
+                                              {"next_counter", state.nextCounter},
+                                              {"prefix_digest", state.prefixDigest}},
+                               /*maxBytes=*/0, {});
 }
 
 Result<std::optional<MemorySyncLoop::HistoryMigrationState>>
@@ -4472,18 +4444,14 @@ MemorySyncLoop::loadHistoryMigrationState(std::string_view writerId) const {
     if (!exists.value()) {
         return std::optional<HistoryMigrationState>{};
     }
-    auto encoded = backend_->retrieve(historyMigrationStateKey(writerId));
-    if (!encoded) {
-        return encoded.error();
+    auto loaded =
+        loadSignedArtifact(historyMigrationStateKey(writerId), "history-migration-state-v1",
+                           /*requireLocalSigner=*/false, /*maxBytes=*/0, "history migration state");
+    if (!loaded) {
+        return loaded.error();
     }
     try {
-        const std::string_view text(reinterpret_cast<const char*>(encoded.value().data()),
-                                    encoded.value().size());
-        const auto json = nlohmann::json::parse(text);
-        if (auto authenticated = verifyControlArtifact(json, "history-migration-state-v1", false);
-            !authenticated) {
-            return authenticated.error();
-        }
+        const auto& json = loaded.value();
         HistoryMigrationState state{.phase = json.at("phase").get<std::string>(),
                                     .cursor = json.at("cursor").get<std::string>(),
                                     .targetCounter = json.at("target_counter").get<std::uint64_t>(),
@@ -4491,8 +4459,6 @@ MemorySyncLoop::loadHistoryMigrationState(std::string_view writerId) const {
                                     .prefixDigest = json.at("prefix_digest").get<std::string>()};
         if (json.at("schema_version").get<std::uint32_t>() != 1 ||
             json.at("writer_id").get<std::string>() != writerId ||
-            json.value("authenticated_writers", false) !=
-                (writerAuth_ && writerAuth_->required()) ||
             (state.phase != "scan" && state.phase != "finalize") || state.targetCounter == 0 ||
             state.nextCounter == 0 ||
             (state.nextCounter > 1 && !isSha256Digest(state.prefixDigest))) {
@@ -4520,16 +4486,13 @@ Result<void> MemorySyncLoop::storeHistoryMigrationCandidate(const HistoryEntry& 
         !signedArtifact) {
         return signedArtifact.error();
     }
-    const auto encoded = json.dump();
     if (exists.value()) {
         auto prior = backend_->retrieve(key);
         if (!prior) {
             return prior.error();
         }
         try {
-            const std::string_view priorText(reinterpret_cast<const char*>(prior.value().data()),
-                                             prior.value().size());
-            if (nlohmann::json::parse(priorText) != json) {
+            if (nlohmann::json::parse(asText(prior.value())) != json) {
                 return Error{ErrorCode::InvalidData,
                              "history migration found a writer counter fork"};
             }
@@ -4539,36 +4502,27 @@ Result<void> MemorySyncLoop::storeHistoryMigrationCandidate(const HistoryEntry& 
                          std::string("invalid history migration candidate: ") + error.what()};
         }
     }
-    return backend_->store(
-        key, std::span<const std::byte>{reinterpret_cast<const std::byte*>(encoded.data()),
-                                        encoded.size()});
+    const auto encoded = json.dump();
+    return backend_->store(key, asBytes(encoded));
 }
 
 Result<MemorySyncLoop::HistoryEntry>
 MemorySyncLoop::loadHistoryMigrationCandidate(std::string_view writerId,
                                               std::uint64_t counter) const {
-    auto encoded = backend_->retrieve(historyMigrationCandidateKey(writerId, counter));
-    if (!encoded) {
-        return encoded.error();
+    auto loaded = loadSignedArtifact(
+        historyMigrationCandidateKey(writerId, counter), "history-migration-candidate-v1",
+        /*requireLocalSigner=*/false, /*maxBytes=*/0, "history migration candidate");
+    if (!loaded) {
+        return loaded.error();
     }
     try {
-        const std::string_view text(reinterpret_cast<const char*>(encoded.value().data()),
-                                    encoded.value().size());
-        const auto json = nlohmann::json::parse(text);
-        if (auto authenticated =
-                verifyControlArtifact(json, "history-migration-candidate-v1", false);
-            !authenticated) {
-            return authenticated.error();
-        }
+        const auto& json = loaded.value();
         HistoryEntry candidate{.writerId = json.at("writer_id").get<std::string>(),
                                .counter = json.at("counter").get<std::uint64_t>(),
                                .logicalKey = json.at("logical_key").get<std::string>(),
                                .recordHash = json.at("record_hash").get<std::string>()};
-        if (json.at("schema_version").get<std::uint32_t>() != 1 ||
-            json.value("authenticated_writers", false) !=
-                (writerAuth_ && writerAuth_->required()) ||
-            candidate.writerId != writerId || candidate.counter != counter ||
-            !isSha256Digest(candidate.recordHash) ||
+        if (json.at("schema_version").get<std::uint32_t>() != 1 || candidate.writerId != writerId ||
+            candidate.counter != counter || !isSha256Digest(candidate.recordHash) ||
             !validateLogicalKey(candidate.logicalKey).has_value()) {
             return Error{ErrorCode::InvalidData, "history migration candidate is inconsistent"};
         }
@@ -4648,17 +4602,8 @@ Result<void> MemorySyncLoop::ensureHistoryEntries(std::string_view writerId,
                         auto record = deserialize(encoded.value());
                         if (record && record.value().origin == writerId &&
                             record.value().hasValidIdentity(corpusId_, corpusEpoch_, logicalKey)) {
-                            const bool authenticated = record.value().schemaVersion ==
-                                                       kAuthenticatedMemoryIndexSchemaVersion;
-                            const bool requiresAuth = authenticated ||
-                                                      (writerAuth_ && writerAuth_->required()) ||
-                                                      runtimeTrust_ != nullptr;
-                            const bool verified =
-                                !requiresAuth ||
-                                (writerAuth_ && writerAuth_->verify(record.value())) ||
-                                (runtimeTrust_ && verifyRecordWithRuntimeTrust(
-                                                      *runtimeTrust_, writerAuth_, corpusId_,
-                                                      corpusEpoch_, record.value()));
+                            const bool verified = !requiresRecordAuth(record.value()) ||
+                                                  verifyRecordSignature(record.value());
                             if (verified) {
                                 const auto counter = record.value().vv.get(std::string(writerId));
                                 if (counter != 0 && counter <= state.targetCounter) {
@@ -4760,12 +4705,10 @@ Result<void> MemorySyncLoop::ensureHistoryEntries(std::string_view writerId,
 }
 
 std::string MemorySyncLoop::replicationCheckpointKey() const {
-    const std::string identity =
-        nlohmann::json::array({"yams-replication-state-v1", corpusId_, corpusEpoch_, nodeId_})
-            .dump();
-    const auto digest = hashContent(std::span<const std::byte>{
-        reinterpret_cast<const std::byte*>(identity.data()), identity.size()});
-    return "checkpoint/replication-state-v1/" + digest;
+    return "checkpoint/replication-state-v1/" +
+           hashText(nlohmann::json::array(
+                        {"yams-replication-state-v1", corpusId_, corpusEpoch_, nodeId_})
+                        .dump());
 }
 
 Result<void> MemorySyncLoop::ensureDurableQuarantineLoaded() {
@@ -4781,21 +4724,14 @@ Result<void> MemorySyncLoop::ensureDurableQuarantineLoaded() {
         durableQuarantineLoaded_ = true;
         return recoverColdBootstrap();
     }
-    auto encoded = backend_->retrieve(checkpointKey);
-    if (!encoded) {
-        return encoded.error();
-    }
-    if (encoded.value().size() > limits_.maxEnvelopeBytes) {
-        return Error{ErrorCode::InvalidData, "replication checkpoint exceeds limit"};
+    auto loaded = loadSignedArtifact(checkpointKey, "replication-checkpoint-v1",
+                                     /*requireLocalSigner=*/true, limits_.maxEnvelopeBytes,
+                                     "replication checkpoint");
+    if (!loaded) {
+        return loaded.error();
     }
     try {
-        const std::string_view text(reinterpret_cast<const char*>(encoded.value().data()),
-                                    encoded.value().size());
-        const auto json = nlohmann::json::parse(text);
-        if (auto authenticated = verifyControlArtifact(json, "replication-checkpoint-v1");
-            !authenticated) {
-            return authenticated.error();
-        }
+        const auto& json = loaded.value();
         if (json.at("schema_version").get<std::uint32_t>() != 1 ||
             json.at("corpus_id").get<std::string>() != corpusId_ ||
             json.at("corpus_epoch").get<std::uint64_t>() != corpusEpoch_ ||
@@ -4813,21 +4749,14 @@ Result<void> MemorySyncLoop::ensureDurableQuarantineLoaded() {
             }
             quarantined.emplace(writer, source);
         }
-        std::map<NodeId, WriterHistoryCommitment> commitments;
-        for (const auto& entry : json.at("commitments")) {
-            const auto writer = entry.at("writer_id").get<std::string>();
-            WriterHistoryCommitment commitment{.counter = entry.at("counter").get<std::uint64_t>(),
-                                               .digest = entry.at("digest").get<std::string>()};
-            if (writer.empty() || commitment.counter == 0 || !isSha256Digest(commitment.digest) ||
-                commitments.contains(writer) ||
-                commitments.size() >= limits_.maxTrackedIdentities) {
-                return Error{ErrorCode::InvalidData,
-                             "replication checkpoint violates commitment bounds"};
-            }
-            commitments.emplace(writer, std::move(commitment));
+        auto commitments =
+            parseCommitmentsJson(json.at("commitments"), limits_.maxTrackedIdentities,
+                                 "replication checkpoint violates commitment bounds");
+        if (!commitments) {
+            return commitments.error();
         }
         durableQuarantinedWriters_ = std::move(quarantined);
-        historyCommitments_ = std::move(commitments);
+        historyCommitments_ = std::move(commitments.value());
         for (const auto& [writer, commitment] : historyCommitments_) {
             version_.observe(writer, commitment.counter);
         }
@@ -4847,31 +4776,20 @@ Result<void> MemorySyncLoop::persistReplicationCheckpoint(
     for (const auto& [writer, source] : quarantinedWriters) {
         quarantineJson.push_back({{"writer_id", writer}, {"source_node_id", source}});
     }
-    auto commitmentJson = commitmentsJson(commitments);
-    auto artifact = nlohmann::json{{"schema_version", 1},
-                                   {"corpus_id", corpusId_},
-                                   {"corpus_epoch", corpusEpoch_},
-                                   {"quarantined_writers", std::move(quarantineJson)},
-                                   {"commitments", std::move(commitmentJson)}};
-    if (auto signedArtifact = signControlArtifact(artifact, "replication-checkpoint-v1");
-        !signedArtifact) {
-        return signedArtifact.error();
-    }
-    const std::string encoded = artifact.dump();
-    if (encoded.size() > limits_.maxEnvelopeBytes) {
-        return Error{ErrorCode::ResourceExhausted, "replication checkpoint exceeds envelope limit"};
-    }
-    return backend_->store(replicationCheckpointKey(),
-                           std::span<const std::byte>{
-                               reinterpret_cast<const std::byte*>(encoded.data()), encoded.size()});
+    return storeSignedArtifact(replicationCheckpointKey(), "replication-checkpoint-v1",
+                               nlohmann::json{{"schema_version", 1},
+                                              {"corpus_id", corpusId_},
+                                              {"corpus_epoch", corpusEpoch_},
+                                              {"quarantined_writers", std::move(quarantineJson)},
+                                              {"commitments", commitmentsJson(commitments)}},
+                               limits_.maxEnvelopeBytes,
+                               "replication checkpoint exceeds envelope limit");
 }
 
 std::string MemorySyncLoop::historySeed(std::string_view writerId) const {
-    const std::string material = nlohmann::json::array({"yams-writer-history-v1", corpusId_,
-                                                        corpusEpoch_, std::string(writerId)})
-                                     .dump();
-    return hashContent(std::span<const std::byte>{
-        reinterpret_cast<const std::byte*>(material.data()), material.size()});
+    return hashText(nlohmann::json::array(
+                        {"yams-writer-history-v1", corpusId_, corpusEpoch_, std::string(writerId)})
+                        .dump());
 }
 
 std::string MemorySyncLoop::advanceHistory(std::string_view writerId,
@@ -4879,12 +4797,9 @@ std::string MemorySyncLoop::advanceHistory(std::string_view writerId,
                                            std::string_view recordHash,
                                            std::uint64_t counter) const {
     const std::string prior = previous.counter == 0 ? historySeed(writerId) : previous.digest;
-    const std::string material =
-        nlohmann::json::array({"yams-writer-history-link-v1", std::string(writerId), counter, prior,
-                               std::string(recordHash)})
-            .dump();
-    return hashContent(std::span<const std::byte>{
-        reinterpret_cast<const std::byte*>(material.data()), material.size()});
+    return hashText(nlohmann::json::array({"yams-writer-history-link-v1", std::string(writerId),
+                                           counter, prior, std::string(recordHash)})
+                        .dump());
 }
 
 Result<void> MemorySyncLoop::commitScannedHistory(const std::vector<ScanCandidate>& candidates) {
@@ -4966,13 +4881,7 @@ MemorySyncLoop::computeHistoryCommitmentAt(std::string_view writerId, std::uint6
     }
     WriterHistoryCommitment previous;
     if (targetCounter > 1) {
-        auto prior = loadHistoryEntry(writerId, targetCounter - 1);
-        if (!prior && prior.error().code == ErrorCode::NotFound) {
-            if (auto rebuilt = ensureHistoryEntries(writerId, targetCounter, true); !rebuilt) {
-                return rebuilt.error();
-            }
-            prior = loadHistoryEntry(writerId, targetCounter - 1);
-        }
+        auto prior = loadHistoryEntryWithRebuild(writerId, targetCounter - 1, targetCounter);
         if (!prior) {
             return prior.error();
         }
@@ -4993,13 +4902,7 @@ Result<std::string> MemorySyncLoop::durableRecordHashAt(std::string_view writerI
     if (auto indexed = ensureHistoryEntries(writerId, counter); !indexed) {
         return indexed.error();
     }
-    auto entry = loadHistoryEntry(writerId, counter);
-    if (!entry && entry.error().code == ErrorCode::NotFound) {
-        if (auto rebuilt = ensureHistoryEntries(writerId, counter, true); !rebuilt) {
-            return rebuilt.error();
-        }
-        entry = loadHistoryEntry(writerId, counter);
-    }
+    auto entry = loadHistoryEntryWithRebuild(writerId, counter, counter);
     if (!entry) {
         return entry.error();
     }
@@ -5058,18 +4961,13 @@ MemorySyncLoop::makeQuarantineInvalidation(std::string_view logicalKey,
         return record;
     }
     std::vector<std::byte> payload;
-    const auto cached = cachedBlobs_.find(record.entryHash);
-    if (cached != cachedBlobs_.end()) {
+    if (const auto cached = cachedBlobs_.find(record.entryHash); cached != cachedBlobs_.end()) {
         payload = cached->second;
     } else {
-        auto loaded = backend_->retrieve(blobKey(record.entryHash));
+        auto loaded = loadVerifiedBlob(record.entryHash, limits_.maxValueBytes,
+                                       "quarantined winner payload failed integrity validation");
         if (!loaded) {
             return loaded.error();
-        }
-        if (loaded.value().size() > limits_.maxValueBytes ||
-            hashContent(loaded.value()) != record.entryHash) {
-            return Error{ErrorCode::HashMismatch,
-                         "quarantined winner payload failed integrity validation"};
         }
         payload = std::move(loaded.value());
     }
@@ -5214,8 +5112,7 @@ std::vector<std::byte> MemorySyncLoop::serialize(const MemoryIndexRecord& record
 
 Result<MemoryIndexRecord> MemorySyncLoop::deserialize(std::span<const std::byte> bytes) {
     try {
-        const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        return nlohmann::json::parse(text).get<MemoryIndexRecord>();
+        return nlohmann::json::parse(asText(bytes)).get<MemoryIndexRecord>();
     } catch (const std::exception& e) {
         return Error{ErrorCode::InvalidData, e.what()};
     }

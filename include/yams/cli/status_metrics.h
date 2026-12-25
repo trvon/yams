@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 // pi-lens-ignore: fatal error
@@ -15,6 +18,26 @@
 
 namespace yams::cli {
 
+[[nodiscard]] inline const std::size_t* findRequestCount(const daemon::StatusResponse& status,
+                                                         std::string_view key) {
+    const auto it = status.requestCounts.find(std::string(key));
+    return it != status.requestCounts.end() ? &it->second : nullptr;
+}
+
+[[nodiscard]] inline std::uint64_t requestCountOrZero(const daemon::StatusResponse& status,
+                                                      std::string_view key) {
+    const auto* value = findRequestCount(status, key);
+    return value ? static_cast<std::uint64_t>(*value) : 0ULL;
+}
+
+[[nodiscard]] inline std::string_view governorPressureLabel(std::uint8_t level,
+                                                            bool capitalized = false) noexcept {
+    constexpr std::array<std::string_view, 4> kLower{"normal", "warning", "critical", "emergency"};
+    constexpr std::array<std::string_view, 4> kUpper{"Normal", "Warning", "Critical", "Emergency"};
+    const std::size_t idx = std::min<std::size_t>(level, 3U);
+    return capitalized ? kUpper[idx] : kLower[idx];
+}
+
 struct DaemonRepairState {
     bool inProgress = false;
     bool serviceRunning = false;
@@ -23,17 +46,13 @@ struct DaemonRepairState {
 
 inline DaemonRepairState extractRepairState(const daemon::StatusResponse& status) {
     DaemonRepairState state;
-    auto findCount = [&](std::string_view key) -> const std::size_t* {
-        auto entry = status.requestCounts.find(std::string(key));
-        return entry != status.requestCounts.end() ? &entry->second : nullptr;
-    };
-    if (const auto* value = findCount(daemon::metrics::kRepairInProgress)) {
+    if (const auto* value = findRequestCount(status, daemon::metrics::kRepairInProgress)) {
         state.inProgress = (*value != 0);
     }
-    if (const auto* value = findCount(daemon::metrics::kRepairRunning)) {
+    if (const auto* value = findRequestCount(status, daemon::metrics::kRepairRunning)) {
         state.serviceRunning = (*value != 0);
     }
-    if (const auto* value = findCount(daemon::metrics::kRepairQueueDepth)) {
+    if (const auto* value = findRequestCount(status, daemon::metrics::kRepairQueueDepth)) {
         state.queueDepth = static_cast<std::uint64_t>(*value);
     }
     return state;
@@ -52,14 +71,10 @@ struct DaemonStoragePressure {
 
 inline DaemonStoragePressure extractStoragePressure(const daemon::StatusResponse& status) {
     DaemonStoragePressure pressure;
-    auto findCount = [&](std::string_view key) -> const std::size_t* {
-        const auto entry = status.requestCounts.find(std::string(key));
-        return entry != status.requestCounts.end() ? &entry->second : nullptr;
-    };
     auto readUint64 = [&](std::string_view lowKey,
                           std::string_view highKey) -> std::optional<std::uint64_t> {
-        const auto* low = findCount(lowKey);
-        const auto* high = findCount(highKey);
+        const auto* low = findRequestCount(status, lowKey);
+        const auto* high = findRequestCount(status, highKey);
         if (!low || !high) {
             return std::nullopt;
         }
@@ -70,11 +85,12 @@ inline DaemonStoragePressure extractStoragePressure(const daemon::StatusResponse
                                         daemon::metrics::kStorageCapacityBytesHigh);
     pressure.availableBytes = readUint64(daemon::metrics::kStorageAvailableBytesLow,
                                          daemon::metrics::kStorageAvailableBytesHigh);
-    if (const auto* value = findCount(daemon::metrics::kStoragePressureLevel);
+    if (const auto* value = findRequestCount(status, daemon::metrics::kStoragePressureLevel);
         value && *value <= static_cast<std::size_t>(storage::DiskPressureLevel::Emergency)) {
         pressure.level = static_cast<storage::DiskPressureLevel>(*value);
     }
-    if (const auto* value = findCount(daemon::metrics::kStorageWarningFreePercentBp)) {
+    if (const auto* value =
+            findRequestCount(status, daemon::metrics::kStorageWarningFreePercentBp)) {
         pressure.warningFreePercent = static_cast<double>(*value) / 100.0;
     }
     pressure.minimumWriteAdmissionBytes =
@@ -103,38 +119,34 @@ inline daemon::StatusResponse::SearchMetrics
 effectiveSearchMetrics(const daemon::StatusResponse& status) {
     auto metrics = status.searchMetrics;
 
-    auto findCount = [&](std::string_view key) -> const std::size_t* {
-        auto it = status.requestCounts.find(std::string(key));
-        return it != status.requestCounts.end() ? &it->second : nullptr;
-    };
-
     if (metrics.active == 0) {
-        if (const auto* value = findCount(daemon::metrics::kSearchActive)) {
+        if (const auto* value = findRequestCount(status, daemon::metrics::kSearchActive)) {
             metrics.active = static_cast<std::uint32_t>(*value);
         }
     }
     if (metrics.queued == 0) {
-        if (const auto* value = findCount(daemon::metrics::kSearchQueued)) {
+        if (const auto* value = findRequestCount(status, daemon::metrics::kSearchQueued)) {
             metrics.queued = static_cast<std::uint32_t>(*value);
         }
     }
     if (metrics.executed == 0) {
-        if (const auto* value = findCount(daemon::metrics::kSearchExecuted)) {
+        if (const auto* value = findRequestCount(status, daemon::metrics::kSearchExecuted)) {
             metrics.executed = static_cast<std::uint64_t>(*value);
         }
     }
     if (metrics.cacheHitRate == 0.0) {
-        if (const auto* value = findCount(daemon::metrics::kSearchCacheHitRatePct)) {
+        if (const auto* value = findRequestCount(status, daemon::metrics::kSearchCacheHitRatePct)) {
             metrics.cacheHitRate = static_cast<double>(*value) / 100.0;
         }
     }
     if (metrics.avgLatencyUs == 0) {
-        if (const auto* value = findCount(daemon::metrics::kSearchAvgLatencyUs)) {
+        if (const auto* value = findRequestCount(status, daemon::metrics::kSearchAvgLatencyUs)) {
             metrics.avgLatencyUs = static_cast<std::uint64_t>(*value);
         }
     }
     if (metrics.concurrencyLimit == 0) {
-        if (const auto* value = findCount(daemon::metrics::kSearchConcurrencyLimit)) {
+        if (const auto* value =
+                findRequestCount(status, daemon::metrics::kSearchConcurrencyLimit)) {
             metrics.concurrencyLimit = static_cast<std::uint32_t>(*value);
         }
     }

@@ -337,6 +337,15 @@ else
         args: ['Daemon shutdown with in-flight operations'],
       )
 
+      test('daemon_start_stop_race',
+        daemon_shutdown_exe,
+        suite: ['integration', 'daemon', 'catch2', 'shutdown', 'concurrency', 'race'],
+        env: _daemon_test_env,
+        is_parallel: false,
+        timeout: daemon_integration_timeout,
+        args: ['Daemon start and stop under concurrent requests'],
+      )
+
       test('daemon_shutdown_draining_connections',
         daemon_shutdown_exe,
         suite: ['integration', 'daemon', 'catch2', 'shutdown', 'concurrency'],

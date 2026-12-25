@@ -181,7 +181,10 @@ run_conan_install() {
   case "$(uname -m)" in
     aarch64|arm64) conan_profile="conan/profiles/host-linux-gcc-arm" ;;
   esac
-  echo "Using Conan profile: ${conan_profile} (host $(uname -m))"
+  # The gcc profiles read YAMS_CPPSTD.
+  YAMS_CPPSTD="$(scripts/cppstd.sh g++)"
+  export YAMS_CPPSTD
+  echo "Using Conan profile: ${conan_profile} (host $(uname -m), C++${YAMS_CPPSTD})"
   local -a conan_extra=()
   if [ -n "${CONAN_EXTRA_OPTS:-}" ]; then
     # shellcheck disable=SC2206

@@ -314,6 +314,41 @@ TEST_CASE("daemon status detailed renders every section from a synthetic respons
     CHECK(out.find("Data Directory Warnings") == std::string::npos);
 }
 
+TEST_CASE("daemon status shows totals across restarts next to session counts",
+          "[cli][daemon][status][catch2]") {
+    namespace metrics = yams::daemon::metrics;
+    PlainColors plain;
+    StatusResponse s = readyDaemon();
+    s.requestCounts[std::string(metrics::kPostIngestProcessed)] = 3;
+    s.requestCounts[std::string(metrics::kStorageLogicalBytes)] = 4096;
+    DaemonStatusRenderContext ctx;
+
+    SECTION("a daemon that keeps no totals reports session counts only") {
+        const std::string out = renderDetailed(s, ctx);
+        CHECK(out.find("3 processed") != std::string::npos);
+        CHECK(out.find("since start") == std::string::npos);
+        CHECK(out.find("calculating") == std::string::npos);
+    }
+    SECTION("totals follow the session count") {
+        s.requestCounts[std::string(metrics::kLifetimeRequests)] = 41; // trails the live count
+        s.requestCounts[std::string(metrics::kLifetimePostIngestProcessed)] = 48210;
+        s.requestCounts[std::string(metrics::kLifetimeRepairEmbeddings)] = 8;
+        s.requestCounts[std::string(metrics::kLifetimeDedupSavedBytes)] = 2048;
+        const std::string out = renderDetailed(s, ctx);
+        CHECK(out.find("42 since start · 42 total") != std::string::npos);
+        CHECK(out.find("3 processed since start · 48210 total") != std::string::npos);
+        CHECK(out.find("0 embeddings since start · 8 total") != std::string::npos);
+        CHECK(out.find("dedup 0.0B since start · 2.0KB total") != std::string::npos);
+        CHECK(out.find("Lifetime") == std::string::npos); // not repeated under Top Metrics
+    }
+    SECTION("the physical size is announced while the first disk scan runs") {
+        s.requestCounts[std::string(metrics::kPhysicalScanPending)] = 1;
+        CHECK(renderDetailed(s, ctx).find("physical calculating…") != std::string::npos);
+        s.requestCounts[std::string(metrics::kPhysicalTotalBytes)] = 2048;
+        CHECK(renderDetailed(s, ctx).find("calculating") == std::string::npos);
+    }
+}
+
 TEST_CASE("daemon status shows host pressure and deferred background work",
           "[cli][daemon][status][host_pressure][catch2]") {
     PlainColors plain;

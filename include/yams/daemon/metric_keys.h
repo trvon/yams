@@ -169,6 +169,8 @@ constexpr std::string_view kIndexPhysicalBytes = "index_physical_bytes";
 constexpr std::string_view kVectorPhysicalBytes = "vector_physical_bytes";
 constexpr std::string_view kLogsTmpPhysicalBytes = "logs_tmp_physical_bytes";
 constexpr std::string_view kPhysicalTotalBytes = "physical_total_bytes";
+// Present (1) only until the first disk scan after startup finishes.
+constexpr std::string_view kPhysicalScanPending = "physical_scan_pending";
 
 // WAL metrics (detailed optics for the write-ahead log data system)
 constexpr std::string_view kWALActiveTransactions = "wal_active_transactions";
@@ -262,6 +264,15 @@ constexpr std::string_view kRepairProcessed = "repair_processed";
 constexpr std::string_view kRepairPathTreeRepaired = "repair_path_tree_repaired";
 constexpr std::string_view kRepairCurrentOperationCode = "repair_current_operation_code";
 constexpr std::string_view kRepairCurrentOperationElapsedMs = "repair_current_operation_elapsed_ms";
+
+// Totals across daemon restarts (LifetimeCounters). Absent until the saved totals are loaded.
+constexpr std::string_view kLifetimeRequests = "lifetime_requests";
+constexpr std::string_view kLifetimeSearches = "lifetime_searches";
+constexpr std::string_view kLifetimePostIngestProcessed = "lifetime_post_ingest_processed";
+constexpr std::string_view kLifetimePostIngestFailed = "lifetime_post_ingest_failed";
+constexpr std::string_view kLifetimeRepairBatches = "lifetime_repair_batches";
+constexpr std::string_view kLifetimeRepairEmbeddings = "lifetime_repair_embeddings";
+constexpr std::string_view kLifetimeDedupSavedBytes = "lifetime_dedup_saved_bytes";
 
 // Wire codes published under kRepairCurrentOperationCode (0 = idle). The daemon and the CLI both
 // read this table, so an operation is named in exactly one place.

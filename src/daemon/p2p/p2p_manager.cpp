@@ -18,6 +18,7 @@
 
 #include "p2p_json.h"
 #include "p2p_session_internal.h"
+#include "p2p_wire_codec.h"
 
 #include <spdlog/spdlog.h>
 
@@ -126,19 +127,6 @@ Result<void> enforcePeerHistory(memory_sync::MemorySyncService& service, const s
     return Error{ErrorCode::InvalidData, "authenticated peer writer history commitment mismatch"};
 }
 
-Result<void> writeQueryJson(detail::FrameSource& frames, const nlohmann::json& json,
-                            std::chrono::milliseconds timeout) {
-    try {
-        const std::string text =
-            json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-        return frames.writeFrame(std::span<const std::byte>(
-                                     reinterpret_cast<const std::byte*>(text.data()), text.size()),
-                                 timeout, kP2pMaxControlFrameBytes);
-    } catch (const std::exception& error) {
-        return Error{ErrorCode::SerializationError, error.what()};
-    }
-}
-
 detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames,
                                                      const detail::ChannelIdentity& identity,
                                                      memory_sync::MemorySyncService& service,
@@ -182,6 +170,14 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
         return {.stage = Stage::Handshake, .result = accepted.error()};
     }
 
+    const auto replyError = [&](const char* replyType, std::string_view message,
+                                std::chrono::milliseconds timeout) {
+        return detail::writeQueryJson(
+            frames,
+            nlohmann::json{{"type", replyType}, {"ok", false}, {"error", std::string(message)}},
+            timeout);
+    };
+
     std::size_t sessionPayloadBytes = 0;
 
     for (std::size_t op = 0; op < kMaxP2pQueryOpsPerSession; ++op) {
@@ -218,16 +214,15 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             return {.stage = Stage::Query,
                     .result = Error{ErrorCode::ValidationError, "p2p query frame must be object"}};
         }
-        std::string type;
-        if (const auto typeIt = req.find("type"); typeIt != req.end()) {
-            if (!typeIt->is_string()) {
-                frames.close();
-                return {.stage = Stage::Query,
-                        .result =
-                            Error{ErrorCode::ValidationError, "p2p query type must be a string"}};
-            }
-            type = typeIt->get<std::string>();
+        const auto typeIt = req.find("type");
+        if (typeIt != req.end() && !typeIt->is_string()) {
+            frames.close();
+            return {.stage = Stage::Query,
+                    .result = Error{ErrorCode::ValidationError, "p2p query type must be a string"}};
         }
+        const std::string_view type = typeIt != req.end()
+                                          ? std::string_view(typeIt->get_ref<const std::string&>())
+                                          : std::string_view{};
         if (type == "bye") {
             frames.close();
             return {.stage = Stage::Query, .result = {}};
@@ -235,111 +230,29 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
 
         if (type == "remote_search" || type == "remote_fetch") {
             if (!admitP2pWork(options.canAdmitInbound)) {
-                const char* replyType =
-                    type == "remote_search" ? "remote_search_result" : "remote_fetch_meta";
-                (void)writeQueryJson(
-                    frames, nlohmann::json{{"type", replyType}, {"ok", false}, {"error", "busy"}},
-                    opTimeout);
+                (void)replyError(type == "remote_search" ? "remote_search_result"
+                                                         : "remote_fetch_meta",
+                                 "busy", opTimeout);
                 continue;
             }
         }
 
         if (type == "remote_search") {
             if (!options.onRemoteSearch) {
-                (void)writeQueryJson(
-                    frames,
-                    nlohmann::json{{"type", "remote_search_result"},
-                                   {"ok", false},
-                                   {"error", "remote_search handler is not configured"}},
-                    opTimeout);
+                (void)replyError("remote_search_result", "remote_search handler is not configured",
+                                 opTimeout);
                 continue;
             }
-            const auto queryIt = req.find("query");
-            if (queryIt == req.end() || !queryIt->is_string() ||
-                queryIt->get_ref<const std::string&>().empty() ||
-                queryIt->get_ref<const std::string&>().size() > kMaxP2pRemoteSearchQueryBytes) {
-                (void)writeQueryJson(
-                    frames,
-                    nlohmann::json{{"type", "remote_search_result"},
-                                   {"ok", false},
-                                   {"error", "query must be a non-empty string <= 1024 bytes"}},
-                    opTimeout);
+            auto parsed = detail::parseRemoteSearchRequest(req);
+            if (!parsed) {
+                (void)replyError("remote_search_result", parsed.error().message, opTimeout);
                 continue;
-            }
-            std::size_t limit = 20;
-            if (const auto limitIt = req.find("limit"); limitIt != req.end()) {
-                if (!limitIt->is_number_unsigned()) {
-                    (void)writeQueryJson(
-                        frames,
-                        nlohmann::json{{"type", "remote_search_result"},
-                                       {"ok", false},
-                                       {"error", "limit must be an unsigned integer"}},
-                        opTimeout);
-                    continue;
-                }
-                const auto rawLimit = limitIt->get<std::uint64_t>();
-                limit = static_cast<std::size_t>(
-                    std::clamp<std::uint64_t>(rawLimit, 1U, kMaxP2pRemoteSearchLimit));
-            }
-            nlohmann::json tagsArr = nlohmann::json::array();
-            if (const auto tagsIt = req.find("tags"); tagsIt != req.end()) {
-                if (!tagsIt->is_array() || tagsIt->size() > kMaxP2pRemoteSearchTags) {
-                    (void)writeQueryJson(
-                        frames,
-                        nlohmann::json{{"type", "remote_search_result"},
-                                       {"ok", false},
-                                       {"error", "tags must be an array of at most 32 strings"}},
-                        opTimeout);
-                    continue;
-                }
-                bool tagsValid = true;
-                for (const auto& entry : *tagsIt) {
-                    if (!entry.is_string() || entry.get_ref<const std::string&>().empty() ||
-                        entry.get_ref<const std::string&>().size() > kMaxP2pIdentityBytes) {
-                        tagsValid = false;
-                        break;
-                    }
-                    tagsArr.push_back(entry);
-                }
-                if (!tagsValid) {
-                    (void)writeQueryJson(
-                        frames,
-                        nlohmann::json{{"type", "remote_search_result"},
-                                       {"ok", false},
-                                       {"error", "invalid tag entry in remote_search"}},
-                        opTimeout);
-                    continue;
-                }
-            }
-            std::string searchType = "hybrid";
-            if (const auto stIt = req.find("search_type"); stIt != req.end()) {
-                if (!stIt->is_string()) {
-                    (void)writeQueryJson(frames,
-                                         nlohmann::json{{"type", "remote_search_result"},
-                                                        {"ok", false},
-                                                        {"error", "search_type must be a string"}},
-                                         opTimeout);
-                    continue;
-                }
-                const auto& rawType = stIt->get_ref<const std::string&>();
-                if (!rawType.empty() && rawType != "hybrid" && rawType != "semantic" &&
-                    rawType != "fts") {
-                    (void)writeQueryJson(frames,
-                                         nlohmann::json{{"type", "remote_search_result"},
-                                                        {"ok", false},
-                                                        {"error", "unsupported search_type"}},
-                                         opTimeout);
-                    continue;
-                }
-                if (!rawType.empty()) {
-                    searchType = rawType;
-                }
             }
             nlohmann::json sanitized{
-                {"query", queryIt->get_ref<const std::string&>()},
-                {"limit", limit},
-                {"tags", std::move(tagsArr)},
-                {"search_type", std::move(searchType)},
+                {"query", std::move(parsed.value().query)},
+                {"limit", parsed.value().limit},
+                {"tags", std::move(parsed.value().tags)},
+                {"search_type", std::move(parsed.value().searchType)},
             };
             auto result = options.onRemoteSearch(sanitized, queryContext);
             nlohmann::json response;
@@ -359,11 +272,9 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                     auto serializedLen =
                         response.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)
                             .size();
-                    bool truncated = false;
-                    if (const auto truncatedIt = response.find("truncated");
-                        truncatedIt != response.end() && truncatedIt->is_boolean()) {
-                        truncated = truncatedIt->get<bool>();
-                    }
+                    bool truncated = response.contains("truncated") &&
+                                     response["truncated"].is_boolean() &&
+                                     response["truncated"].get<bool>();
                     while (serializedLen > kMaxP2pQueryResultBytes && !resultsArr.empty()) {
                         resultsArr.erase(resultsArr.end() - 1);
                         truncated = true;
@@ -379,7 +290,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
                     }
                 }
             }
-            if (auto written = writeQueryJson(frames, response, opTimeout); !written) {
+            if (auto written = detail::writeQueryJson(frames, response, opTimeout); !written) {
                 frames.close();
                 return {.stage = Stage::Query, .result = written.error()};
             }
@@ -388,103 +299,49 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
 
         if (type == "remote_fetch") {
             if (!options.onRemoteFetch) {
-                (void)writeQueryJson(
-                    frames,
-                    nlohmann::json{{"type", "remote_fetch_meta"},
-                                   {"ok", false},
-                                   {"error", "remote_fetch handler is not configured"}},
-                    opTimeout);
+                (void)replyError("remote_fetch_meta", "remote_fetch handler is not configured",
+                                 opTimeout);
                 continue;
             }
-            const auto hashIt = req.find("hash");
-            if (hashIt == req.end() || !hashIt->is_string() ||
-                !memory_sync::isSha256Digest(hashIt->get_ref<const std::string&>())) {
-                (void)writeQueryJson(
-                    frames,
-                    nlohmann::json{{"type", "remote_fetch_meta"},
-                                   {"ok", false},
-                                   {"error", "hash must be a 64-character hex SHA-256 digest"}},
-                    opTimeout);
+            auto parsed = detail::parseRemoteFetchRequest(req);
+            if (!parsed) {
+                (void)replyError("remote_fetch_meta", parsed.error().message, opTimeout);
                 continue;
-            }
-            std::size_t maxBytes = kP2pMaxValuePayloadBytes;
-            if (const auto maxIt = req.find("max_bytes"); maxIt != req.end()) {
-                if (!maxIt->is_number_unsigned()) {
-                    (void)writeQueryJson(
-                        frames,
-                        nlohmann::json{{"type", "remote_fetch_meta"},
-                                       {"ok", false},
-                                       {"error", "max_bytes must be an unsigned integer"}},
-                        opTimeout);
-                    continue;
-                }
-                const auto rawMax = maxIt->get<std::uint64_t>();
-                if (rawMax == 0) {
-                    (void)writeQueryJson(frames,
-                                         nlohmann::json{{"type", "remote_fetch_meta"},
-                                                        {"ok", false},
-                                                        {"error", "max_bytes must be positive"}},
-                                         opTimeout);
-                    continue;
-                }
-                maxBytes = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(rawMax, kP2pMaxValuePayloadBytes));
             }
             if (sessionPayloadBytes >= kMaxP2pQuerySessionBytes) {
-                if (auto written = writeQueryJson(frames,
-                                                  nlohmann::json{{"type", "remote_fetch_meta"},
-                                                                 {"ok", false},
-                                                                 {"error", "session_byte_limit"}},
-                                                  opTimeout);
-                    !written) {
+                if (auto w = replyError("remote_fetch_meta", "session_byte_limit", opTimeout); !w) {
                     frames.close();
-                    return {.stage = Stage::Query, .result = written.error()};
+                    return {.stage = Stage::Query, .result = w.error()};
                 }
                 continue;
             }
-            maxBytes = std::min(maxBytes, kMaxP2pQuerySessionBytes - sessionPayloadBytes);
-            nlohmann::json sanitized{
-                {"hash", hashIt->get_ref<const std::string&>()},
-                {"max_bytes", maxBytes},
-            };
+            const std::size_t maxBytes =
+                std::min(parsed.value().maxBytes, kMaxP2pQuerySessionBytes - sessionPayloadBytes);
+            nlohmann::json sanitized{{"hash", std::move(parsed.value().hash)},
+                                     {"max_bytes", maxBytes}};
             auto fetched = options.onRemoteFetch(sanitized, queryContext);
             if (!fetched) {
-                if (auto written =
-                        writeQueryJson(frames,
-                                       nlohmann::json{{"type", "remote_fetch_meta"},
-                                                      {"ok", false},
-                                                      {"error", fetched.error().message}},
-                                       opTimeout);
-                    !written) {
+                if (auto w = replyError("remote_fetch_meta", fetched.error().message, opTimeout);
+                    !w) {
                     frames.close();
-                    return {.stage = Stage::Query, .result = written.error()};
+                    return {.stage = Stage::Query, .result = w.error()};
                 }
                 continue;
             }
             auto& [meta, payload] = fetched.value();
             if (payload.size() > maxBytes || payload.size() > kP2pMaxValuePayloadBytes) {
-                if (auto written = writeQueryJson(
-                        frames,
-                        nlohmann::json{{"type", "remote_fetch_meta"},
-                                       {"ok", false},
-                                       {"error", "fetched payload exceeds max_bytes"}},
-                        opTimeout);
-                    !written) {
+                if (auto w = replyError("remote_fetch_meta", "fetched payload exceeds max_bytes",
+                                        opTimeout);
+                    !w) {
                     frames.close();
-                    return {.stage = Stage::Query, .result = written.error()};
+                    return {.stage = Stage::Query, .result = w.error()};
                 }
                 continue;
             }
-            if (sessionPayloadBytes >= kMaxP2pQuerySessionBytes ||
-                payload.size() > kMaxP2pQuerySessionBytes - sessionPayloadBytes) {
-                if (auto written = writeQueryJson(frames,
-                                                  nlohmann::json{{"type", "remote_fetch_meta"},
-                                                                 {"ok", false},
-                                                                 {"error", "session_byte_limit"}},
-                                                  opTimeout);
-                    !written) {
+            if (payload.size() > kMaxP2pQuerySessionBytes - sessionPayloadBytes) {
+                if (auto w = replyError("remote_fetch_meta", "session_byte_limit", opTimeout); !w) {
                     frames.close();
-                    return {.stage = Stage::Query, .result = written.error()};
+                    return {.stage = Stage::Query, .result = w.error()};
                 }
                 continue;
             }
@@ -495,7 +352,7 @@ detail::InboundSessionOutcome runInboundQuerySession(detail::FrameSource& frames
             meta["type"] = "remote_fetch_meta";
             meta["ok"] = true;
             meta["size"] = payload.size();
-            if (auto written = writeQueryJson(frames, meta, opTimeout); !written) {
+            if (auto written = detail::writeQueryJson(frames, meta, opTimeout); !written) {
                 frames.close();
                 return {.stage = Stage::Query, .result = written.error()};
             }
@@ -546,9 +403,15 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
         return {.stage = Stage::Handshake, .result = handshake.error()};
     }
     // The peer has passed mutual TLS + SPKI pinning / allow_first_contact trust admission.
-    // Enroll its TLS-verified Ed25519 public key into runtime trust so direct deltas signed
-    // with its key verify without requiring manual pre-listing in static writers.json.
+    // Persist and enroll its TLS-verified Ed25519 public key into runtime trust so direct deltas
+    // signed with its key verify both now and across daemon restarts without static writers.json.
     if (!identity.peerPublicKeyPem.empty()) {
+        if (auto persisted = registry.updatePeerPublicKey(handshake.value().peerNodeId,
+                                                          identity.peerPublicKeyPem);
+            !persisted) {
+            spdlog::warn("[p2p] failed to persist runtime writer key for {}: {}",
+                         handshake.value().peerNodeId, persisted.error().message);
+        }
         if (auto enrolled =
                 service.enrollRuntimePeer(handshake.value().peerNodeId, identity.peerPublicKeyPem,
                                           memory_sync::SyncRole::Writer);
@@ -577,6 +440,40 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
             .result = registry.updateInboundPeerState(handshake.value().peerNodeId,
                                                       options.corpusId, options.corpusEpoch,
                                                       service.currentVersion(), unixTimeMs())};
+}
+
+Result<std::size_t> restorePeerWriterKeys(const std::filesystem::path& databasePath,
+                                          std::size_t maxPeers,
+                                          memory_sync::MemorySyncService& service) {
+    auto registry = PeerRegistry::open(databasePath, maxPeers);
+    if (!registry) {
+        return registry.error();
+    }
+    auto peers = registry.value()->listPeers();
+    if (!peers) {
+        return peers.error();
+    }
+    std::size_t restored = 0;
+    for (const auto& peer : peers.value()) {
+        if (peer.publicKeyPem.empty()) {
+            continue;
+        }
+        auto pin = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem);
+        if (!pin || pin.value() != peer.spkiPin) {
+            spdlog::warn("[p2p] saved key of peer {} does not match its pin; not trusted",
+                         peer.nodeId);
+            continue;
+        }
+        if (auto enrolled = service.enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
+                                                      memory_sync::SyncRole::Writer);
+            !enrolled) {
+            spdlog::warn("[p2p] failed to hydrate persisted writer key for {}: {}", peer.nodeId,
+                         enrolled.error().message);
+            continue;
+        }
+        ++restored;
+    }
+    return restored;
 }
 
 std::string P2pConnectionSpec::endpoint() const {
@@ -765,6 +662,21 @@ public:
             allowedPins.reserve(known.value().size());
             for (const auto& peer : known.value()) {
                 allowedPins.push_back(peer.spkiPin);
+                if (!peer.publicKeyPem.empty()) {
+                    auto pin = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem);
+                    if (!pin || pin.value() != peer.spkiPin) {
+                        spdlog::warn(
+                            "[p2p] saved key of peer {} does not match its pin; not trusted",
+                            peer.nodeId);
+                        continue;
+                    }
+                    if (auto enrolled = service_.enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
+                                                                   memory_sync::SyncRole::Writer);
+                        !enrolled) {
+                        spdlog::warn("[p2p] failed to hydrate persisted writer key for {}: {}",
+                                     peer.nodeId, enrolled.error().message);
+                    }
+                }
             }
             listener_ = std::make_unique<P2pListener>(P2pListener::Options{
                 .host = options_.listenHost,
@@ -945,7 +857,19 @@ public:
         return {};
     }
 
-    Result<void> forget(std::string_view nodeId) { return registry_->removePeer(nodeId); }
+    Result<void> forget(std::string_view nodeId) {
+        const auto pin = registry_->pinnedPin(nodeId);
+        if (auto removed = registry_->removePeer(nodeId); !removed) {
+            return removed.error();
+        }
+        if (pin.has_value() && !pin->empty()) {
+            std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+            if (listener_) {
+                listener_->disallowPeerPin(*pin);
+            }
+        }
+        return {};
+    }
 
     P2pInboundStats inboundStats() const {
         std::lock_guard<std::mutex> lock(inboundMutex_);
@@ -1058,6 +982,12 @@ private:
             return Error{ErrorCode::Unauthorized, "P2P endpoint identity changed"};
         }
         if (const auto peerPubKey = connection.value().peerPublicKeyPem(); !peerPubKey.empty()) {
+            if (auto persisted =
+                    registry_->updatePeerPublicKey(handshake.value().peerNodeId, peerPubKey);
+                !persisted) {
+                spdlog::warn("[p2p] failed to persist outbound peer writer key for {}: {}",
+                             handshake.value().peerNodeId, persisted.error().message);
+            }
             if (auto enrolled = service_.enrollRuntimePeer(handshake.value().peerNodeId, peerPubKey,
                                                            memory_sync::SyncRole::Writer);
                 !enrolled) {

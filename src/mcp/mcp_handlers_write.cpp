@@ -17,6 +17,7 @@
 #include <yams/metadata/metadata_repository.h>
 #endif
 
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -109,31 +110,50 @@ MCPServer::handleStoreDocument(const MCPStoreDocumentRequest& req) {
     if (!clientRes)
         co_return clientRes.error();
 
-    // Lightweight throttle: limit concurrent add/store operations to avoid stressing the IPC FSM
+    // Event-driven admission throttle: cap concurrent add/store ops without 10ms polling.
     {
         using namespace std::chrono_literals;
         auto exec = co_await boost::asio::this_coro::executor;
-        boost::asio::steady_timer timer{exec};
-        const int maxConcurrent = 2;
-        const auto throttleDeadline = 2s;
-        auto start = std::chrono::steady_clock::now();
-        while (addInFlight_.load(std::memory_order_relaxed) >= maxConcurrent) {
-            if (std::chrono::steady_clock::now() - start >= throttleDeadline) {
-                co_return Error{ErrorCode::Timeout,
-                                "Add busy: too many concurrent operations. Please retry."};
+        constexpr int kMaxConcurrent = 2;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        for (;;) {
+            std::shared_ptr<boost::asio::steady_timer> waiterTimer;
+            {
+                std::lock_guard<std::mutex> lk(addThrottleMutex_);
+                if (addInFlight_.load(std::memory_order_relaxed) < kMaxConcurrent) {
+                    addInFlight_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    co_return Error{ErrorCode::Timeout,
+                                    "Add busy: too many concurrent operations. Please retry."};
+                }
+                waiterTimer = std::make_shared<boost::asio::steady_timer>(exec, deadline);
+                addWaiters_.push_back([waiterTimer]() { waiterTimer->cancel(); });
             }
-            timer.expires_after(10ms);
-            co_await timer.async_wait(boost::asio::use_awaitable);
+            boost::system::error_code ec;
+            co_await waiterTimer->async_wait(
+                boost::asio::redirect_error(boost::asio::use_awaitable, ec));
         }
-        addInFlight_.fetch_add(1, std::memory_order_relaxed);
     }
     struct ScopeExit {
-        std::function<void()> fn;
+        MCPServer* server;
         ~ScopeExit() {
-            if (fn)
-                fn();
+            std::function<void()> wake;
+            {
+                std::lock_guard<std::mutex> lk(server->addThrottleMutex_);
+                server->addInFlight_.fetch_sub(1, std::memory_order_relaxed);
+                if (!server->addWaiters_.empty()) {
+                    wake = std::move(server->addWaiters_.front());
+                    server->addWaiters_.pop_front();
+                }
+            }
+            if (wake) {
+                wake();
+            }
         }
-    } _decr{[this]() noexcept { addInFlight_.fetch_sub(1, std::memory_order_relaxed); }};
+    } _decr{this};
     bool modelReadyFlag = true;
     // Convert MCP request → AddOptions, then route through ingestion service
     app::services::AddOptions aopts;

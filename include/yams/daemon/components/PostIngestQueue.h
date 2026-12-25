@@ -24,6 +24,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/ExtractionRouter.h>
 #include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/knowledge_graph_completion.h>
@@ -491,11 +492,13 @@ private:
 
     // Cold-path config mutex (entityProviders_, extractors_, titleExtractor_, callbacks)
     mutable std::mutex configMutex_;
-    std::vector<std::shared_ptr<extraction::IContentExtractor>> extractors_;
-    std::vector<std::shared_ptr<ExternalEntityProviderAdapter>> entityProviders_;
-    search::EntityExtractionFunc titleExtractor_;
-    DrainCallback drainCallback_;
-    LexicalDeltaCommittedCallback lexicalDeltaCommittedCallback_;
+    std::vector<std::shared_ptr<extraction::IContentExtractor>>
+        extractors_ YAMS_GUARDED_BY(configMutex_);
+    std::vector<std::shared_ptr<ExternalEntityProviderAdapter>>
+        entityProviders_ YAMS_GUARDED_BY(configMutex_);
+    search::EntityExtractionFunc titleExtractor_ YAMS_GUARDED_BY(configMutex_);
+    DrainCallback drainCallback_ YAMS_GUARDED_BY(configMutex_);
+    LexicalDeltaCommittedCallback lexicalDeltaCommittedCallback_ YAMS_GUARDED_BY(configMutex_);
 
     // Lifecycle & stage state
     mutable std::mutex lifecycleMutex_;
@@ -515,14 +518,17 @@ private:
 
     // Event-driven wake timers (one per stage, cleared on coroutine exit)
     mutable std::mutex wakeTimerMutex_;
-    std::array<std::shared_ptr<boost::asio::steady_timer>, kStageCount> wakeTimers_{};
+    std::array<std::shared_ptr<boost::asio::steady_timer>, kStageCount>
+        wakeTimers_ YAMS_GUARDED_BY(wakeTimerMutex_){};
 
     // Bounded deferred KG jobs retained when kg_jobs channel is saturated
     mutable std::mutex pendingKgMutex_;
-    std::deque<InternalEventBus::KgJob> pendingKgJobs_;
+    std::deque<InternalEventBus::KgJob> pendingKgJobs_ YAMS_GUARDED_BY(pendingKgMutex_);
     std::atomic<bool> pendingKgDrainScheduled_{false};
 
     // Cached EventBus channels (resolved once in constructor / start)
+    // Set once in the constructor. Metrics and tuning threads read these without a lock from the
+    // moment the queue is published, which is before start().
     std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestChannel_;
     std::shared_ptr<SpscQueue<InternalEventBus::PostIngestTask>> postIngestRpcChannel_;
     std::shared_ptr<SpscQueue<InternalEventBus::KgJob>> kgChannel_;

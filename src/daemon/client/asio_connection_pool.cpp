@@ -493,6 +493,11 @@ AsioConnectionPool::get_or_create(const TransportOptions& opts) {
     }
 }
 
+TransportOptions AsioConnectionPool::options() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return opts_;
+}
+
 void AsioConnectionPool::widen_timeouts(const TransportOptions& opts) {
     std::lock_guard<std::mutex> lk(mutex_);
     if (opts.headerTimeout > opts_.headerTimeout) {
@@ -780,10 +785,12 @@ awaitable<Result<std::shared_ptr<AsioConnection>>> AsioConnectionPool::create_co
         co_return Error{ErrorCode::SystemShutdown, "Connection pool is shut down"};
     }
 
-    auto conn = std::make_shared<AsioConnection>(opts_);
+    // Another client may widen the shared pool's timeouts while this connects.
+    const TransportOptions opts = options();
+    auto conn = std::make_shared<AsioConnection>(opts);
     auto socketMissing = [&]() {
         std::error_code ec;
-        return !std::filesystem::exists(opts_.socketPath, ec);
+        return !std::filesystem::exists(opts.socketPath, ec);
     };
 
     constexpr int kMaxRetries = 3;
@@ -815,7 +822,7 @@ awaitable<Result<std::shared_ptr<AsioConnection>>> AsioConnectionPool::create_co
                 continue;
             }
         }
-        socket_res = co_await async_connect_with_timeout(opts_, conn->strand);
+        socket_res = co_await async_connect_with_timeout(opts, conn->strand);
         if (socket_res) {
             break;
         }
@@ -875,11 +882,11 @@ awaitable<Result<std::shared_ptr<AsioConnection>>> AsioConnectionPool::create_co
     if (!socket_res) {
         if (socketMissing()) {
             spdlog::debug("[ConnectionPool::create_connection] socket not available: {}",
-                          opts_.socketPath.string());
+                          opts.socketPath.string());
             co_return Error{ErrorCode::NetworkError,
                             formatIpcFailure(IpcFailureKind::SocketMissing,
                                              "Daemon not started (socket not found at '" +
-                                                 opts_.socketPath.string() + "').")};
+                                                 opts.socketPath.string() + "').")};
         } else {
             spdlog::debug("[ConnectionPool::create_connection] socket_res is error: {}",
                           socket_res.error().message);
@@ -928,7 +935,7 @@ awaitable<Result<std::shared_ptr<AsioConnection>>> AsioConnectionPool::create_co
         if (elapsed_ms >= ipc_wait_warn_ms()) {
             spdlog::info(
                 "[IPCWait] stage=pool.create_connection slow elapsed_ms={} attempts={} socket='{}'",
-                elapsed_ms, attempts_used, opts_.socketPath.string());
+                elapsed_ms, attempts_used, opts.socketPath.string());
         }
     }
 

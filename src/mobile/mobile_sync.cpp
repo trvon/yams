@@ -26,12 +26,7 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
-#include <openssl/bio.h>
 #include <openssl/crypto.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
-#include <openssl/sha.h>
-#include <openssl/x509.h>
 
 #include <algorithm>
 #include <array>
@@ -296,7 +291,8 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     bool needsSave = false;
 
     std::error_code ec;
-    if (std::filesystem::exists(path, ec) && !ec) {
+    const bool fileExisted = std::filesystem::exists(path, ec) && !ec;
+    if (fileExisted) {
         std::ifstream in(path, std::ios::binary);
         if (!in) {
             return Error{ErrorCode::IOError, "failed to open sync state file for reading"};
@@ -380,6 +376,10 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     }
 
     if (state.localNodeId.empty()) {
+        if (fileExisted) {
+            return Error{ErrorCode::InvalidData,
+                         "persisted sync state is missing localNodeId; refusing silent reset"};
+        }
         auto rnd = generateRandomBytes16();
         if (!rnd) {
             return rnd.error();
@@ -391,6 +391,11 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     if (state.localPrivateKeyPem.empty() || state.localPublicKeyPem.empty() ||
         !yams::crypto::loadEd25519PrivateKey(state.localPrivateKeyPem) ||
         !yams::crypto::loadEd25519PublicKey(state.localPublicKeyPem)) {
+        if (fileExisted) {
+            return Error{ErrorCode::InvalidData,
+                         "persisted sync identity key is missing or invalid; refusing silent "
+                         "regeneration"};
+        }
         auto kp = yams::crypto::generateEd25519KeyPairPem();
         if (!kp) {
             return kp.error();
@@ -407,23 +412,6 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     }
 
     return state;
-}
-
-Result<std::string> computeSpkiPinFromPublicKeyPem(std::string_view publicKeyPem) {
-    auto keyRes = yams::crypto::loadEd25519PublicKey(publicKeyPem);
-    if (!keyRes) {
-        return Error{ErrorCode::InvalidData, "peer Ed25519 public key PEM is invalid"};
-    }
-    auto& key = keyRes.value();
-    unsigned char* der = nullptr;
-    const int derLen = i2d_PUBKEY(key.get(), &der);
-    if (derLen <= 0 || der == nullptr) {
-        return Error{ErrorCode::InternalError, "failed to DER-encode peer public key"};
-    }
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
-    SHA256(der, static_cast<std::size_t>(derLen), digest.data());
-    OPENSSL_free(der);
-    return yams::crypto::hexEncode(std::span<const std::uint8_t>(digest.data(), digest.size()));
 }
 
 Result<std::shared_ptr<const yams::memory_sync::WriterAuthenticator>>
@@ -548,40 +536,7 @@ bool isTextLikeForFts(std::string_view mimeType, std::span<const std::byte> byte
 }
 
 std::string base64Encode(std::span<const std::byte> bytes) {
-    static constexpr char kAlphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((bytes.size() + 2U) / 3U) * 4U);
-    std::size_t i = 0;
-    while (i + 3U <= bytes.size()) {
-        const std::uint32_t triple =
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i])) << 16U) |
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i + 1U])) << 8U) |
-            static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i + 2U]));
-        out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 6U) & 0x3FU]);
-        out.push_back(kAlphabet[triple & 0x3FU]);
-        i += 3U;
-    }
-    const std::size_t rem = bytes.size() - i;
-    if (rem == 1U) {
-        const std::uint32_t triple =
-            static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i])) << 16U;
-        out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
-        out.push_back('=');
-        out.push_back('=');
-    } else if (rem == 2U) {
-        const std::uint32_t triple =
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i])) << 16U) |
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i + 1U])) << 8U);
-        out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 6U) & 0x3FU]);
-        out.push_back('=');
-    }
-    return out;
+    return yams::crypto::base64Encode(bytes);
 }
 
 Result<PeerRecord> resolveLanQueryPeer(const PersistedSyncState& state,
@@ -615,163 +570,21 @@ Result<PeerRecord> resolveLanQueryPeer(const PersistedSyncState& state,
     return state.peers.at(ids.front());
 }
 
-Result<void> writeControlJsonFrame(yams::daemon::p2p::P2pConnection& connection,
-                                   const nlohmann::json& payload,
-                                   std::chrono::milliseconds timeout) {
-    const std::string text = payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    return connection.writeFrame(
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>(text.data()), text.size()),
-        timeout, yams::daemon::p2p::kP2pMaxControlFrameBytes);
-}
-
-Result<nlohmann::json> readControlJsonFrame(yams::daemon::p2p::P2pConnection& connection,
-                                            std::chrono::milliseconds timeout) {
-    auto frame = connection.readFrame(timeout, yams::daemon::p2p::kP2pMaxControlFrameBytes);
-    if (!frame) {
-        return frame.error();
-    }
-    const std::string_view text(reinterpret_cast<const char*>(frame.value().data()),
-                                frame.value().size());
-    auto parsed = nlohmann::json::parse(text, nullptr, false);
-    if (parsed.is_discarded() || !parsed.is_object()) {
-        return Error{ErrorCode::SerializationError, "invalid JSON in P2P query response"};
-    }
-    return parsed;
-}
-
-Result<yams::daemon::p2p::P2pConnection> connectQuerySession(const PersistedSyncState& state,
+Result<yams::daemon::p2p::P2pQueryClient> connectQueryClient(const PersistedSyncState& state,
                                                              const PeerRecord& peer,
                                                              std::chrono::milliseconds timeout) {
-    auto pinRes = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem);
-    if (!pinRes) {
-        return pinRes.error();
-    }
-    auto identityRes = yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem(state.localNodeId,
-                                                                         state.localPrivateKeyPem);
-    if (!identityRes) {
-        return identityRes.error();
-    }
-    const auto sessionTimeout =
-        std::chrono::milliseconds(std::max<std::int64_t>(timeout.count(), kMinSessionTimeoutMs));
-    auto connRes = yams::daemon::p2p::p2pConnect(yams::daemon::p2p::P2pClientOptions{
+    return yams::daemon::p2p::P2pQueryClient::connect(yams::daemon::p2p::P2pQueryClientOptions{
         .host = peer.host,
         .port = peer.port,
-        .identity = std::move(identityRes.value()),
-        .expectedPeerPin = pinRes.value(),
-        .allowUnpinnedPeer = false,
-        .connectTimeout = timeout,
-        .handshakeTimeout = timeout,
-        .sessionTimeout = sessionTimeout,
+        .localNodeId = state.localNodeId,
+        .localPrivateKeyPem = state.localPrivateKeyPem,
+        .peerNodeId = peer.nodeId,
+        .peerPublicKeyPem = peer.publicKeyPem,
+        .corpusId = peer.corpusId.empty() ? state.corpusId : peer.corpusId,
+        .corpusEpoch = peer.epoch > 0 ? peer.epoch : state.epoch,
+        .timeout = timeout,
+        .minSessionTimeout = std::chrono::milliseconds(kMinSessionTimeoutMs),
     });
-    if (!connRes) {
-        return connRes.error();
-    }
-    auto conn = std::move(connRes.value());
-    const std::string peerCorpus = peer.corpusId.empty() ? state.corpusId : peer.corpusId;
-    const std::uint64_t peerEpoch = peer.epoch > 0 ? peer.epoch : state.epoch;
-    nlohmann::json hello{
-        {"type", "hello"},
-        {"mode", "query"},
-        {"protocol", yams::daemon::p2p::kP2pProtocolVersion},
-        {"schema_version", yams::daemon::p2p::kP2pEnvelopeSchemaVersion},
-        {"node_id", state.localNodeId},
-        {"corpus_id", peerCorpus},
-        {"corpus_epoch", peerEpoch},
-        {"max_writer_advance", yams::daemon::p2p::kMaxP2pWriterAdvance},
-        {"max_writer_window_bytes", yams::daemon::p2p::kMaxP2pWriterWindowBytes},
-    };
-    if (auto written = writeControlJsonFrame(conn, hello, timeout); !written) {
-        conn.close();
-        return written.error();
-    }
-    auto ackRes = readControlJsonFrame(conn, timeout);
-    if (!ackRes) {
-        conn.close();
-        return ackRes.error();
-    }
-    const auto& ack = ackRes.value();
-    if (!ack.is_object()) {
-        conn.close();
-        return Error{ErrorCode::ValidationError, "invalid P2P query handshake response"};
-    }
-    const auto readAckString = [&](const char* key, std::string& out) -> bool {
-        const auto it = ack.find(key);
-        if (it == ack.end() || !it->is_string()) {
-            return false;
-        }
-        out = it->get<std::string>();
-        return true;
-    };
-    std::string ackType;
-    if (!readAckString("type", ackType) || ackType != "hello_ack") {
-        conn.close();
-        return Error{ErrorCode::ValidationError, "unexpected P2P query handshake response"};
-    }
-    const auto acceptedIt = ack.find("accepted");
-    if (acceptedIt == ack.end() || !acceptedIt->is_boolean()) {
-        conn.close();
-        return Error{ErrorCode::ValidationError, "P2P query handshake acceptance must be boolean"};
-    }
-    if (!acceptedIt->get<bool>()) {
-        conn.close();
-        std::string reason = "P2P query handshake rejected";
-        const auto errorIt = ack.find("error");
-        const auto reasonIt = ack.find("reason");
-        if (errorIt != ack.end() && errorIt->is_string()) {
-            reason = errorIt->get<std::string>();
-        } else if (reasonIt != ack.end() && reasonIt->is_string()) {
-            reason = reasonIt->get<std::string>();
-        }
-        const bool unsupported = reason.find("not configured") != std::string::npos ||
-                                 reason.find("not supported") != std::string::npos;
-        return Error{unsupported ? ErrorCode::NotSupported : ErrorCode::Unauthorized, reason};
-    }
-    std::string ackMode;
-    if (!readAckString("mode", ackMode) || ackMode != "query") {
-        conn.close();
-        return Error{ErrorCode::NotSupported, "peer does not support query mode"};
-    }
-    std::string ackNodeId;
-    if (!readAckString("node_id", ackNodeId) || conn.peerCertCn() != peer.nodeId ||
-        ackNodeId != peer.nodeId) {
-        conn.close();
-        return Error{ErrorCode::Unauthorized, "P2P query peer identity mismatch"};
-    }
-    if (const auto protocolIt = ack.find("protocol"); protocolIt != ack.end()) {
-        if (!protocolIt->is_number_unsigned() ||
-            protocolIt->get<std::uint32_t>() != yams::daemon::p2p::kP2pProtocolVersion) {
-            conn.close();
-            return Error{ErrorCode::NotSupported, "P2P query protocol version mismatch"};
-        }
-    }
-    if (const auto schemaIt = ack.find("schema_version"); schemaIt != ack.end()) {
-        if (!schemaIt->is_number_unsigned() ||
-            schemaIt->get<std::uint32_t>() != yams::daemon::p2p::kP2pEnvelopeSchemaVersion) {
-            conn.close();
-            return Error{ErrorCode::NotSupported, "P2P query schema version mismatch"};
-        }
-    }
-    if (const auto corpusIt = ack.find("corpus_id"); corpusIt != ack.end()) {
-        if (!corpusIt->is_string()) {
-            conn.close();
-            return Error{ErrorCode::ValidationError, "P2P query corpus id must be a string"};
-        }
-        if (corpusIt->get<std::string>() != peerCorpus) {
-            conn.close();
-            return Error{ErrorCode::Unauthorized, "P2P query corpus mismatch"};
-        }
-    }
-    if (const auto epochIt = ack.find("corpus_epoch"); epochIt != ack.end()) {
-        if (!epochIt->is_number_unsigned()) {
-            conn.close();
-            return Error{ErrorCode::ValidationError, "P2P query corpus epoch must be unsigned"};
-        }
-        if (epochIt->get<std::uint64_t>() != peerEpoch) {
-            conn.close();
-            return Error{ErrorCode::Unauthorized, "P2P query corpus epoch mismatch"};
-        }
-    }
-    return conn;
 }
 
 bool hasForeignCorpusProvenance(
@@ -1571,7 +1384,8 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         for (const auto& peer : groupPeers) {
             std::string spkiPin;
             if (!peer.publicKeyPem.empty()) {
-                if (auto pinRes = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem)) {
+                if (auto pinRes =
+                        yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(peer.publicKeyPem)) {
                     spkiPin = std::move(pinRes).value();
                     (void)client.enrollPeer(peer.nodeId, spkiPin);
                 }
@@ -1685,12 +1499,13 @@ Result<std::string> MobileSyncStore::remoteSearchJson(std::string_view requestJs
             std::min<std::uint64_t>(rawLimit, yams::daemon::p2p::kMaxP2pRemoteSearchLimit));
     }
 
-    nlohmann::json tagsArr = nlohmann::json::array();
+    std::vector<std::string> tags;
     if (req.contains("tags")) {
         if (!req["tags"].is_array() ||
             req["tags"].size() > yams::daemon::p2p::kMaxP2pRemoteSearchTags) {
             return Error{ErrorCode::InvalidArgument, "tags must be an array of at most 32 strings"};
         }
+        tags.reserve(req["tags"].size());
         for (const auto& entry : req["tags"]) {
             if (!entry.is_string() || entry.get_ref<const std::string&>().empty() ||
                 entry.get_ref<const std::string&>().size() >
@@ -1698,7 +1513,7 @@ Result<std::string> MobileSyncStore::remoteSearchJson(std::string_view requestJs
                 return Error{ErrorCode::InvalidArgument,
                              "tags must contain non-empty strings <= 256 bytes"};
             }
-            tagsArr.push_back(entry);
+            tags.push_back(entry.get<std::string>());
         }
     }
 
@@ -1752,71 +1567,18 @@ Result<std::string> MobileSyncStore::remoteSearchJson(std::string_view requestJs
     const auto& peer = peerRes.value();
 
     const auto timeout = std::chrono::milliseconds(timeoutMs);
-    auto connRes = connectQuerySession(state, peer, timeout);
-    if (!connRes) {
-        return connRes.error();
+    auto clientRes = connectQueryClient(state, peer, timeout);
+    if (!clientRes) {
+        return clientRes.error();
     }
-    auto conn = std::move(connRes.value());
-
-    nlohmann::json searchFrame{
-        {"type", "remote_search"},
-        {"query", query},
-        {"limit", limit},
-        {"tags", std::move(tagsArr)},
-        {"search_type", std::move(searchType)},
-    };
-    if (auto written = writeControlJsonFrame(conn, searchFrame, timeout); !written) {
-        conn.close();
-        return written.error();
-    }
-
-    auto respRes = readControlJsonFrame(conn, timeout);
-    (void)writeControlJsonFrame(conn, nlohmann::json{{"type", "bye"}},
-                                std::min(timeout, std::chrono::milliseconds(500)));
-    conn.close();
-
-    if (!respRes) {
-        return respRes.error();
-    }
-    auto resp = std::move(respRes.value());
-    if (!resp.is_object()) {
-        return Error{ErrorCode::ValidationError, "invalid remote_search response"};
-    }
-    const auto respTypeIt = resp.find("type");
-    if (respTypeIt == resp.end() || !respTypeIt->is_string() ||
-        respTypeIt->get<std::string>() != "remote_search_result") {
-        return Error{ErrorCode::ValidationError, "unexpected remote_search response type"};
-    }
-    const auto respOkIt = resp.find("ok");
-    if (respOkIt == resp.end() || !respOkIt->is_boolean()) {
-        return Error{ErrorCode::ValidationError, "remote_search ok must be boolean"};
-    }
-    if (!respOkIt->get<bool>()) {
-        std::string error = "remote search failed";
-        if (const auto errorIt = resp.find("error"); errorIt != resp.end()) {
-            if (!errorIt->is_string()) {
-                return Error{ErrorCode::ValidationError, "remote_search error must be a string"};
-            }
-            error = errorIt->get<std::string>();
-        }
-        ErrorCode code = ErrorCode::InternalError;
-        if (error.find("scope") != std::string::npos ||
-            error.find("allowed") != std::string::npos ||
-            error.find("unauthorized") != std::string::npos) {
-            code = ErrorCode::Unauthorized;
-        } else if (error.find("invalid") != std::string::npos ||
-                   error.find("must be") != std::string::npos) {
-            code = ErrorCode::InvalidArgument;
-        } else if (error.find("cancel") != std::string::npos) {
-            code = ErrorCode::OperationCancelled;
-        }
-        return Error{code, error};
-    }
-    if (!resp.contains("results") || !resp["results"].is_array()) {
-        return Error{ErrorCode::ValidationError, "remote_search response missing results array"};
-    }
-    resp["peerNodeId"] = peer.nodeId;
-    return resp.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    return clientRes.value().remoteSearchJson(
+        yams::daemon::p2p::P2pRemoteSearchRequest{
+            .query = query,
+            .limit = limit,
+            .tags = std::move(tags),
+            .searchType = std::move(searchType),
+        },
+        timeout);
 }
 
 Result<std::string> MobileSyncStore::remoteFetchJson(std::string_view requestJson) {
@@ -1915,96 +1677,22 @@ Result<std::string> MobileSyncStore::remoteFetchJson(std::string_view requestJso
     const auto& peer = peerRes.value();
 
     const auto timeout = std::chrono::milliseconds(timeoutMs);
-    auto connRes = connectQuerySession(state, peer, timeout);
-    if (!connRes) {
-        return connRes.error();
+    auto clientRes = connectQueryClient(state, peer, timeout);
+    if (!clientRes) {
+        return clientRes.error();
     }
-    auto conn = std::move(connRes.value());
-
-    nlohmann::json fetchFrame{
-        {"type", "remote_fetch"},
-        {"hash", requestedHash},
-        {"max_bytes", maxBytes},
-    };
-    if (auto written = writeControlJsonFrame(conn, fetchFrame, timeout); !written) {
-        conn.close();
-        return written.error();
+    auto fetchedRes = clientRes.value().remoteFetch(
+        yams::daemon::p2p::P2pRemoteFetchRequest{.hash = requestedHash, .maxBytes = maxBytes},
+        timeout);
+    clientRes.value().close();
+    if (!fetchedRes) {
+        return fetchedRes.error();
     }
-
-    auto metaRes = readControlJsonFrame(conn, timeout);
-    if (!metaRes) {
-        conn.close();
-        return metaRes.error();
-    }
-    const auto& meta = metaRes.value();
-    if (!meta.is_object()) {
-        conn.close();
+    auto meta = nlohmann::json::parse(fetchedRes.value().metadataJson, nullptr, false);
+    if (meta.is_discarded() || !meta.is_object()) {
         return Error{ErrorCode::ValidationError, "invalid remote_fetch metadata response"};
     }
-    const auto readMetaString = [&](const char* key, std::string& out) -> bool {
-        const auto it = meta.find(key);
-        if (it == meta.end() || !it->is_string()) {
-            return false;
-        }
-        out = it->get<std::string>();
-        return true;
-    };
-    std::string metaType;
-    if (!readMetaString("type", metaType) || metaType != "remote_fetch_meta") {
-        conn.close();
-        return Error{ErrorCode::ValidationError, "unexpected remote_fetch response type"};
-    }
-    const auto metaOkIt = meta.find("ok");
-    if (metaOkIt == meta.end() || !metaOkIt->is_boolean()) {
-        conn.close();
-        return Error{ErrorCode::ValidationError, "remote_fetch ok must be boolean"};
-    }
-    if (!metaOkIt->get<bool>()) {
-        std::string error = "remote fetch failed";
-        if (const auto errorIt = meta.find("error"); errorIt != meta.end()) {
-            if (!errorIt->is_string()) {
-                conn.close();
-                return Error{ErrorCode::ValidationError, "remote_fetch error must be a string"};
-            }
-            error = errorIt->get<std::string>();
-        }
-        (void)writeControlJsonFrame(conn, nlohmann::json{{"type", "bye"}},
-                                    std::min(timeout, std::chrono::milliseconds(500)));
-        conn.close();
-        ErrorCode code = ErrorCode::NotFound;
-        if (error.find("max_bytes") != std::string::npos ||
-            error.find("maxBytes") != std::string::npos) {
-            code = ErrorCode::InvalidArgument;
-        } else if (error.find("scope") != std::string::npos ||
-                   error.find("allowed") != std::string::npos ||
-                   error.find("unauthorized") != std::string::npos) {
-            code = ErrorCode::Unauthorized;
-        } else if (error.find("cancel") != std::string::npos) {
-            code = ErrorCode::OperationCancelled;
-        }
-        return Error{code, error};
-    }
-
-    auto payloadRes = conn.readFrame(
-        timeout, std::min<std::size_t>(maxBytes, yams::daemon::p2p::kP2pMaxValuePayloadBytes));
-    (void)writeControlJsonFrame(conn, nlohmann::json{{"type", "bye"}},
-                                std::min(timeout, std::chrono::milliseconds(500)));
-    conn.close();
-
-    if (!payloadRes) {
-        return payloadRes.error();
-    }
-    const auto& payload = payloadRes.value();
-    if (payload.size() > maxBytes) {
-        return Error{ErrorCode::InvalidData, "remote fetch payload exceeded max_bytes"};
-    }
-
-    // Cryptographically verify fetched bytes against the requested SHA-256 digest.
-    const std::string computedHash =
-        yams::crypto::SHA256Hasher::hash(std::span<const std::byte>(payload));
-    if (computedHash != requestedHash) {
-        return Error{ErrorCode::InvalidData, "remote fetch SHA-256 digest mismatch"};
-    }
+    const auto& payload = fetchedRes.value().payload;
 
     const auto readOptionalMetaString =
         [&](const char* key, const std::string& defaultValue) -> Result<std::string> {

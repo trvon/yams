@@ -788,3 +788,86 @@ TEST_CASE("P2P hello rejects a previously pinned peer with a changed key",
     CHECK(pair.server.error().code == yams::ErrorCode::Unauthorized);
     CHECK(serverTrust.pinnedPin("client-node") == std::string(64, '0'));
 }
+
+TEST_CASE("computeSpkiPinFromPublicKeyPem matches TlsIdentity::spkiPin and rejects invalid PEM",
+          "[daemon][p2p][trust]") {
+    auto keyPair = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(keyPair.has_value());
+    auto id = TlsIdentity::fromPrivateKeyPem("pin-node", keyPair.value().privateKeyPem);
+    REQUIRE(id.has_value());
+
+    auto computed = yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(keyPair.value().publicKeyPem);
+    REQUIRE(computed.has_value());
+    CHECK(computed.value() == id.value().spkiPin());
+
+    auto invalid = yams::daemon::p2p::computeSpkiPinFromPublicKeyPem("not-a-pem");
+    REQUIRE_FALSE(invalid.has_value());
+    CHECK(invalid.error().code == yams::ErrorCode::InvalidData);
+}
+
+TEST_CASE("P2pQueryClient accepts legacy sparse handshake and rejects nested query response",
+          "[daemon][p2p][query][network]") {
+    auto serverKey = yams::memory_sync::generateWriterKeyPair();
+    auto clientKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(serverKey.has_value());
+    REQUIRE(clientKey.has_value());
+    auto serverId = TlsIdentity::fromPrivateKeyPem("srv-query", serverKey.value().privateKeyPem);
+    REQUIRE(serverId.has_value());
+    auto clientId = TlsIdentity::fromPrivateKeyPem("cli-query", clientKey.value().privateKeyPem);
+    REQUIRE(clientId.has_value());
+
+    const std::string clientPin = clientId.value().spkiPin();
+    std::promise<void> donePromise;
+    auto doneFuture = donePromise.get_future();
+    P2pListener listener(P2pListener::Options{.host = "127.0.0.1",
+                                              .port = 0,
+                                              .identity = std::move(serverId.value()),
+                                              .allowedPeerPins = {clientPin},
+                                              .allowUnpinnedPeers = false,
+                                              .handshakeTimeout = 2s,
+                                              .maxConcurrentSessions = 1});
+    listener.setHandler([&](P2pConnection conn) {
+        (void)conn.readFrame(2s); // hello
+        // Older query peers acknowledged only the fields required to establish query mode.
+        const nlohmann::json ack{
+            {"type", "hello_ack"}, {"accepted", true}, {"mode", "query"}, {"node_id", "srv-query"}};
+        const auto ackStr = ack.dump();
+        (void)conn.writeFrame(std::span<const std::byte>(
+                                  reinterpret_cast<const std::byte*>(ackStr.data()), ackStr.size()),
+                              2s);
+        (void)conn.readFrame(2s); // remote_search
+        // Send a deeply nested JSON payload exceeding kMaxP2pJsonNestingDepth (32).
+        std::string nested = "{\"type\":\"remote_search_result\",\"ok\":true,\"results\":";
+        nested.append(48, '[');
+        nested.append(48, ']');
+        nested.push_back('}');
+        (void)conn.writeFrame(std::span<const std::byte>(
+                                  reinterpret_cast<const std::byte*>(nested.data()), nested.size()),
+                              2s);
+        conn.close();
+        donePromise.set_value();
+    });
+    REQUIRE(listener.start().has_value());
+
+    auto clientRes = yams::daemon::p2p::P2pQueryClient::connect({
+        .host = "127.0.0.1",
+        .port = listener.boundPort(),
+        .localNodeId = "cli-query",
+        .localPrivateKeyPem = clientKey.value().privateKeyPem,
+        .peerNodeId = "srv-query",
+        .peerPublicKeyPem = serverKey.value().publicKeyPem,
+        .corpusId = "q-corpus",
+        .corpusEpoch = 3,
+        .timeout = 2s,
+        .minSessionTimeout = 2s,
+    });
+    REQUIRE(clientRes.has_value());
+    auto searchRes = clientRes.value().remoteSearchJson(
+        {.query = "hello", .limit = 5, .tags = {}, .searchType = "hybrid"}, 2s);
+    REQUIRE_FALSE(searchRes.has_value());
+    CHECK(searchRes.error().code == yams::ErrorCode::ValidationError);
+
+    clientRes.value().close();
+    REQUIRE(doneFuture.wait_for(3s) == std::future_status::ready);
+    listener.stop();
+}

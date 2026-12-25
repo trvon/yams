@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <mutex>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <malloc/malloc.h>
@@ -20,6 +21,7 @@
 #include <boost/asio/use_future.hpp>
 #include <yams/api/content_store.h>
 #include <yams/core/cpp23_features.hpp>
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/InternalEventBus.h>
 
 #include <yams/daemon/components/ResourceGovernor.h>
@@ -45,7 +47,10 @@ std::atomic<uint8_t> gPostIngestScaleTestMode{
     yams::features::to_underlying(TuningManager::PostIngestScaleTestMode::Normal)};
 
 // Active tuning manager used by static wakeup notifications.
-std::atomic<TuningManager*> gActiveTuningManager{nullptr};
+// notifyWakeup() posts to the manager under this lock. Once stop() has cleared the pointer, no
+// thread can still reach the manager, and stop()'s own post drains the wakeups sent before it.
+std::mutex gActiveTuningManagerMutex;
+TuningManager* gActiveTuningManager YAMS_GUARDED_BY(gActiveTuningManagerMutex){nullptr};
 
 // Coalesce repeated wakeup notifications while a timer cancel is already queued.
 std::atomic<bool> gWakeupPosted{false};
@@ -185,7 +190,10 @@ void TuningManager::start() {
         return;
 
     gWakeupPosted.store(false, std::memory_order_release);
-    gActiveTuningManager.store(this, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(gActiveTuningManagerMutex);
+        gActiveTuningManager = this;
+    }
 
     // Issue 3 fix: reset all hysteresis counters on start()
     lastOnnxMax_ = lastOnnxGliner_ = lastOnnxEmbed_ = lastOnnxReranker_ = 0;
@@ -227,9 +235,12 @@ void TuningManager::stop() {
     if (!running_.exchange(false))
         return;
 
-    TuningManager* expected = this;
-    (void)gActiveTuningManager.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel,
-                                                       std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lock(gActiveTuningManagerMutex);
+        if (gActiveTuningManager == this) {
+            gActiveTuningManager = nullptr;
+        }
+    }
 
     auto wakeDrain = std::make_shared<std::promise<void>>();
     auto wakeDrainFuture = wakeDrain->get_future();
@@ -263,7 +274,11 @@ void TuningManager::stop() {
 }
 
 void TuningManager::notifyWakeup() {
-    TuningManager* manager = gActiveTuningManager.load(std::memory_order_acquire);
+    if (gWakeupPosted.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(gActiveTuningManagerMutex);
+    TuningManager* manager = gActiveTuningManager;
     if (!manager || !manager->running_.load(std::memory_order_acquire)) {
         return;
     }

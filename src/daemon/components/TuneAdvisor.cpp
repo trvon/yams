@@ -2,11 +2,17 @@
 // Most of TuneAdvisor is header-only, but detectSystemMemory() requires
 // platform headers that would pollute the public interface.
 
+#include <yams/common/transparent_hash.h>
+#include <yams/core/cpp23_features.hpp>
 #include <yams/daemon/components/TuneAdvisor.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -69,6 +75,187 @@ uint64_t TuneAdvisor::detectSystemMemory() {
 // static inline override slots, and the YAMS_TESTING-conditional members.
 // ---------------------------------------------------------------------------
 
+namespace {
+
+bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la =
+            (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+        const unsigned char lb =
+            (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view trimLeadingAsciiSpace(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' ||
+                            s[i] == '\f' || s[i] == '\v')) {
+        ++i;
+    }
+    return s.substr(i);
+}
+
+std::optional<unsigned long long> parseLeadingUnsignedDecimal(std::string_view raw) noexcept {
+    const std::string_view s = trimLeadingAsciiSpace(raw);
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    std::size_t i = 0;
+    if (s[i] == '+') {
+        ++i;
+    }
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') {
+        return std::nullopt;
+    }
+    constexpr unsigned long long kMax = std::numeric_limits<unsigned long long>::max();
+    unsigned long long acc = 0;
+    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+        const unsigned long long digit = static_cast<unsigned long long>(s[i] - '0');
+        if (acc > (kMax - digit) / 10ULL) {
+            return std::nullopt;
+        }
+        acc = acc * 10ULL + digit;
+    }
+    return acc;
+}
+
+std::optional<long long> parseLeadingSignedDecimal(std::string_view raw) noexcept {
+    const std::string_view s = trimLeadingAsciiSpace(raw);
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    std::size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (s[i] == '+') {
+        ++i;
+    }
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') {
+        return std::nullopt;
+    }
+    constexpr unsigned long long kMaxNeg =
+        static_cast<unsigned long long>(std::numeric_limits<long long>::max()) + 1ULL;
+    const unsigned long long limit =
+        neg ? kMaxNeg : static_cast<unsigned long long>(std::numeric_limits<long long>::max());
+    unsigned long long acc = 0;
+    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+        const unsigned long long digit = static_cast<unsigned long long>(s[i] - '0');
+        if (acc > (limit - digit) / 10ULL) {
+            return std::nullopt;
+        }
+        acc = acc * 10ULL + digit;
+    }
+    if (neg) {
+        if (acc == kMaxNeg) {
+            return std::numeric_limits<long long>::min();
+        }
+        return -static_cast<long long>(acc);
+    }
+    return static_cast<long long>(acc);
+}
+
+std::optional<double> parseLeadingDoubleDecimal(std::string_view raw) noexcept {
+    const std::string_view s = trimLeadingAsciiSpace(raw);
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    std::size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (s[i] == '+') {
+        ++i;
+    }
+    double val = 0.0;
+    bool hasDigits = false;
+    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+        val = val * 10.0 + static_cast<double>(s[i] - '0');
+        hasDigits = true;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        double scale = 0.1;
+        for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+            val += static_cast<double>(s[i] - '0') * scale;
+            scale *= 0.1;
+            hasDigits = true;
+        }
+    }
+    if (!hasDigits) {
+        return std::nullopt;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        std::size_t j = i + 1;
+        bool expNeg = false;
+        if (j < s.size() && (s[j] == '-' || s[j] == '+')) {
+            expNeg = (s[j] == '-');
+            ++j;
+        }
+        if (j < s.size() && s[j] >= '0' && s[j] <= '9') {
+            int expVal = 0;
+            for (; j < s.size() && s[j] >= '0' && s[j] <= '9'; ++j) {
+                if (expVal < 1000) {
+                    expVal = expVal * 10 + (s[j] - '0');
+                }
+            }
+            val *= std::pow(10.0, expNeg ? -expVal : expVal);
+        }
+    }
+    return neg ? -val : val;
+}
+
+struct CompatibilityEnvSnapshot {
+    yams::common::StringHashMap<std::string> values;
+};
+
+constexpr std::uint8_t kEnvUninit = 0;
+constexpr std::uint8_t kEnvEmpty = 1;
+constexpr std::uint8_t kEnvPopulated = 2;
+
+std::mutex& envPublishMutex() {
+    static auto* m = new std::mutex();
+    return *m;
+}
+
+yams::features::AtomicSharedPtr<const CompatibilityEnvSnapshot>& envSnapshotPtr() {
+    static auto* p = new yams::features::AtomicSharedPtr<const CompatibilityEnvSnapshot>();
+    return *p;
+}
+
+std::atomic<std::uint8_t>& envSnapshotState() {
+    static auto* s = new std::atomic<std::uint8_t>(kEnvUninit);
+    return *s;
+}
+
+std::atomic<std::uint64_t>& envSnapshotGeneration() {
+    static auto* g = new std::atomic<std::uint64_t>(0);
+    return *g;
+}
+
+std::shared_ptr<const CompatibilityEnvSnapshot> buildEnvSnapshot() {
+    auto raw = yams::config::snapshot_environment_prefix("YAMS_");
+    auto snap = std::make_shared<CompatibilityEnvSnapshot>();
+    snap->values.reserve(raw.size());
+    for (auto& [k, v] : raw) {
+        snap->values.emplace(std::move(k), std::move(v));
+    }
+    return snap;
+}
+
+} // namespace
+
 TuneAdvisor::Profile TuneAdvisor::tuningProfile() {
     int ov = tuningProfileOverride_.load(std::memory_order_relaxed);
     if (ov == 1)
@@ -78,12 +265,10 @@ TuneAdvisor::Profile TuneAdvisor::tuningProfile() {
     if (ov == 3)
         return Profile::Aggressive;
     if (const char* s = compatibilityEnvironment("YAMS_TUNING_PROFILE")) {
-        std::string v{s};
-        for (auto& c : v)
-            c = static_cast<char>(std::tolower(c));
-        if (v == "efficient" || v == "conservative")
+        const std::string_view v{s};
+        if (asciiEqualsIgnoreCase(v, "efficient") || asciiEqualsIgnoreCase(v, "conservative"))
             return Profile::Efficient;
-        if (v == "aggressive")
+        if (asciiEqualsIgnoreCase(v, "aggressive"))
             return Profile::Aggressive;
     }
     return Profile::Balanced;
@@ -313,29 +498,60 @@ void TuneAdvisor::resetPostIngestRuntimeStateForNewLifecycle() noexcept {
 
 void TuneAdvisor::ignoreInvalidEnvParseFailure() noexcept {}
 
-std::mutex& TuneAdvisor::compatibilityEnvironmentSnapshotMutex() {
-    static auto* mutex = new std::mutex();
-    return *mutex;
+void TuneAdvisor::refreshCompatibilityEnvironmentSnapshotImpl() {
+    // Capture ambient environment outside the publication mutex to preserve lock ordering.
+    auto snap = buildEnvSnapshot();
+    const std::uint8_t nextState = snap->values.empty() ? kEnvEmpty : kEnvPopulated;
+    std::lock_guard lock(envPublishMutex());
+    envSnapshotPtr().store(std::move(snap), std::memory_order_release);
+    envSnapshotGeneration().fetch_add(1, std::memory_order_release);
+    envSnapshotState().store(nextState, std::memory_order_release);
 }
 
-std::map<std::string, std::string>& TuneAdvisor::compatibilityEnvironmentSnapshot() {
-    static auto* snapshot = new std::map<std::string, std::string>();
-    return *snapshot;
-}
-
-bool& TuneAdvisor::compatibilityEnvironmentSnapshotInitialized() {
-    static auto* initialized = new bool(false);
-    return *initialized;
+const char* TuneAdvisor::compatibilityEnvironmentProduction(const char* name) {
+    if (name == nullptr) {
+        return nullptr;
+    }
+    std::uint8_t state = envSnapshotState().load(std::memory_order_acquire);
+    if (state == kEnvEmpty) {
+        return nullptr;
+    }
+    if (state == kEnvUninit) {
+        auto snap = buildEnvSnapshot();
+        const std::uint8_t nextState = snap->values.empty() ? kEnvEmpty : kEnvPopulated;
+        std::lock_guard lock(envPublishMutex());
+        if (envSnapshotState().load(std::memory_order_relaxed) == kEnvUninit) {
+            envSnapshotPtr().store(std::move(snap), std::memory_order_release);
+            envSnapshotGeneration().fetch_add(1, std::memory_order_release);
+            envSnapshotState().store(nextState, std::memory_order_release);
+        }
+        state = envSnapshotState().load(std::memory_order_acquire);
+        if (state == kEnvEmpty) {
+            return nullptr;
+        }
+    }
+    thread_local std::uint64_t tlsGeneration = 0;
+    thread_local std::shared_ptr<const CompatibilityEnvSnapshot> tlsPinnedSnap;
+    const std::uint64_t currentGen = envSnapshotGeneration().load(std::memory_order_acquire);
+    if (tlsGeneration != currentGen || !tlsPinnedSnap) {
+        tlsPinnedSnap = envSnapshotPtr().load(std::memory_order_acquire);
+        tlsGeneration = currentGen;
+    }
+    if (!tlsPinnedSnap) {
+        return nullptr;
+    }
+    const auto it = tlsPinnedSnap->values.find(std::string_view{name});
+    return it == tlsPinnedSnap->values.end() ? nullptr : it->second.c_str();
 }
 
 std::optional<bool> TuneAdvisor::parseExplicitBoolEnvNow(const char* name) {
     if (const char* s = compatibilityEnvironment(name)) {
-        std::string v{s};
-        std::transform(v.begin(), v.end(), v.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (v == "0" || v == "false" || v == "off" || v == "no")
+        const std::string_view v{s};
+        if (v == "0" || asciiEqualsIgnoreCase(v, "false") || asciiEqualsIgnoreCase(v, "off") ||
+            asciiEqualsIgnoreCase(v, "no"))
             return false;
-        if (v == "1" || v == "true" || v == "on" || v == "yes")
+        if (v == "1" || asciiEqualsIgnoreCase(v, "true") || asciiEqualsIgnoreCase(v, "on") ||
+            asciiEqualsIgnoreCase(v, "yes"))
             return true;
     }
     return std::nullopt;
@@ -344,12 +560,12 @@ std::optional<bool> TuneAdvisor::parseExplicitBoolEnvNow(const char* name) {
 std::optional<uint32_t> TuneAdvisor::parseBoundedUintEnvNow(const char* name, uint32_t minValue,
                                                             uint32_t maxValue) {
     if (const char* s = compatibilityEnvironment(name)) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= minValue && v <= maxValue)
+        if (const auto parsed = parseLeadingUnsignedDecimal(s);
+            parsed.has_value() && *parsed <= std::numeric_limits<uint32_t>::max()) {
+            const auto v = static_cast<uint32_t>(*parsed);
+            if (v >= minValue && v <= maxValue) {
                 return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
+            }
         }
     }
     return std::nullopt;
@@ -358,12 +574,11 @@ std::optional<uint32_t> TuneAdvisor::parseBoundedUintEnvNow(const char* name, ui
 std::optional<uint64_t> TuneAdvisor::parseBoundedUint64EnvNow(const char* name, uint64_t minValue,
                                                               uint64_t maxValue) {
     if (const char* s = compatibilityEnvironment(name)) {
-        try {
-            uint64_t v = static_cast<uint64_t>(std::stoull(s));
-            if (v >= minValue && v <= maxValue)
+        if (const auto parsed = parseLeadingUnsignedDecimal(s); parsed.has_value()) {
+            const auto v = static_cast<uint64_t>(*parsed);
+            if (v >= minValue && v <= maxValue) {
                 return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
+            }
         }
     }
     return std::nullopt;
@@ -372,12 +587,13 @@ std::optional<uint64_t> TuneAdvisor::parseBoundedUint64EnvNow(const char* name, 
 std::optional<int> TuneAdvisor::parseBoundedIntEnvNow(const char* name, int minValue,
                                                       int maxValue) {
     if (const char* s = compatibilityEnvironment(name)) {
-        try {
-            int v = std::stoi(s);
-            if (v >= minValue && v <= maxValue)
+        if (const auto parsed = parseLeadingSignedDecimal(s);
+            parsed.has_value() && *parsed >= std::numeric_limits<int>::min() &&
+            *parsed <= std::numeric_limits<int>::max()) {
+            const auto v = static_cast<int>(*parsed);
+            if (v >= minValue && v <= maxValue) {
                 return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
+            }
         }
     }
     return std::nullopt;
@@ -429,12 +645,11 @@ double TuneAdvisor::readPositiveDoubleOverride(const std::atomic<double>& overri
 std::optional<double> TuneAdvisor::parseBoundedDoubleEnvNow(const char* name, double minValue,
                                                             double maxValue, double scale) {
     if (const char* s = compatibilityEnvironment(name)) {
-        try {
-            double v = std::stod(s) * scale;
-            if (v >= minValue && v <= maxValue)
+        if (const auto parsed = parseLeadingDoubleDecimal(s); parsed.has_value()) {
+            const double v = *parsed * scale;
+            if (v >= minValue && v <= maxValue) {
                 return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
+            }
         }
     }
     return std::nullopt;
@@ -530,165 +745,97 @@ unsigned TuneAdvisor::embedPauseMs() {
 }
 
 uint32_t TuneAdvisor::chunkSize() {
-    uint32_t def = 512u * 1024u;
-    if (const char* cs = compatibilityEnvironment("YAMS_CHUNK_SIZE")) {
-        try {
-            auto v = static_cast<uint64_t>(std::stoull(cs));
-            if (v >= 4ull * 1024ull && v <= 8ull * 1024ull * 1024ull)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return static_cast<uint32_t>(
+        parseBoundedUint64EnvNow("YAMS_CHUNK_SIZE", 4ull * 1024ull, 8ull * 1024ull * 1024ull)
+            .value_or(512u * 1024u));
 }
 
 uint32_t TuneAdvisor::writerBudgetBytesPerTurn() {
     if (auto snap = TuningSnapshotRegistry::instance().get()) {
         return static_cast<uint32_t>(snap->writerBudgetBytesPerTurn);
     }
-    uint32_t def = 3072u * 1024u; // 3 MiB
-    if (const char* wb = compatibilityEnvironment("YAMS_WRITER_BUDGET_BYTES")) {
-        try {
-            auto v = static_cast<uint64_t>(std::stoull(wb));
-            if (v >= 64ull * 1024ull && v <= 64ull * 1024ull * 1024ull)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return static_cast<uint32_t>(parseBoundedUint64EnvNow("YAMS_WRITER_BUDGET_BYTES",
+                                                          64ull * 1024ull,
+                                                          64ull * 1024ull * 1024ull)
+                                     .value_or(3072u * 1024u));
 }
 
 std::size_t TuneAdvisor::serverMaxInflightPerConn() {
     if (auto snap = TuningSnapshotRegistry::instance().get()) {
         return snap->serverMaxInflightPerConn;
     }
-    if (const char* s = compatibilityEnvironment("YAMS_SERVER_MAX_INFLIGHT")) {
-        try {
-            std::size_t v = static_cast<std::size_t>(std::stoul(s));
-            if (v > 0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return static_cast<std::size_t>(64);
+    return static_cast<std::size_t>(
+        parseBoundedUint64EnvNow("YAMS_SERVER_MAX_INFLIGHT", 1ull,
+                                 std::numeric_limits<std::size_t>::max())
+            .value_or(64ull));
 }
 
 std::size_t TuneAdvisor::serverQueueFramesCap() {
     if (auto snap = TuningSnapshotRegistry::instance().get()) {
         return snap->serverQueueFramesCap;
     }
-    if (const char* s = compatibilityEnvironment("YAMS_SERVER_QUEUE_FRAMES_CAP")) {
-        try {
-            std::size_t v = static_cast<std::size_t>(std::stoul(s));
-            if (v > 0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return static_cast<std::size_t>(1024);
+    return static_cast<std::size_t>(
+        parseBoundedUint64EnvNow("YAMS_SERVER_QUEUE_FRAMES_CAP", 1ull,
+                                 std::numeric_limits<std::size_t>::max())
+            .value_or(1024ull));
 }
 
 std::size_t TuneAdvisor::serverQueueBytesCap() {
     if (auto snap = TuningSnapshotRegistry::instance().get()) {
         return snap->serverQueueBytesCap;
     }
-    if (const char* s = compatibilityEnvironment("YAMS_SERVER_QUEUE_BYTES_CAP")) {
-        try {
-            std::size_t v = static_cast<std::size_t>(std::stoul(s));
-            if (v >= 1024)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return static_cast<std::size_t>(128ull * 1024ull * 1024ull);
+    return static_cast<std::size_t>(
+        parseBoundedUint64EnvNow("YAMS_SERVER_QUEUE_BYTES_CAP", 1024ull,
+                                 std::numeric_limits<std::size_t>::max())
+            .value_or(128ull * 1024ull * 1024ull));
 }
 
 std::size_t TuneAdvisor::serverWriterBudgetBytesPerTurn() {
     if (auto snap = TuningSnapshotRegistry::instance().get()) {
         return snap->serverWriterBudgetBytesPerTurn;
     }
-    if (const char* s = compatibilityEnvironment("YAMS_SERVER_WRITER_BUDGET_BYTES")) {
-        try {
-            std::size_t v = static_cast<std::size_t>(std::stoul(s));
-            if (v >= 4096)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return static_cast<std::size_t>(8ull * 1024ull * 1024ull);
+    return static_cast<std::size_t>(
+        parseBoundedUint64EnvNow("YAMS_SERVER_WRITER_BUDGET_BYTES", 4096ull,
+                                 std::numeric_limits<std::size_t>::max())
+            .value_or(8ull * 1024ull * 1024ull));
 }
 
 std::size_t TuneAdvisor::serverWriterBudgetMaxBytesPerTurn() {
     if (auto snap = TuningSnapshotRegistry::instance().get()) {
         return snap->serverWriterBudgetMaxBytesPerTurn;
     }
-    std::size_t def = 8ull * 1024ull * 1024ull;
-    if (const char* mb = compatibilityEnvironment("YAMS_SERVER_WRITER_BUDGET_MAX")) {
-        try {
-            auto v = static_cast<std::size_t>(std::stoul(mb));
-            if (v >= 4096)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return static_cast<std::size_t>(
+        parseBoundedUint64EnvNow("YAMS_SERVER_WRITER_BUDGET_MAX", 4096ull,
+                                 std::numeric_limits<std::size_t>::max())
+            .value_or(8ull * 1024ull * 1024ull));
 }
 
 uint64_t TuneAdvisor::maxWorkerQueue(size_t workerThreads) {
-    if (const char* s = compatibilityEnvironment("YAMS_MAX_WORKER_QUEUE")) {
-        try {
-            return static_cast<uint64_t>(std::stoull(s));
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
+    if (auto env = parseBoundedUint64EnvNow("YAMS_MAX_WORKER_QUEUE", 0ull,
+                                            std::numeric_limits<uint64_t>::max())) {
+        return *env;
     }
     if (workerThreads == 0)
         return 0; // unknown
-    double scale = profileScale();
-    if (scale < 0.5)
-        scale = 0.5;
-    double multiplier = 2.0 * scale;
-    auto derived = static_cast<uint64_t>(
-        std::max(1.0, std::ceil(static_cast<double>(workerThreads) * multiplier)));
-    return derived;
+    double scale = std::max(0.5, profileScale());
+    return static_cast<uint64_t>(
+        std::max(1.0, std::ceil(static_cast<double>(workerThreads) * (2.0 * scale))));
 }
 
 uint64_t TuneAdvisor::maxMuxBytes() {
     constexpr uint64_t kBase = 256ull * 1024ull * 1024ull;
-    double scale = profileScale();
-    if (scale < 0.5)
-        scale = 0.5;
-    if (scale > 2.0)
-        scale = 2.0;
-    uint64_t def = static_cast<uint64_t>(std::llround(static_cast<double>(kBase) * scale));
-    if (def < 64ull * 1024ull * 1024ull)
-        def = 64ull * 1024ull * 1024ull;
-    if (const char* s = compatibilityEnvironment("YAMS_MAX_MUX_BYTES")) {
-        try {
-            return static_cast<uint64_t>(std::stoull(s));
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    const double scale = std::clamp(profileScale(), 0.5, 2.0);
+    const uint64_t def = std::max<uint64_t>(64ull * 1024ull * 1024ull,
+                                            static_cast<uint64_t>(std::llround(kBase * scale)));
+    return parseBoundedUint64EnvNow("YAMS_MAX_MUX_BYTES", 0ull,
+                                    std::numeric_limits<uint64_t>::max())
+        .value_or(def);
 }
 
 uint64_t TuneAdvisor::maxActiveConn() {
-    if (const char* s = compatibilityEnvironment("YAMS_MAX_ACTIVE_CONN")) {
-        try {
-            return static_cast<uint64_t>(std::stoull(s));
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 0;
+    return parseBoundedUint64EnvNow("YAMS_MAX_ACTIVE_CONN", 0ull,
+                                    std::numeric_limits<uint64_t>::max())
+        .value_or(0ull);
 }
 
 uint32_t TuneAdvisor::statusTickMs() {
@@ -700,103 +847,42 @@ uint32_t TuneAdvisor::idleTickMs() {
 }
 
 uint32_t TuneAdvisor::repairMaxBatch() {
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_MAX_BATCH")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v > 0 && v <= 1000)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
+    if (auto env = parseBoundedUintEnvNow("YAMS_REPAIR_MAX_BATCH", 1u, 1000u))
+        return *env;
     // Profile-scaled: Efficient=8, Balanced=20, Aggressive=32
-    uint32_t base = 8;
-    uint32_t range = 24;
-    return base + static_cast<uint32_t>(range * profileScale());
+    return 8u + static_cast<uint32_t>(24.0 * profileScale());
 }
 
 uint32_t TuneAdvisor::repairStartupBatchSize() {
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_STARTUP_BATCH")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v > 0 && v <= 1000)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
+    if (auto env = parseBoundedUintEnvNow("YAMS_REPAIR_STARTUP_BATCH", 1u, 1000u))
+        return *env;
     // Profile-scaled: Efficient=25, Balanced=62, Aggressive=100
-    uint32_t base = 25;
-    uint32_t range = 75;
-    return base + static_cast<uint32_t>(range * profileScale());
+    return 25u + static_cast<uint32_t>(75.0 * profileScale());
 }
 
 uint32_t TuneAdvisor::repairTokensIdle() {
-    uint32_t def = 1;
-    double scale = profileScale();
-    if (scale >= 1.0) {
-        def = 4;
-    } else if (scale >= 0.5) {
-        def = 2;
-    }
-
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_TOKENS_IDLE")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    const double scale = profileScale();
+    const uint32_t def = (scale >= 1.0) ? 4u : ((scale >= 0.5) ? 2u : 1u);
+    return parseBoundedUintEnvNow("YAMS_REPAIR_TOKENS_IDLE", 0u,
+                                  std::numeric_limits<uint32_t>::max())
+        .value_or(def);
 }
 
 uint32_t TuneAdvisor::repairTokensBusy() {
-    uint32_t def = 0;
-    if (profileScale() >= 1.0) {
-        def = 1;
-    }
-
-    auto envValue = parseBoundedUintEnvNow("YAMS_REPAIR_TOKENS_BUSY", 0u, 256u);
-    if (envValue)
-        return *envValue;
-    return def;
+    const uint32_t def = (profileScale() >= 1.0) ? 1u : 0u;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_TOKENS_BUSY", 0u, 256u).value_or(def);
 }
 
 uint32_t TuneAdvisor::repairBusyRequestThreshold() {
-    uint32_t def = 1;
-    auto envValue = parseBoundedUintEnvNow("YAMS_REPAIR_BUSY_CONN_THRESHOLD", 0u, 1024u);
-    if (envValue)
-        return *envValue;
-    return def;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_BUSY_CONN_THRESHOLD", 0u, 1024u).value_or(1u);
 }
 
 uint32_t TuneAdvisor::repairMaxBatchesPerSec() {
-    uint32_t def = 1;
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_MAX_BATCHES_PER_SEC")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 1000)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_MAX_BATCHES_PER_SEC", 0u, 1000u).value_or(1u);
 }
 
 uint32_t TuneAdvisor::orphanScanIntervalHours() {
-    uint32_t def = 6;
-    if (const char* s = compatibilityEnvironment("YAMS_ORPHAN_SCAN_INTERVAL_HOURS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 48)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_ORPHAN_SCAN_INTERVAL_HOURS", 1u, 48u).value_or(6u);
 }
 
 uint32_t TuneAdvisor::repairDegradeHoldMs() {
@@ -808,126 +894,42 @@ uint32_t TuneAdvisor::repairReadyHoldMs() {
 }
 
 uint32_t TuneAdvisor::repairAutoInitialDelayMinutes() {
-    uint32_t def = 10;
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_AUTO_INITIAL_DELAY_MIN")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 1440)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_AUTO_INITIAL_DELAY_MIN", 0u, 1440u).value_or(10u);
 }
 
 uint32_t TuneAdvisor::repairAutoFastMinutes() {
-    uint32_t def = 30;
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_AUTO_FAST_MIN")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 1440)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_AUTO_FAST_MIN", 0u, 1440u).value_or(30u);
 }
 
 uint32_t TuneAdvisor::repairAutoWarmHours() {
-    uint32_t def = 6;
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_AUTO_WARM_HOURS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 168)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_AUTO_WARM_HOURS", 0u, 168u).value_or(6u);
 }
 
 uint32_t TuneAdvisor::repairAutoColdHours() {
-    uint32_t def = 168;
-    if (const char* s = compatibilityEnvironment("YAMS_REPAIR_AUTO_COLD_HOURS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 720)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_REPAIR_AUTO_COLD_HOURS", 0u, 720u).value_or(168u);
 }
 
 uint32_t TuneAdvisor::fts5StartupDelayMs() {
-    uint32_t def = 2000;
-    if (const char* s = compatibilityEnvironment("YAMS_FTS5_STARTUP_DELAY_MS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 60000)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_FTS5_STARTUP_DELAY_MS", 0u, 60000u).value_or(2000u);
 }
 
 uint32_t TuneAdvisor::fts5StartupThrottleMs() {
-    uint32_t def = 100;
-    if (const char* s = compatibilityEnvironment("YAMS_FTS5_STARTUP_THROTTLE_MS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 10 && v <= 1000)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_FTS5_STARTUP_THROTTLE_MS", 10u, 1000u).value_or(100u);
 }
 
 uint32_t TuneAdvisor::metricsCacheMs() {
-    uint32_t def = 250;
-    if (const char* s = compatibilityEnvironment("YAMS_METRICS_CACHE_MS")) {
-        try {
-            return static_cast<uint32_t>(std::stoul(s));
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return parseBoundedUintEnvNow("YAMS_METRICS_CACHE_MS", 0u, std::numeric_limits<uint32_t>::max())
+        .value_or(250u);
 }
 
 uint32_t TuneAdvisor::cpuBudgetPercent() {
-    uint32_t def = static_cast<uint32_t>(40.0 + profileScale() * 20.0);
-    if (const char* s = compatibilityEnvironment("YAMS_CPU_BUDGET_PERCENT")) {
-        try {
-            int v = std::stoi(s);
-            if (v >= 10 && v <= 100)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    const uint32_t def = static_cast<uint32_t>(40.0 + profileScale() * 20.0);
+    return static_cast<uint32_t>(
+        parseBoundedIntEnvNow("YAMS_CPU_BUDGET_PERCENT", 10, 100).value_or(static_cast<int>(def)));
 }
 
 uint32_t TuneAdvisor::maxThreadsOverall() {
-    if (const char* s = compatibilityEnvironment("YAMS_MAX_THREADS")) {
-        try {
-            int v = std::stoi(s);
-            if (v >= 1 && v <= 1024)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 0;
+    return static_cast<uint32_t>(parseBoundedIntEnvNow("YAMS_MAX_THREADS", 1, 1024).value_or(0));
 }
 
 uint32_t TuneAdvisor::hostThreadReserve(unsigned hw) {
@@ -983,19 +985,9 @@ uint64_t TuneAdvisor::autoMemoryBudgetBytes(uint64_t systemMem) {
 }
 
 uint32_t TuneAdvisor::workCoordinatorThreads() {
-    uint32_t ov = workCoordinatorThreadsOverride_.load(std::memory_order_relaxed);
-    if (ov != 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_WORK_COORDINATOR_THREADS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 512)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return defaultReadPathCapacityModel(hardwareConcurrency()).workerThreads;
+    return readUint32Override(workCoordinatorThreadsOverride_, "YAMS_WORK_COORDINATOR_THREADS",
+                              defaultReadPathCapacityModel(hardwareConcurrency()).workerThreads, 1u,
+                              512u);
 }
 
 void TuneAdvisor::setWorkCoordinatorThreads(uint32_t n) {
@@ -1004,20 +996,8 @@ void TuneAdvisor::setWorkCoordinatorThreads(uint32_t n) {
 }
 
 uint32_t TuneAdvisor::requestExecutorThreads() {
-    if (const uint32_t ov = requestExecutorThreadsOverride_.load(std::memory_order_relaxed);
-        ov != 0) {
-        return ov;
-    }
-    if (const char* s = compatibilityEnvironment("YAMS_REQUEST_THREADS")) {
-        try {
-            const auto v = std::stoul(s);
-            if (v >= 1 && v <= 64)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return std::max<uint32_t>(4u, hardwareConcurrency() / 2u);
+    return readUint32Override(requestExecutorThreadsOverride_, "YAMS_REQUEST_THREADS",
+                              std::max<uint32_t>(4u, hardwareConcurrency() / 2u), 1u, 64u);
 }
 
 void TuneAdvisor::setRequestExecutorThreads(uint32_t n) {
@@ -1061,18 +1041,10 @@ void TuneAdvisor::setHardwareConcurrencyForTests(unsigned v) {
 }
 
 uint32_t TuneAdvisor::embedMaxConcurrencyBase() {
-    if (const char* s = compatibilityEnvironment("YAMS_EMBED_MAX_CONCURRENCY")) {
-        try {
-            int v = std::stoi(s);
-            if (v >= 1 && v <= 1024)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
+    if (auto env = parseBoundedIntEnvNow("YAMS_EMBED_MAX_CONCURRENCY", 1, 1024))
+        return static_cast<uint32_t>(*env);
     // Use a conservative fraction (25% of budgeted threads) for embeddings
-    uint32_t rec = recommendedThreads(0.25);
-    return std::max(1u, rec);
+    return std::max(1u, recommendedThreads(0.25));
 }
 
 uint32_t TuneAdvisor::embedMaxConcurrency() {
@@ -1092,22 +1064,10 @@ void TuneAdvisor::setEmbedMaxConcurrencyDynamicCap(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::postIngestThreads() {
-    // 1) Explicit override set by config/daemon_main
-    uint32_t configured = postIngestThreads_.load(std::memory_order_relaxed);
-    if (configured != 0)
+    if (uint32_t configured = postIngestThreads_.load(std::memory_order_relaxed); configured != 0)
         return configured;
-    // 2) Environment variable override for quick experiments
-    if (const char* s = compatibilityEnvironment("YAMS_POST_INGEST_THREADS")) {
-        try {
-            int v = std::stoi(s);
-            if (v >= 1 && v <= 64)
-                return static_cast<uint32_t>(v);
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    // 3) Conservative default: single background worker; users can raise via config/env
-    return 1u;
+    return static_cast<uint32_t>(
+        parseBoundedIntEnvNow("YAMS_POST_INGEST_THREADS", 1, 64).value_or(1));
 }
 
 void TuneAdvisor::setPostIngestThreads(uint32_t n) {
@@ -1115,19 +1075,8 @@ void TuneAdvisor::setPostIngestThreads(uint32_t n) {
 }
 
 uint32_t TuneAdvisor::postIngestQueueMax() {
-    uint32_t ov = postIngestQueueMaxOverride_.load(std::memory_order_relaxed);
-    if (ov != 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_POST_INGEST_QUEUE_MAX")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 10 && v <= 1'000'000)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 1000;
+    return readUint32Override(postIngestQueueMaxOverride_, "YAMS_POST_INGEST_QUEUE_MAX", 1000u, 10u,
+                              1'000'000u);
 }
 
 void TuneAdvisor::setPostIngestQueueMax(uint32_t v) {
@@ -1146,19 +1095,8 @@ void TuneAdvisor::setPostIngestPendingKgMax(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::postIngestRpcQueueMax() {
-    uint32_t ov = postIngestRpcQueueMaxOverride_.load(std::memory_order_relaxed);
-    if (ov != 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_POST_INGEST_RPC_QUEUE_MAX")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 10 && v <= 1'000'000)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 256;
+    return readUint32Override(postIngestRpcQueueMaxOverride_, "YAMS_POST_INGEST_RPC_QUEUE_MAX",
+                              256u, 10u, 1'000'000u);
 }
 
 void TuneAdvisor::setPostIngestRpcQueueMax(uint32_t v) {
@@ -1166,19 +1104,8 @@ void TuneAdvisor::setPostIngestRpcQueueMax(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::postIngestRpcMaxPerBatch() {
-    uint32_t ov = postIngestRpcMaxPerBatchOverride_.load(std::memory_order_relaxed);
-    if (ov != 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_POST_INGEST_RPC_MAX_PER_BATCH")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 1024)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 4;
+    return readUint32Override(postIngestRpcMaxPerBatchOverride_,
+                              "YAMS_POST_INGEST_RPC_MAX_PER_BATCH", 4u, 1u, 1024u);
 }
 
 void TuneAdvisor::setPostIngestRpcMaxPerBatch(uint32_t value) {
@@ -1581,20 +1508,7 @@ std::size_t TuneAdvisor::streamPageClampMax() {
 }
 
 uint32_t TuneAdvisor::ioConnPerThread() {
-    uint32_t ov = ioConnPerThreadOverride_.load(std::memory_order_relaxed);
-    if (ov != 0)
-        return ov;
-    uint32_t def = 8;
-    if (const char* s = compatibilityEnvironment("YAMS_IO_CONN_PER_THREAD")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 1024)
-                return v;
-        } catch (const std::exception&) {
-            return def;
-        }
-    }
-    return def;
+    return readUint32Override(ioConnPerThreadOverride_, "YAMS_IO_CONN_PER_THREAD", 8u, 1u, 1024u);
 }
 
 void TuneAdvisor::setIoConnPerThread(uint32_t v) {
@@ -1602,38 +1516,23 @@ void TuneAdvisor::setIoConnPerThread(uint32_t v) {
 }
 
 bool TuneAdvisor::enableParallelIngest() {
-    int ov = enableParallelIngestOverride_.load(std::memory_order_relaxed);
-    if (ov >= 0)
+    if (int ov = enableParallelIngestOverride_.load(std::memory_order_relaxed); ov >= 0)
         return ov > 0;
-    if (const char* s = compatibilityEnvironment("YAMS_ENABLE_PARALLEL_INGEST")) {
-        std::string v{s};
-        std::transform(v.begin(), v.end(), v.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (v == "0" || v == "false" || v == "off" || v == "no")
-            return false;
-        return true;
-    }
-    return true;
+    return parseExplicitBoolEnvNow("YAMS_ENABLE_PARALLEL_INGEST").value_or(true);
 }
 
 void TuneAdvisor::setEnableParallelIngest(bool en) {
     enableParallelIngestOverride_.store(en ? 1 : 0, std::memory_order_relaxed);
 }
 
+uint32_t TuneAdvisor::explicitMaxIngestWorkers() {
+    return readUint32Override(maxIngestWorkersOverride_, "YAMS_INDEXING_WORKERS_MAX", 0u, 1u,
+                              std::numeric_limits<uint32_t>::max());
+}
+
 uint32_t TuneAdvisor::maxIngestWorkers() {
-    uint32_t ov = maxIngestWorkersOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_INDEXING_WORKERS_MAX")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return std::max(1u, recommendedThreads(1.0));
+    const uint32_t configured = explicitMaxIngestWorkers();
+    return configured > 0 ? configured : std::max(1u, recommendedThreads(1.0));
 }
 
 void TuneAdvisor::setMaxIngestWorkers(uint32_t v) {
@@ -1641,19 +1540,8 @@ void TuneAdvisor::setMaxIngestWorkers(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::storagePoolSize() {
-    uint32_t ov = storagePoolSizeOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_STORAGE_POOL_SIZE")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 0;
+    return readUint32Override(storagePoolSizeOverride_, "YAMS_STORAGE_POOL_SIZE", 0u, 1u,
+                              std::numeric_limits<uint32_t>::max());
 }
 
 void TuneAdvisor::setStoragePoolSize(uint32_t v) {
@@ -1661,19 +1549,8 @@ void TuneAdvisor::setStoragePoolSize(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::ingestBacklogPerWorker() {
-    uint32_t ov = ingestBacklogPerWorkerOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_INGEST_BACKLOG_PER_WORKER")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 32;
+    return readUint32Override(ingestBacklogPerWorkerOverride_, "YAMS_INGEST_BACKLOG_PER_WORKER",
+                              32u, 1u, std::numeric_limits<uint32_t>::max());
 }
 
 bool TuneAdvisor::useInternalBusForRepair() {
@@ -1693,35 +1570,13 @@ void TuneAdvisor::setUseInternalBusForPostIngest(bool en) {
 }
 
 uint32_t TuneAdvisor::ioThreadCount() {
-    uint32_t ov = ioThreadCountOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_IO_THREADS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 16)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 10;
+    return readUint32Override(ioThreadCountOverride_, "YAMS_IO_THREADS", 10u, 1u, 16u);
 }
 
 uint32_t TuneAdvisor::connectionLifetimeSeconds() {
-    int32_t ov = connectionLifetimeSecondsOverride_.load(std::memory_order_relaxed);
-    if (ov >= 0)
+    if (int32_t ov = connectionLifetimeSecondsOverride_.load(std::memory_order_relaxed); ov >= 0)
         return static_cast<uint32_t>(ov);
-    if (const char* s = compatibilityEnvironment("YAMS_CONNECTION_LIFETIME_S")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v <= 86400)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 300;
+    return parseBoundedUintEnvNow("YAMS_CONNECTION_LIFETIME_S", 0u, 86400u).value_or(300u);
 }
 
 void TuneAdvisor::setConnectionLifetimeSeconds(uint32_t v) {
@@ -1736,51 +1591,17 @@ void TuneAdvisor::resetConnectionLifetimeSecondsOverride() {
 }
 
 uint32_t TuneAdvisor::maxIdleTimeouts() {
-    uint32_t ov = maxIdleTimeoutsOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_MAX_IDLE_TIMEOUTS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 100)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 12;
+    return readUint32Override(maxIdleTimeoutsOverride_, "YAMS_MAX_IDLE_TIMEOUTS", 12u, 1u, 100u);
 }
 
 uint32_t TuneAdvisor::checkpointIntervalSeconds() {
-    uint32_t ov = checkpointIntervalSecondsOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_CHECKPOINT_INTERVAL_SECONDS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 10 && v <= 3600)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 300;
+    return readUint32Override(checkpointIntervalSecondsOverride_,
+                              "YAMS_CHECKPOINT_INTERVAL_SECONDS", 300u, 10u, 3600u);
 }
 
 uint32_t TuneAdvisor::checkpointInsertThreshold() {
-    uint32_t ov = checkpointInsertThresholdOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_CHECKPOINT_INSERT_THRESHOLD")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 100000)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 1000;
+    return readUint32Override(checkpointInsertThresholdOverride_,
+                              "YAMS_CHECKPOINT_INSERT_THRESHOLD", 1000u, 1u, 100000u);
 }
 
 void TuneAdvisor::setPostIngestStageActive(PostIngestStage stage, bool active) {
@@ -2012,28 +1833,11 @@ std::array<uint32_t, 6> TuneAdvisor::readDynamicCapsConsistent() {
 }
 
 uint32_t TuneAdvisor::onnxSessionsPerModel(bool gpuEnabled) {
-    uint32_t ov = onnxSessionsPerModelOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_ONNX_SESSIONS_PER_MODEL")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 32)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    // GPU-aware default sizing
-    uint32_t hw = hardwareConcurrency();
-    if (gpuEnabled) {
-        // GPU mode: GPU handles heavy lifting, more sessions useful for throughput
-        return std::max<uint32_t>(2, std::min<uint32_t>(hw / 2, 8));
-    } else {
-        // CPU-only mode: conservative to prevent CPU saturation during inference
-        // Each ONNX session uses multiple threads internally (intra-op parallelism)
-        return std::max<uint32_t>(1, std::min<uint32_t>(hw / 4, 4));
-    }
+    const uint32_t hw = hardwareConcurrency();
+    const uint32_t def = gpuEnabled ? std::max<uint32_t>(2, std::min<uint32_t>(hw / 2, 8))
+                                    : std::max<uint32_t>(1, std::min<uint32_t>(hw / 4, 4));
+    return readUint32Override(onnxSessionsPerModelOverride_, "YAMS_ONNX_SESSIONS_PER_MODEL", def,
+                              1u, 32u);
 }
 
 void TuneAdvisor::setOnnxSessionsPerModel(uint32_t v) {
@@ -2041,19 +1845,8 @@ void TuneAdvisor::setOnnxSessionsPerModel(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::embedChannelCapacity() {
-    uint32_t ov = embedChannelCapacityOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* val = compatibilityEnvironment("YAMS_EMBED_CHANNEL_CAPACITY")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(val));
-            if (v >= 256 && v <= 65536)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 8192; // Increased from 2048 to handle bulk ingest
+    return readUint32Override(embedChannelCapacityOverride_, "YAMS_EMBED_CHANNEL_CAPACITY", 8192u,
+                              256u, 65536u);
 }
 
 uint32_t TuneAdvisor::embedJobChannelCapacity() {
@@ -2069,28 +1862,15 @@ void TuneAdvisor::setEmbedChannelCapacity(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::storeDocumentChannelCapacity() {
-    uint32_t ov = storeDocumentChannelCapacityOverride_.load(std::memory_order_relaxed);
-    if (ov != 0)
+    if (uint32_t ov = storeDocumentChannelCapacityOverride_.load(std::memory_order_relaxed);
+        ov != 0)
         return ov;
 
-    uint32_t base = 4096;
-    if (const char* s = compatibilityEnvironment("YAMS_STORE_DOCUMENT_CHANNEL_CAPACITY")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 64 && v <= 1'000'000)
-                base = v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-
-    bool correctnessMode = true;
-    if (const char* s = compatibilityEnvironment("YAMS_INGEST_CORRECTNESS_MODE")) {
-        std::string v(s);
-        std::transform(v.begin(), v.end(), v.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        correctnessMode = !(v == "0" || v == "false" || v == "no" || v == "off");
-    }
+    const uint32_t base =
+        parseBoundedUintEnvNow("YAMS_STORE_DOCUMENT_CHANNEL_CAPACITY", 64u, 1'000'000u)
+            .value_or(4096u);
+    const bool correctnessMode =
+        parseExplicitBoolEnvNow("YAMS_INGEST_CORRECTNESS_MODE").value_or(true);
 
     uint32_t cap = postIngestQueueMax();
     if (cap == 0)
@@ -2099,12 +1879,9 @@ uint32_t TuneAdvisor::storeDocumentChannelCapacity() {
     if (correctnessMode) {
         // Favor correctness under bursty producers by allowing a deeper ingest queue.
         // Still bounded to avoid unbounded memory growth.
-        uint32_t target = std::max<uint32_t>(base, 4096u);
-        return std::clamp(target, 64u, 65536u);
+        return std::clamp(std::max<uint32_t>(base, 4096u), 64u, 65536u);
     }
-
-    uint32_t bounded = std::min<uint32_t>(base, cap);
-    return std::max<uint32_t>(64u, bounded);
+    return std::max<uint32_t>(64u, std::min<uint32_t>(base, cap));
 }
 
 void TuneAdvisor::setStoreDocumentChannelCapacity(uint32_t v) {
@@ -2113,16 +1890,7 @@ void TuneAdvisor::setStoreDocumentChannelCapacity(uint32_t v) {
 }
 
 uint32_t TuneAdvisor::dbLockErrorThreshold() {
-    if (const char* s = compatibilityEnvironment("YAMS_DB_LOCK_THRESHOLD")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 100)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 5;
+    return parseBoundedUintEnvNow("YAMS_DB_LOCK_THRESHOLD", 1u, 100u).value_or(5u);
 }
 
 void TuneAdvisor::reportDbLockError() {
@@ -2444,16 +2212,7 @@ uint32_t TuneAdvisor::governorWarningScalePercent() {
     uint32_t ov = governorWarningScalePctOverride_.load(std::memory_order_relaxed);
     if (ov >= 10 && ov <= 100)
         return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GOV_WARNING_SCALE_PCT")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 10 && v <= 100)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 85;
+    return parseBoundedUintEnvNow("YAMS_GOV_WARNING_SCALE_PCT", 10u, 100u).value_or(85u);
 }
 
 void TuneAdvisor::setGovernorWarningScalePercent(uint32_t pct) {
@@ -2645,19 +2404,8 @@ void TuneAdvisor::setHostLoadPerCpu(double load) {
 }
 
 uint32_t TuneAdvisor::modelEvictionCooldownMs() {
-    uint32_t ov = modelEvictionCooldownMsOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_MODEL_EVICTION_COOLDOWN_MS")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 100 && v <= 10000)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 500;
+    return readUint32Override(modelEvictionCooldownMsOverride_, "YAMS_MODEL_EVICTION_COOLDOWN_MS",
+                              500u, 100u, 10000u);
 }
 
 bool TuneAdvisor::enableSemanticNeighborBackfill() {
@@ -2676,19 +2424,8 @@ void TuneAdvisor::setEnableGradientLimiters(bool en) {
 }
 
 double TuneAdvisor::gradientSmoothingAlpha() {
-    double ov = gradientSmoothingAlphaOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_SMOOTHING_ALPHA")) {
-        try {
-            double v = std::stod(s);
-            if (v >= 0.01 && v <= 0.99)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 0.2;
+    return readPositiveDoubleOverride(gradientSmoothingAlphaOverride_,
+                                      "YAMS_GRADIENT_SMOOTHING_ALPHA", 0.2, 0.01, 0.99);
 }
 
 void TuneAdvisor::setGradientSmoothingAlpha(double alpha) {
@@ -2696,19 +2433,8 @@ void TuneAdvisor::setGradientSmoothingAlpha(double alpha) {
 }
 
 double TuneAdvisor::gradientLongAlpha() {
-    double ov = gradientLongAlphaOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_LONG_ALPHA")) {
-        try {
-            double v = std::stod(s);
-            if (v >= 0.01 && v <= 0.5)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 0.05;
+    return readPositiveDoubleOverride(gradientLongAlphaOverride_, "YAMS_GRADIENT_LONG_ALPHA", 0.05,
+                                      0.01, 0.5);
 }
 
 void TuneAdvisor::setGradientLongAlpha(double alpha) {
@@ -2716,19 +2442,8 @@ void TuneAdvisor::setGradientLongAlpha(double alpha) {
 }
 
 uint32_t TuneAdvisor::gradientWarmupSamples() {
-    uint32_t ov = gradientWarmupSamplesOverride_.load(std::memory_order_relaxed);
-    if (ov > 0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_WARMUP_SAMPLES")) {
-        try {
-            uint32_t v = static_cast<uint32_t>(std::stoul(s));
-            if (v >= 1 && v <= 100)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 10;
+    return readUint32Override(gradientWarmupSamplesOverride_, "YAMS_GRADIENT_WARMUP_SAMPLES", 10u,
+                              1u, 100u);
 }
 
 void TuneAdvisor::setGradientWarmupSamples(uint32_t samples) {
@@ -2736,19 +2451,8 @@ void TuneAdvisor::setGradientWarmupSamples(uint32_t samples) {
 }
 
 double TuneAdvisor::gradientTolerance() {
-    double ov = gradientToleranceOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_TOLERANCE")) {
-        try {
-            double v = std::stod(s);
-            if (v >= 1.0 && v <= 5.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 1.5;
+    return readPositiveDoubleOverride(gradientToleranceOverride_, "YAMS_GRADIENT_TOLERANCE", 1.5,
+                                      1.0, 5.0);
 }
 
 void TuneAdvisor::setGradientTolerance(double tolerance) {
@@ -2756,19 +2460,8 @@ void TuneAdvisor::setGradientTolerance(double tolerance) {
 }
 
 double TuneAdvisor::gradientInitialLimit() {
-    double ov = gradientInitialLimitOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_INITIAL_LIMIT")) {
-        try {
-            double v = std::stod(s);
-            if (v >= 1.0 && v <= 128.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 4.0;
+    return readPositiveDoubleOverride(gradientInitialLimitOverride_, "YAMS_GRADIENT_INITIAL_LIMIT",
+                                      4.0, 1.0, 128.0);
 }
 
 void TuneAdvisor::setGradientInitialLimit(double limit) {
@@ -2776,19 +2469,8 @@ void TuneAdvisor::setGradientInitialLimit(double limit) {
 }
 
 double TuneAdvisor::gradientMinLimit() {
-    double ov = gradientMinLimitOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_MIN_LIMIT")) {
-        try {
-            double v = std::stod(s);
-            if (v >= 0.0 && v <= 64.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 1.0;
+    return readPositiveDoubleOverride(gradientMinLimitOverride_, "YAMS_GRADIENT_MIN_LIMIT", 1.0,
+                                      0.0, 64.0);
 }
 
 void TuneAdvisor::setGradientMinLimit(double limit) {
@@ -2796,19 +2478,8 @@ void TuneAdvisor::setGradientMinLimit(double limit) {
 }
 
 double TuneAdvisor::gradientMaxLimit() {
-    double ov = gradientMaxLimitOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_GRADIENT_MAX_LIMIT")) {
-        try {
-            double v = std::stod(s);
-            if (v >= 1.0 && v <= 256.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    return 32.0;
+    return readPositiveDoubleOverride(gradientMaxLimitOverride_, "YAMS_GRADIENT_MAX_LIMIT", 32.0,
+                                      1.0, 256.0);
 }
 
 void TuneAdvisor::setGradientMaxLimit(double limit) {
@@ -2925,26 +2596,14 @@ uint32_t TuneAdvisor::modelMaintenanceQueueThreshold() {
 }
 
 double TuneAdvisor::modelEvictWarningThreshold() {
-    double ov = modelEvictWarningOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_MODEL_EVICT_WARNING_THRESHOLD")) {
-        try {
-            double v = std::stod(s);
-            if (v > 0.0 && v < 1.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    switch (tuningProfile()) {
-        case Profile::Efficient:
-            return 0.30;
-        case Profile::Aggressive:
-            return 0.75;
-        default: // Balanced
-            return 0.60;
-    }
+    double def = 0.60;
+    if (const auto p = tuningProfile(); p == Profile::Efficient)
+        def = 0.30;
+    else if (p == Profile::Aggressive)
+        def = 0.75;
+    return readPositiveDoubleOverride(modelEvictWarningOverride_,
+                                      "YAMS_MODEL_EVICT_WARNING_THRESHOLD", def,
+                                      std::numeric_limits<double>::min(), std::nextafter(1.0, 0.0));
 }
 
 void TuneAdvisor::setModelEvictWarningThreshold(double v) {
@@ -2953,26 +2612,14 @@ void TuneAdvisor::setModelEvictWarningThreshold(double v) {
 }
 
 double TuneAdvisor::modelEvictCriticalThreshold() {
-    double ov = modelEvictCriticalOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_MODEL_EVICT_CRITICAL_THRESHOLD")) {
-        try {
-            double v = std::stod(s);
-            if (v > 0.0 && v < 1.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    switch (tuningProfile()) {
-        case Profile::Efficient:
-            return 0.50;
-        case Profile::Aggressive:
-            return 0.85;
-        default: // Balanced
-            return 0.75;
-    }
+    double def = 0.75;
+    if (const auto p = tuningProfile(); p == Profile::Efficient)
+        def = 0.50;
+    else if (p == Profile::Aggressive)
+        def = 0.85;
+    return readPositiveDoubleOverride(modelEvictCriticalOverride_,
+                                      "YAMS_MODEL_EVICT_CRITICAL_THRESHOLD", def,
+                                      std::numeric_limits<double>::min(), std::nextafter(1.0, 0.0));
 }
 
 void TuneAdvisor::setModelEvictCriticalThreshold(double v) {
@@ -2981,26 +2628,14 @@ void TuneAdvisor::setModelEvictCriticalThreshold(double v) {
 }
 
 double TuneAdvisor::modelEvictEmergencyThreshold() {
-    double ov = modelEvictEmergencyOverride_.load(std::memory_order_relaxed);
-    if (ov > 0.0)
-        return ov;
-    if (const char* s = compatibilityEnvironment("YAMS_MODEL_EVICT_EMERGENCY_THRESHOLD")) {
-        try {
-            double v = std::stod(s);
-            if (v > 0.0 && v < 1.0)
-                return v;
-        } catch (const std::exception&) {
-            ignoreInvalidEnvParseFailure();
-        }
-    }
-    switch (tuningProfile()) {
-        case Profile::Efficient:
-            return 0.70;
-        case Profile::Aggressive:
-            return 0.95;
-        default: // Balanced
-            return 0.90;
-    }
+    double def = 0.90;
+    if (const auto p = tuningProfile(); p == Profile::Efficient)
+        def = 0.70;
+    else if (p == Profile::Aggressive)
+        def = 0.95;
+    return readPositiveDoubleOverride(modelEvictEmergencyOverride_,
+                                      "YAMS_MODEL_EVICT_EMERGENCY_THRESHOLD", def,
+                                      std::numeric_limits<double>::min(), std::nextafter(1.0, 0.0));
 }
 
 void TuneAdvisor::setModelEvictEmergencyThreshold(double v) {

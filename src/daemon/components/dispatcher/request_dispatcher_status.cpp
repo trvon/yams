@@ -39,16 +39,17 @@ void setUint64Metric(StatusResponse& response, std::string_view lowKey, std::str
     response.requestCounts[std::string(highKey)] = static_cast<std::size_t>(value >> 32U);
 }
 
-uint32_t computeSnapshotRetryAfter(const MetricsSnapshot& snap, bool detailed) {
-    const bool snapshotBusy = detailed ? snap.statusDetailStale : snap.statusSnapshotStale;
+uint32_t computeSnapshotRetryAfter(const DaemonMetrics::SnapshotFreshness& freshness,
+                                   bool detailed) {
+    const bool snapshotBusy = detailed ? freshness.detailStale : freshness.snapshotStale;
     if (!snapshotBusy) {
         return 0;
     }
     return std::max<uint32_t>(
         100u,
         detailed
-            ? static_cast<uint32_t>(std::min<std::uint64_t>(snap.statusDetailAgeMs, 1000ULL))
-            : static_cast<uint32_t>(std::min<std::uint64_t>(snap.statusSnapshotAgeMs, 1000ULL)));
+            ? static_cast<uint32_t>(std::min<std::uint64_t>(freshness.detailAgeMs, 1000ULL))
+            : static_cast<uint32_t>(std::min<std::uint64_t>(freshness.snapshotAgeMs, 1000ULL)));
 }
 
 void populateSemanticTopologyStats(GetStatsResponse& response, ServiceManager* serviceManager,
@@ -70,11 +71,12 @@ void populateSemanticTopologyStats(GetStatsResponse& response, ServiceManager* s
         std::to_string(topology->isolatedDocumentCount);
 }
 
-void populateStatusCoreFromSnapshot(StatusResponse& res, const MetricsSnapshot& snap) {
+void populateStatusCoreFromSnapshot(StatusResponse& res, const MetricsSnapshot& snap,
+                                    const DaemonMetrics::LiveCounterOverlay& live) {
     res.running = snap.running;
     res.version = snap.version;
     res.uptimeSeconds = snap.uptimeSeconds;
-    res.requestsProcessed = snap.requestsProcessed;
+    res.requestsProcessed = live.populated ? live.requestsProcessed : snap.requestsProcessed;
     res.activeConnections = snap.activeConnections;
     res.maxConnections = snap.maxConnections;
     res.connectionSlotsFree = snap.connectionSlotsFree;
@@ -121,24 +123,16 @@ void populateStatusCoreFromSnapshot(StatusResponse& res, const MetricsSnapshot& 
     res.logFile = snap.logFile;
     res.metadataDbPath = snap.metadataDbPath;
     res.vectorDbPath = snap.vectorDbPath;
-    {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        auto metaWalSz = fs::file_size(fs::path(res.dataDir) / "yams.db-wal", ec);
-        if (!ec)
-            res.metadataWalBytes = static_cast<uint64_t>(metaWalSz);
-        ec.clear();
-        auto vecWalSz = fs::file_size(fs::path(res.dataDir) / "vectors.db-wal", ec);
-        if (!ec)
-            res.vectorWalBytes = static_cast<uint64_t>(vecWalSz);
-    }
-    res.searchMetrics.active = snap.searchActive;
-    res.searchMetrics.queued = snap.searchQueued;
-    res.searchMetrics.executed = snap.searchExecuted;
+    res.metadataWalBytes = snap.metadataWalBytes;
+    res.vectorWalBytes = snap.vectorWalBytes;
+    res.searchMetrics.active = live.populated ? live.searchActive : snap.searchActive;
+    res.searchMetrics.queued = live.populated ? live.searchQueued : snap.searchQueued;
+    res.searchMetrics.executed = live.populated ? live.searchExecuted : snap.searchExecuted;
     res.searchMetrics.cacheHitRate = snap.searchCacheHitRate;
     res.searchMetrics.avgLatencyUs = snap.searchAvgLatencyUs;
     res.searchMetrics.concurrencyLimit = snap.searchConcurrencyLimit;
-    res.postIngestQueueDepth = static_cast<uint32_t>(snap.postIngestQueued);
+    res.postIngestQueueDepth =
+        static_cast<uint32_t>(live.populated ? live.postIngestQueued : snap.postIngestQueued);
     res.governorRssBytes = snap.governorRssBytes;
     res.governorBudgetBytes = snap.governorBudgetBytes;
     res.governorPressureLevel = snap.governorPressureLevel;
@@ -158,11 +152,20 @@ void populateStatusCoreFromSnapshot(StatusResponse& res, const MetricsSnapshot& 
 }
 
 void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot& snap,
+                                      const DaemonMetrics::SnapshotFreshness& freshness,
+                                      const DaemonMetrics::LiveCounterOverlay& live,
                                       bool includeExtendedStatus,
                                       const ServiceManager* serviceManager,
                                       const StateComponent* state) {
     auto setVal = [&](std::string_view key, size_t val) { res.requestCounts.emplace(key, val); };
     auto setReady = [&](std::string_view key, bool val) { res.readinessStates.emplace(key, val); };
+    const std::size_t postIngestQueued =
+        live.populated ? live.postIngestQueued : snap.postIngestQueued;
+    const std::size_t postIngestInflight =
+        live.populated ? live.postIngestInflight : snap.postIngestInflight;
+    const std::uint32_t searchActive = live.populated ? live.searchActive : snap.searchActive;
+    const std::uint32_t searchQueued = live.populated ? live.searchQueued : snap.searchQueued;
+    const std::uint64_t searchExecuted = live.populated ? live.searchExecuted : snap.searchExecuted;
 
     setReady(readiness::kVectorEmbeddingsAvailable, snap.vectorEmbeddingsAvailable);
     setReady(readiness::kVectorScoringEnabled, snap.vectorScoringEnabled);
@@ -178,11 +181,11 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
     setVal(metrics::kWorkerActive, snap.workerActive);
     setVal(metrics::kWorkerQueued, snap.workerQueued);
     setVal(metrics::kPostIngestThreads, snap.postIngestThreads);
-    setVal(metrics::kPostIngestQueued, snap.postIngestQueued);
+    setVal(metrics::kPostIngestQueued, postIngestQueued);
     setVal(metrics::kPostIngestRpcQueued, snap.postIngestRpcQueued);
-    setVal(metrics::kSearchActive, snap.searchActive);
-    setVal(metrics::kSearchQueued, snap.searchQueued);
-    setVal(metrics::kSearchExecuted, static_cast<size_t>(snap.searchExecuted));
+    setVal(metrics::kSearchActive, searchActive);
+    setVal(metrics::kSearchQueued, searchQueued);
+    setVal(metrics::kSearchExecuted, static_cast<size_t>(searchExecuted));
     setVal(metrics::kSearchCacheHitRatePct, static_cast<size_t>(snap.searchCacheHitRate * 100.0));
     setVal(metrics::kSearchAvgLatencyUs, static_cast<size_t>(snap.searchAvgLatencyUs));
     setVal(metrics::kSearchConcurrencyLimit, snap.searchConcurrencyLimit);
@@ -194,10 +197,9 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
     setVal(metrics::kAddDeferred, static_cast<size_t>(snap.addDeferred));
     setVal(metrics::kAddRejected, static_cast<size_t>(snap.addRejected));
     setVal(metrics::kDeferredQueueDepth, snap.deferredQueueDepth);
-    setVal(metrics::kPostIngestInflight, snap.postIngestInflight);
+    setVal(metrics::kPostIngestInflight, postIngestInflight);
     setVal(metrics::kPostIngestCapacity, snap.postIngestCapacity);
-    setVal(metrics::kPostIngestDrained,
-           (snap.postIngestQueued == 0 && snap.postIngestInflight == 0) ? 1 : 0);
+    setVal(metrics::kPostIngestDrained, (postIngestQueued == 0 && postIngestInflight == 0) ? 1 : 0);
     setVal(metrics::kPostIngestBackpressureRejects,
            static_cast<size_t>(snap.postIngestBackpressureRejects));
 
@@ -336,8 +338,23 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
            static_cast<size_t>(snap.topologyRebuildRunningAgeMs));
 
     if (includeExtendedStatus) {
-        setVal(metrics::kPostIngestProcessed, snap.postIngestProcessed);
-        setVal(metrics::kPostIngestFailed, snap.postIngestFailed);
+        const auto& lifetimeTotals = live.populated ? live.lifetimeTotals : snap.lifetimeTotals;
+        if (lifetimeTotals) {
+            const auto setTotal = [&](std::string_view key, LifetimeCounter counter) {
+                setVal(key, static_cast<size_t>((*lifetimeTotals)[static_cast<size_t>(counter)]));
+            };
+            setTotal(metrics::kLifetimeRequests, LifetimeCounter::Requests);
+            setTotal(metrics::kLifetimeSearches, LifetimeCounter::Searches);
+            setTotal(metrics::kLifetimePostIngestProcessed, LifetimeCounter::PostIngestProcessed);
+            setTotal(metrics::kLifetimePostIngestFailed, LifetimeCounter::PostIngestFailed);
+            setTotal(metrics::kLifetimeRepairBatches, LifetimeCounter::RepairBatches);
+            setTotal(metrics::kLifetimeRepairEmbeddings, LifetimeCounter::RepairEmbeddings);
+            setTotal(metrics::kLifetimeDedupSavedBytes, LifetimeCounter::DedupSavedBytes);
+        }
+        setVal(metrics::kPostIngestProcessed,
+               live.populated ? live.postIngestProcessed : snap.postIngestProcessed);
+        setVal(metrics::kPostIngestFailed,
+               live.populated ? live.postIngestFailed : snap.postIngestFailed);
         setVal(metrics::kPostIngestLatencyEma, static_cast<size_t>(snap.postIngestLatencyMsEma));
         setVal(metrics::kPostIngestRateEma, static_cast<size_t>(snap.postIngestRateSecEma));
         setVal(metrics::kExtractionInflight, snap.extractionInFlight);
@@ -364,20 +381,16 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
         setVal(metrics::kStreamBatches, snap.streamBatches);
         setVal(metrics::kStreamKeepalives, snap.streamKeepalives);
         setVal(metrics::kStreamTtfbAvgMs, snap.streamTtfbAvgMs);
-        setVal(metrics::kRepairQueueDepth, snap.repairQueueDepth);
-        setVal(metrics::kRepairBatchesAttempted, snap.repairBatchesAttempted);
-        setVal(metrics::kRepairEmbeddingsGenerated, snap.repairEmbeddingsGenerated);
+        setVal(metrics::kRepairBatchesAttempted,
+               live.populated ? live.repairBatchesAttempted : snap.repairBatchesAttempted);
+        setVal(metrics::kRepairEmbeddingsGenerated,
+               live.populated ? live.repairEmbeddingsGenerated : snap.repairEmbeddingsGenerated);
         setVal(metrics::kRepairEmbeddingsSkipped, snap.repairEmbeddingsSkipped);
-        setVal(metrics::kRepairFailedOperations, snap.repairFailedOperations);
         setVal(metrics::kRepairIdleTicks, snap.repairIdleTicks);
         setVal(metrics::kRepairBusyTicks, snap.repairBusyTicks);
         setVal(metrics::kRepairTotalBacklog, snap.repairTotalBacklog);
         setVal(metrics::kRepairProcessed, snap.repairProcessed);
         setVal(metrics::kRepairPathTreeRepaired, snap.repairPathTreeRepaired);
-        setVal(metrics::kRepairRunning, snap.repairRunning ? 1 : 0);
-        setVal(metrics::kRepairInProgress, snap.repairInProgress ? 1 : 0);
-        setVal(metrics::kRepairCurrentOperationCode, snap.repairCurrentOperationCode);
-        setVal(metrics::kRepairCurrentOperationElapsedMs, snap.repairCurrentOperationElapsedMs);
         setVal(metrics::kTopologyLastSuccessAgeMs,
                static_cast<size_t>(snap.topologyLastSuccessAgeMs));
         setVal(metrics::kTopologyRebuildLagMs, static_cast<size_t>(snap.topologyRebuildLagMs));
@@ -436,11 +449,11 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
     }
 
     res.retryAfterMs = std::max(res.retryAfterMs, snap.retryAfterMs);
-    setVal("status_snapshot_age_ms", static_cast<size_t>(snap.statusSnapshotAgeMs));
-    setVal("status_snapshot_stale", snap.statusSnapshotStale ? 1U : 0U);
-    setVal("status_detail_age_ms", static_cast<size_t>(snap.statusDetailAgeMs));
-    setVal("status_detail_stale", snap.statusDetailStale ? 1U : 0U);
-    setVal("status_detail_available", snap.statusDetailAvailable ? 1U : 0U);
+    setVal("status_snapshot_age_ms", static_cast<size_t>(freshness.snapshotAgeMs));
+    setVal("status_snapshot_stale", freshness.snapshotStale ? 1U : 0U);
+    setVal("status_detail_age_ms", static_cast<size_t>(freshness.detailAgeMs));
+    setVal("status_detail_stale", freshness.detailStale ? 1U : 0U);
+    setVal("status_detail_available", freshness.detailAvailable ? 1U : 0U);
     for (const auto& [k, v] : snap.readinessStates)
         res.readinessStates[k] = v;
     for (const auto& [k, v] : snap.initProgress)
@@ -457,17 +470,6 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
         res.dataDir = snap.dataDir;
         res.contentStoreRoot = snap.contentStoreRoot;
         res.contentStoreError = snap.contentStoreError;
-        {
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            auto metaWalSz = fs::file_size(fs::path(res.dataDir) / "yams.db-wal", ec);
-            if (!ec)
-                res.metadataWalBytes = static_cast<uint64_t>(metaWalSz);
-            ec.clear();
-            auto vecWalSz = fs::file_size(fs::path(res.dataDir) / "vectors.db-wal", ec);
-            if (!ec)
-                res.vectorWalBytes = static_cast<uint64_t>(vecWalSz);
-        }
         res.searchTuningState = snap.searchTuningState;
         res.searchTuningReason = snap.searchTuningReason;
         res.searchTuningParams = snap.searchTuningParams;
@@ -507,16 +509,15 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
             setVal(metrics::kStorageSavedBytes, static_cast<size_t>(saved));
             std::uint64_t pct = snap.logicalBytes ? (saved * 100ULL) / snap.logicalBytes : 0ULL;
             setVal(metrics::kStorageSavedPct, static_cast<size_t>(pct));
-        } else {
-            res.requestCounts.erase(std::string(metrics::kStorageSavedBytes));
-            res.requestCounts.erase(std::string(metrics::kStorageSavedPct));
         }
         if (snap.casPhysicalBytes > 0)
             setVal(metrics::kCasPhysicalBytes, static_cast<size_t>(snap.casPhysicalBytes));
         if (snap.casUniqueRawBytes > 0)
             setVal(metrics::kCasUniqueRawBytes, static_cast<size_t>(snap.casUniqueRawBytes));
-        if (snap.casDedupSavedBytes > 0)
-            setVal(metrics::kCasDedupSavedBytes, static_cast<size_t>(snap.casDedupSavedBytes));
+        const std::uint64_t casDedupSavedBytes =
+            live.populated ? live.casDedupSavedBytes : snap.casDedupSavedBytes;
+        if (casDedupSavedBytes > 0)
+            setVal(metrics::kCasDedupSavedBytes, static_cast<size_t>(casDedupSavedBytes));
         if (snap.casCompressSavedBytes > 0)
             setVal(metrics::kCasCompressSavedBytes,
                    static_cast<size_t>(snap.casCompressSavedBytes));
@@ -531,6 +532,8 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
             setVal(metrics::kLogsTmpPhysicalBytes, static_cast<size_t>(snap.logsTmpPhysicalBytes));
         if (snap.physicalTotalBytes > 0)
             setVal(metrics::kPhysicalTotalBytes, static_cast<size_t>(snap.physicalTotalBytes));
+        if (snap.physicalScanPending)
+            setVal(metrics::kPhysicalScanPending, 1);
     }
 
     setVal(metrics::kDbWritePoolWaitingRequests, snap.dbWritePoolWaitingRequests);
@@ -562,14 +565,20 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
                static_cast<size_t>(snap.dbReadPoolMaxHolderMicros));
     }
 
-    setVal(metrics::kDocumentsTotal, static_cast<size_t>(snap.documentsTotal));
+    const std::uint64_t docsTotal = live.populated ? live.documentsTotal : snap.documentsTotal;
+    const std::uint64_t docsIndexed =
+        live.populated ? live.documentsIndexed : snap.documentsIndexed;
+    const std::uint64_t docsExtracted =
+        live.populated ? live.documentsContentExtracted : snap.documentsContentExtracted;
+    const std::uint64_t docsEmbedded =
+        live.populated ? live.documentsEmbedded : snap.documentsEmbedded;
+    setVal(metrics::kDocumentsTotal, static_cast<size_t>(docsTotal));
     if (includeExtendedStatus) {
-        setVal(metrics::kDocumentsIndexed, static_cast<size_t>(snap.documentsIndexed));
-        setVal(metrics::kDocumentsContentExtracted,
-               static_cast<size_t>(snap.documentsContentExtracted));
-        setVal(metrics::kDocumentsEmbedded, static_cast<size_t>(snap.documentsEmbedded));
+        setVal(metrics::kDocumentsIndexed, static_cast<size_t>(docsIndexed));
+        setVal(metrics::kDocumentsContentExtracted, static_cast<size_t>(docsExtracted));
+        setVal(metrics::kDocumentsEmbedded, static_cast<size_t>(docsEmbedded));
         setVal(metrics::kVectorCount, static_cast<size_t>(snap.vectorRowsExact));
-        setVal(metrics::kIndexVisible, (snap.documentsIndexed > 0) ? 1 : 0);
+        setVal(metrics::kIndexVisible, (docsIndexed > 0) ? 1 : 0);
         if (serviceManager) {
             setVal(metrics::kSnapshotPersisted,
                    static_cast<size_t>(serviceManager->getSnapshotsPersistedCount()));
@@ -583,12 +592,14 @@ void populateStatusCountsFromSnapshot(StatusResponse& res, const MetricsSnapshot
     }
 }
 
-void populateStatusFromSnapshot(StatusResponse& res, const MetricsSnapshot& snap,
+void populateStatusFromSnapshot(StatusResponse& res, const DaemonMetrics::SnapshotView& view,
                                 bool includeExtendedStatus, const ServiceManager* serviceManager,
                                 const StateComponent* state) {
-    res.retryAfterMs = computeSnapshotRetryAfter(snap, includeExtendedStatus);
-    populateStatusCoreFromSnapshot(res, snap);
-    populateStatusCountsFromSnapshot(res, snap, includeExtendedStatus, serviceManager, state);
+    const auto& snap = *view.base;
+    res.retryAfterMs = computeSnapshotRetryAfter(view.freshness, includeExtendedStatus);
+    populateStatusCoreFromSnapshot(res, snap, view.live);
+    populateStatusCountsFromSnapshot(res, snap, view.freshness, view.live, includeExtendedStatus,
+                                     serviceManager, state);
     for (const auto& [key, value] : snap.memoryBreakdownBytes) {
         res.requestCounts[std::string{"status_mem_"} + key] = static_cast<size_t>(value);
     }
@@ -640,8 +651,8 @@ boost::asio::awaitable<Response> RequestDispatcher::handleStatusRequest(const St
         // Status path returns cached snapshot - NO I/O on request path
         // DaemonMetrics background thread keeps cache hot
         if (metrics_) {
-            auto snap = metrics_->getSnapshot(req.detailed);
-            if (!snap) {
+            auto view = metrics_->getSnapshotView(req.detailed);
+            if (!view || !view->base) {
                 // Fallback: return minimal response if snapshot is null
                 res.running = true;
                 res.version = YAMS_VERSION_STRING;
@@ -649,7 +660,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleStatusRequest(const St
                 res.overallStatus = "initializing";
                 co_return finalizeStatusResponse();
             }
-            populateStatusFromSnapshot(res, *snap, includeExtendedStatus, serviceManager_, state_);
+            populateStatusFromSnapshot(res, *view, includeExtendedStatus, serviceManager_, state_);
         }
         // Always overlay live database-phase + storage-warning fields from state_
         // so a stale snapshot (e.g. polling has not yet refreshed after a phase
@@ -1028,10 +1039,7 @@ boost::asio::awaitable<Response> RequestDispatcher::handleStatusRequest(const St
             {readiness::kSearchEngineFragmentGeometryReady, false},
         };
         for (const auto& [key, value] : defaultReadiness) {
-            auto it = res.readinessStates.find(std::string(key));
-            if (it == res.readinessStates.end()) {
-                res.readinessStates.emplace(std::string(key), value);
-            }
+            res.readinessStates.try_emplace(std::string(key), value);
         }
         if (auto it = res.readinessStates.find(std::string(readiness::kSearchEngineLexicalReady));
             it == res.readinessStates.end()) {

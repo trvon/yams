@@ -138,7 +138,7 @@ jobs:
           # host profiles carry the detected compiler.version (package_id).
           # conan/** covers the profiles and the local recipes (onnxruntime, zstd).
           # ONNX Runtime is not in this entry: release.yml caches it separately.
-          key: conan2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.suffix }}-${{ hashFiles('conanfile.py', 'conan/**') }}
+          key: conan2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.suffix }}-${{ hashFiles('conanfile.py', 'conan/**', 'scripts/cppstd.sh') }}
           restore-keys: |
             conan2-${{ env.CONAN_VERSION }}-${{ runner.os }}-${{ matrix.suffix }}-
 
@@ -239,6 +239,13 @@ jobs:
           else
             ONNX=False
           fi
+          # Same standard as setup.sh, or the warmed packages have ids the test jobs never ask for.
+          case "$RUNNER_OS" in
+            macOS) YAMS_CPPSTD="$(scripts/cppstd.sh /usr/bin/clang++)" ;;
+            Linux) YAMS_CPPSTD="$(scripts/cppstd.sh clang++)" ;;
+            *) YAMS_CPPSTD=20 ;; # setup.ps1 default
+          esac
+          export YAMS_CPPSTD
           conan install . \
             -of build/warm-${{ inputs.build_type }} \
             -pr:b=./conan/profiles/build \

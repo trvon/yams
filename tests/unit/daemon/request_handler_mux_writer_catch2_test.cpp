@@ -1094,6 +1094,12 @@ TEST_CASE("RequestHandler: connection close does not race a request's write on a
 
         stop_source.request_stop();
         client_sock.close(ec);
+        // The request's pending write lives in conn_io but belongs to req_io, so neither may be
+        // destroyed until the request has finished.
+        while (handler.use_count() > 1 && std::chrono::steady_clock::now() < done_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(handler.use_count() == 1);
         conn_work.reset();
         req_work.reset();
         conn_io.stop();
@@ -1102,4 +1108,184 @@ TEST_CASE("RequestHandler: connection close does not race a request's write on a
         req_thread_a.join();
         req_thread_b.join();
     }
+}
+
+namespace {
+
+// Holds every request in process_streaming() until the gate opens, then streams a chunk every
+// 200us without end.
+class GatedEndlessProcessor final : public RequestProcessor {
+public:
+    boost::asio::awaitable<Response> process(const Request&) override {
+        co_return Response{std::in_place_type<SuccessResponse>, SuccessResponse{"unary"}};
+    }
+
+    boost::asio::awaitable<std::optional<Response>> process_streaming(const Request&) override {
+        started.fetch_add(1);
+        while (!gate_open.load()) {
+            co_await pause(std::chrono::milliseconds(1));
+        }
+        co_return std::nullopt;
+    }
+
+    bool supports_streaming(const Request&) const override { return true; }
+
+    boost::asio::awaitable<ResponseChunk> next_chunk() override {
+        co_await pause(std::chrono::microseconds(200));
+        co_return ResponseChunk{
+            .data = Response{std::in_place_type<SuccessResponse>, SuccessResponse{payload_}},
+            .is_last_chunk = false,
+        };
+    }
+
+    std::atomic<int> started{0};
+    std::atomic<bool> gate_open{false};
+
+private:
+    static boost::asio::awaitable<void> pause(std::chrono::microseconds delay) {
+        boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+        timer.expires_after(delay);
+        co_await timer.async_wait(boost::asio::use_awaitable);
+    }
+
+    std::string payload_ = std::string(4096, 'Z');
+};
+
+// A served multiplexed connection whose send buffer starts full, so the first writer blocks
+// until the client reads.
+struct BlockedMuxConnection {
+    BlockedMuxConnection() {
+        RequestHandler::Config cfg;
+        cfg.enable_multiplexing = true;
+        cfg.enable_streaming = true;
+        cfg.write_timeout = std::chrono::seconds(0);
+        cfg.per_request_queue_cap = 1U << 20U;
+        cfg.stream_chunk_timeout = std::chrono::milliseconds(5000);
+        cfg.cli_executor = req_io.get_executor();
+        handler = std::make_shared<RequestHandler>(processor, cfg);
+
+        auto server = std::make_shared<boost::asio::local::stream_protocol::socket>(conn_io);
+        boost::asio::local::connect_pair(client, *server);
+        server->non_blocking(true);
+        const std::array<char, 1024> junk{};
+        boost::system::error_code ec;
+        while (!ec) {
+            server->write_some(boost::asio::buffer(junk), ec);
+        }
+
+        boost::asio::co_spawn(
+            boost::asio::make_strand(conn_io),
+            [h = handler, server, token = stop_source.get_token(),
+             this]() -> boost::asio::awaitable<void> {
+                co_await h->handle_connection(server, token, 1);
+                done.store(true);
+            },
+            boost::asio::detached);
+        server.reset();
+        threads.emplace_back([this] { conn_io.run(); });
+        threads.emplace_back([this] { req_io.run(); });
+    }
+
+    ~BlockedMuxConnection() {
+        processor->gate_open.store(true);
+        stop_source.request_stop();
+        boost::system::error_code ec;
+        client.close(ec);
+        // A request's pending write lives in conn_io but belongs to req_io, so neither may be
+        // destroyed until every request has finished.
+        CHECK(eventually([this] { return handler.use_count() == 1; }));
+        conn_io.stop();
+        req_io.stop();
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+
+    void send_request(std::uint64_t id) {
+        Message request;
+        request.version = 1;
+        request.requestId = id;
+        request.expectsStreamingResponse = true;
+        request.payload =
+            Request{std::in_place_type<SearchRequest>, SearchRequest{.query = "blocked"}};
+        MessageFramer framer(1024 * 1024);
+        std::vector<uint8_t> frame;
+        REQUIRE(framer.frame_message_into(request, frame));
+        boost::asio::write(client, boost::asio::buffer(frame));
+    }
+
+    template <typename Predicate> static bool eventually(Predicate predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+
+    boost::asio::io_context conn_io;
+    boost::asio::io_context req_io;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> conn_work{
+        conn_io.get_executor()};
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> req_work{
+        req_io.get_executor()};
+    std::shared_ptr<GatedEndlessProcessor> processor = std::make_shared<GatedEndlessProcessor>();
+    std::shared_ptr<RequestHandler> handler;
+    boost::asio::local::stream_protocol::socket client{conn_io};
+    yams::compat::stop_source stop_source;
+    std::atomic<bool> done{false};
+    std::vector<std::thread> threads;
+};
+
+} // namespace
+
+TEST_CASE("RequestHandler: an invalid frame closes the connection while a request keeps streaming",
+          "[daemon][ipc][mux][close-race]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+    SigpipeIgnoreGuard sigpipe_guard;
+    WriterBudgetGuard budget_guard(0);
+    BlockedMuxConnection connection;
+
+    connection.send_request(1);
+    REQUIRE(connection.eventually([&] { return connection.processor->started.load() == 1; }));
+
+    // Nothing else is writing, so the connection loop writes the error itself and blocks.
+    std::array<uint8_t, MessageFramer::HEADER_SIZE> bad_header{};
+    bad_header.fill(0xEE);
+    boost::asio::write(connection.client, boost::asio::buffer(bad_header));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // The request now streams faster than the client reads, so the queue never empties.
+    connection.processor->gate_open.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::array<uint8_t, 4096> sink{};
+    boost::system::error_code ec;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!ec && std::chrono::steady_clock::now() < deadline) {
+        (void)connection.client.read_some(boost::asio::buffer(sink), ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(ec == boost::asio::error::eof);
+    CHECK(connection.done.load());
+}
+
+TEST_CASE("RequestHandler: a rejected request does not stop the connection from reading",
+          "[daemon][ipc][mux]") {
+#ifdef _WIN32
+    SKIP("Unix domain socket tests skipped on Windows");
+#endif
+    SigpipeIgnoreGuard sigpipe_guard;
+    WriterBudgetGuard budget_guard(0);
+    BlockedMuxConnection connection;
+
+    connection.send_request(1);
+    REQUIRE(connection.eventually([&] { return connection.processor->started.load() == 1; }));
+    connection.send_request(1); // Duplicate: rejected, and the client is not reading.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    connection.send_request(2);
+    CHECK(connection.eventually([&] { return connection.processor->started.load() == 2; }));
 }

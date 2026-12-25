@@ -197,7 +197,13 @@ public:
         if (runtimeTrust_->getPeer(peerId).has_value()) {
             return {};
         }
-        return runtimeTrust_->enrollPeer(peerId, std::string(publicKeyPem), role);
+        auto enrolled = runtimeTrust_->enrollPeer(peerId, std::string(publicKeyPem), role);
+        if (enrolled) {
+            // Records already quarantined for this writer can verify now, so the last scan
+            // must not be reused.
+            discardSweep();
+        }
+        return enrolled;
     }
 
     [[nodiscard]] SyncRole localRole() const noexcept { return localRole_; }
@@ -655,6 +661,30 @@ private:
     Result<void> verifyControlArtifact(const nlohmann::json& artifact, std::string_view domain,
                                        bool requireLocalSigner = true) const;
 
+    Result<void> storeSignedArtifact(std::string_view key, std::string_view domain,
+                                     nlohmann::json artifact, std::size_t maxBytes,
+                                     std::string_view overflowMessage);
+
+    Result<nlohmann::json> loadSignedArtifact(std::string_view key, std::string_view domain,
+                                              bool requireLocalSigner, std::size_t maxBytes,
+                                              std::string_view context) const;
+
+    Result<std::vector<std::byte>>
+    loadVerifiedBlob(std::string_view hash, std::size_t maxBytes, std::string_view integrityMessage,
+                     ErrorCode sizeErrorCode = ErrorCode::HashMismatch,
+                     std::string_view sizeMessage = {}) const;
+
+    Result<HistoryEntry> loadHistoryEntryWithRebuild(std::string_view writerId,
+                                                     std::uint64_t counter,
+                                                     std::uint64_t rebuildTarget);
+
+    Result<void> acknowledgeTombstoneIfRequired(const MemoryIndexRecord& record);
+
+    [[nodiscard]] bool requiresRecordAuth(const MemoryIndexRecord& record) const noexcept;
+    [[nodiscard]] bool verifyRecordSignature(const MemoryIndexRecord& record) const noexcept;
+
+    template <typename Fn> Result<void> forEachCommittedWinner(Fn&& fn) const;
+
     std::string historyEntryKey(std::string_view writerId, std::uint64_t counter) const;
 
     std::string historyMigrationStateKey(std::string_view writerId) const;
@@ -838,8 +868,7 @@ private:
         void finishRemove(std::string_view key, bool success);
         void clearExactPages() const;
         void clearListingCaches() const noexcept;
-        void invalidateIncompleteListings(std::string_view key);
-        void invalidateCompleteListings(std::string_view key);
+        void invalidatePrefixListings(std::string_view key, bool complete);
         void updateCompleteListingsAfterStore(std::string_view key);
         void updateCompleteListingsAfterRemove(std::string_view key);
         [[nodiscard]] bool canRetainKeys(const std::vector<std::string>& keys) const;
@@ -951,6 +980,11 @@ private:
     struct RuntimeTrustHolder {
         mutable std::mutex mutex;
         std::shared_ptr<RuntimeTrustStore> store;
+        // Positive-only memo of SHA-256(encoded_envelope) digests verified by the immutable
+        // static writerAuth_. Shared with SweepStore::decode so repeated disk reads verify
+        // tamper integrity via hardware SHA-256 instead of repeating Ed25519 verification.
+        // Runtime-trust-only verifications are never memoized here because peers can be revoked.
+        std::unordered_set<std::string> verifiedStaticAuthDigests;
     };
     std::shared_ptr<RuntimeTrustStore> runtimeTrust_{};
     std::shared_ptr<RuntimeTrustHolder> runtimeTrustHolder_{std::make_shared<RuntimeTrustHolder>()};

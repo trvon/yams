@@ -48,6 +48,10 @@ EmbeddedSyncClient::create(EmbeddedSyncClientOptions options) {
 
     if (options.runtimeTrust) {
         syncService->setRuntimeTrust(std::move(options.runtimeTrust), options.localRole);
+    } else if (auto restored =
+                   restorePeerWriterKeys(options.databasePath, options.maxPeers, *syncService);
+               !restored) {
+        return restored.error();
     }
 
     if (auto recovered = syncService->syncFully(); !recovered) {

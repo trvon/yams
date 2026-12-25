@@ -451,10 +451,11 @@ void RepairService::start() {
     if (state_) {
         state_->stats.repairRunning.store(true, std::memory_order_relaxed);
     }
-    tokens_.store(cfg_.maintenanceTokens);
     shutdownState_->finished.store(false, std::memory_order_relaxed);
     shutdownState_->running.store(true, std::memory_order_relaxed);
     shutdownState_->config = cfg_;
+    shutdownState_->config.maintenanceTokens = tokens_.load(std::memory_order_relaxed);
+    shutdownState_->config.maxBatch = maxBatch_.load(std::memory_order_relaxed);
 
     auto exec = RepairThreadPool::instance().get_executor();
     auto shutdownState = shutdownState_;
@@ -484,7 +485,8 @@ void RepairService::start() {
             shutdownState->cv.notify_all();
         });
 
-    spdlog::debug("RepairService started (enable={}, batch={})", cfg_.enable, cfg_.maxBatch);
+    spdlog::debug("RepairService started (enable={}, batch={})", cfg_.enable,
+                  shutdownState_->config.maxBatch);
 }
 
 void RepairService::stop() {
@@ -1896,81 +1898,85 @@ void RepairService::registerDefaultOperations() {
         });
     };
 
+    auto makeGovernance = [](RepairOperationContext& ctx) {
+        return RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
+                                    &ctx.scanHostAdmitted};
+    };
+
     add(
         "stuck_docs", 130, [](const RepairRequest& r) { return r.repairStuckDocs || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return recoverStuckDocuments(ctx.request, ctx.progress);
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return recoverStuckDocuments(ctx.request, ctx.progress, makeGovernance(ctx));
         },
-        [this](RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
-            co_return co_await recoverStuckDocumentsAsync(ctx.request, ctx.progress,
-                                                          ctx.cancelRequested);
+        [this, makeGovernance](
+            RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
+            co_return co_await recoverStuckDocumentsAsync(
+                ctx.request, ctx.progress, ctx.cancelRequested, -1, makeGovernance(ctx));
         });
     add(
         "orphans", 120, [](const RepairRequest& r) { return r.repairOrphans || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return cleanOrphanedMetadata(
-                ctx.request.dryRun, ctx.request.verbose, ctx.request.removeCorrupt, ctx.progress,
-                RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
-                                     &ctx.scanHostAdmitted});
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return cleanOrphanedMetadata(ctx.request.dryRun, ctx.request.verbose,
+                                         ctx.request.removeCorrupt, ctx.progress,
+                                         makeGovernance(ctx));
         });
     add(
         "mime", 110, [](const RepairRequest& r) { return r.repairMime || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
+        [this, makeGovernance](RepairOperationContext& ctx) {
             return repairMimeTypes(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
-                                   RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
-                                                        &ctx.scanHostAdmitted});
+                                   makeGovernance(ctx));
         });
     add(
         "downloads", 100, [](const RepairRequest& r) { return r.repairDownloads || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
+        [this, makeGovernance](RepairOperationContext& ctx) {
             return repairDownloads(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
-                                   RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
-                                                        &ctx.scanHostAdmitted});
+                                   makeGovernance(ctx));
         });
     add(
         "path_tree", 90, [](const RepairRequest& r) { return r.repairPathTree || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
+        [this, makeGovernance](RepairOperationContext& ctx) {
             return rebuildPathTree(ctx.request.dryRun, ctx.progress, ctx.cancelRequested,
-                                   RepairScanGovernance{ctx.request.foreground, ctx.cancelRequested,
-                                                        &ctx.scanHostAdmitted});
+                                   makeGovernance(ctx));
         });
     add(
         "dedupe", 80, [](const RepairRequest& r) { return r.repairDedupe || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return applySemanticDedupe(ctx.request, ctx.progress,
-                                       RepairScanGovernance{ctx.request.foreground,
-                                                            ctx.cancelRequested,
-                                                            &ctx.scanHostAdmitted});
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return applySemanticDedupe(ctx.request, ctx.progress, makeGovernance(ctx));
         });
     add(
         "chunks", 70, [](const RepairRequest& r) { return r.repairChunks || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return cleanOrphanedChunks(ctx.request.dryRun, ctx.request.verbose, ctx.progress);
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return cleanOrphanedChunks(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
+                                       kDefaultOrphanChunkGracePeriod, makeGovernance(ctx));
         });
     add(
         "block_refs", 60, [](const RepairRequest& r) { return r.repairBlockRefs || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
+        [this, makeGovernance](RepairOperationContext& ctx) {
             return repairBlockReferences(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
-                                         ctx.cancelRequested);
+                                         ctx.cancelRequested, makeGovernance(ctx));
         });
     add(
         "graph", 50, [](const RepairRequest& r) { return r.repairGraph || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return repairKnowledgeGraph(ctx.request, ctx.progress, ctx.cancelRequested);
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return repairKnowledgeGraph(ctx.request, ctx.progress, ctx.cancelRequested,
+                                        makeGovernance(ctx));
         });
     add(
         "fts5", 40, [](const RepairRequest& r) { return r.repairFts5 || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return rebuildFts5Index(ctx.request, ctx.progress, ctx.cancelRequested);
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return rebuildFts5Index(ctx.request, ctx.progress, ctx.cancelRequested,
+                                    makeGovernance(ctx));
         });
     add(
         "embeddings", 30, [](const RepairRequest& r) { return r.repairEmbeddings || r.repairAll; },
-        [this](RepairOperationContext& ctx) {
-            return generateMissingEmbeddings(ctx.request, ctx.progress, ctx.cancelRequested);
+        [this, makeGovernance](RepairOperationContext& ctx) {
+            return generateMissingEmbeddings(ctx.request, ctx.progress, ctx.cancelRequested,
+                                             makeGovernance(ctx));
         },
-        [this](RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
-            co_return co_await generateMissingEmbeddingsAsync(ctx.request, ctx.progress,
-                                                              ctx.cancelRequested);
+        [this, makeGovernance](
+            RepairOperationContext& ctx) -> boost::asio::awaitable<RepairOperationResult> {
+            co_return co_await generateMissingEmbeddingsAsync(
+                ctx.request, ctx.progress, ctx.cancelRequested, makeGovernance(ctx));
         });
     add(
         "topology", 20, [](const RepairRequest& r) { return r.repairTopology; },
@@ -2128,11 +2134,22 @@ RepairService::detectStuckDocuments(int32_t maxRetries) {
     return stuck;
 }
 
+namespace {
+std::optional<std::string> checkRepairScanEntry(bool shuttingDown, bool foreground,
+                                                std::atomic<bool>* cancelRequested,
+                                                std::optional<bool>* hostAdmittedCache);
+} // namespace
+
 boost::asio::awaitable<RepairOperationResult>
 RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                          std::atomic<bool>* cancelRequested, int maxQueueRetries) {
+                                          std::atomic<bool>* cancelRequested, int maxQueueRetries,
+                                          RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "stuck_docs";
+    governance.foreground = governance.foreground || req.foreground;
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
 
     auto isCanceled = [&]() {
         return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
@@ -2142,6 +2159,14 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
     if (!meta) {
         result.failed = 1;
         result.message = "Metadata repository not available";
+        co_return result;
+    }
+
+    if (auto reason =
+            checkRepairScanEntry(isShuttingDown(), governance.foreground,
+                                 governance.cancelRequested, governance.hostAdmittedCache)) {
+        result.failed = 1;
+        result.message = std::move(*reason);
         co_return result;
     }
 
@@ -2256,10 +2281,11 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
 }
 
 RepairOperationResult RepairService::recoverStuckDocuments(const RepairRequest& req,
-                                                           const ProgressFn& progress) {
+                                                           const ProgressFn& progress,
+                                                           RepairScanGovernance governance) {
     boost::asio::io_context io;
     auto fut = boost::asio::co_spawn(
-        io, recoverStuckDocumentsAsync(req, progress, nullptr, /*maxQueueRetries=*/20),
+        io, recoverStuckDocumentsAsync(req, progress, nullptr, /*maxQueueRetries=*/20, governance),
         boost::asio::use_future);
     io.run();
     return fut.get();
@@ -2340,6 +2366,155 @@ std::optional<std::string> checkRepairScanContinue(bool shuttingDown, bool foreg
     return std::nullopt;
 }
 
+enum class PageScanStatus { Completed, Halted, QueryError };
+
+/// Unified governance, keyset-paginated iteration, and progress harness for RepairService
+/// corpus-scan operations. Enforces single-pass host-deferral admission, bounded mid-scan
+/// preemption (stride=256), non-silent halt accounting, and monotonic keyset cursors.
+class GovernedCorpusScan {
+public:
+    GovernedCorpusScan(const char* operation, std::function<bool()> isShuttingDown,
+                       RepairScanGovernance governance, const RepairService::ProgressFn& progress,
+                       std::size_t stride = kRepairScanGovernanceStride)
+        : operation_(operation), isShuttingDown_(std::move(isShuttingDown)),
+          governance_(governance), progress_(progress), stride_(std::max<std::size_t>(stride, 1)) {}
+
+    [[nodiscard]] bool admit(RepairOperationResult& result) {
+        if (auto reason =
+                checkRepairScanEntry(isShuttingDown_(), governance_.foreground,
+                                     governance_.cancelRequested, governance_.hostAdmittedCache)) {
+            haltReason_ = *reason;
+            result.failed = 1;
+            result.message = std::move(*reason);
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool checkContinue(RepairOperationResult& result,
+                                     std::optional<std::uint64_t> processedOverride = std::nullopt,
+                                     std::uint64_t extraFailed = 0) {
+        if (auto reason = checkRepairScanContinue(isShuttingDown_(), governance_.foreground,
+                                                  governance_.cancelRequested)) {
+            haltReason_ = *reason;
+            if (processedOverride.has_value()) {
+                result.processed = *processedOverride;
+            }
+            result.failed = std::max<std::uint64_t>(result.failed + extraFailed, 1);
+            result.message = std::move(*reason);
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool checkStride(std::uint64_t count, RepairOperationResult& result,
+                                   std::optional<std::uint64_t> processedOverride = std::nullopt,
+                                   std::uint64_t extraFailed = 0) {
+        if (count > 0 && (count % stride_) == 0) {
+            return checkContinue(result, processedOverride, extraFailed);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool shouldContinueRaw() {
+        if (auto reason = checkRepairScanContinue(isShuttingDown_(), governance_.foreground,
+                                                  governance_.cancelRequested)) {
+            if (!haltReason_) {
+                haltReason_ = std::move(*reason);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] const std::optional<std::string>& haltReason() const noexcept {
+        return haltReason_;
+    }
+
+    void emitProgress(const RepairOperationResult& result, std::uint64_t processed,
+                      std::uint64_t total, std::string message,
+                      std::string phase = "repairing") const {
+        emitRepairProgress(progress_, operation_, std::move(phase), processed, total,
+                           result.succeeded, result.failed, result.skipped, std::move(message));
+    }
+
+    /// Keyset-paginated (`orderByIdAsc`, `idGreaterThan`) document batch iterator.
+    /// Avoids both O(N^2) OFFSET scans and full-corpus RAM materialization.
+    /// `onBatch` returns `true` to continue to the next page, or `false` if it halted early.
+    template <typename BatchFn>
+    PageScanStatus forEachDocumentPage(metadata::IMetadataRepository& meta,
+                                       metadata::DocumentQueryOptions baseOpts, int pageSize,
+                                       RepairOperationResult& result, BatchFn&& onBatch) {
+        std::int64_t lastId = 0;
+        bool firstPage = true;
+        while (true) {
+            if (!firstPage && !checkContinue(result)) {
+                return PageScanStatus::Halted;
+            }
+            metadata::DocumentQueryOptions opts = baseOpts;
+            opts.orderByIdAsc = true;
+            opts.limit = pageSize;
+            opts.offset = 0;
+            if (!firstPage) {
+                opts.idGreaterThan = lastId;
+            }
+            auto batchResult = meta.queryDocuments(opts);
+            if (!batchResult) {
+                queryError_ = batchResult.error().message;
+                return PageScanStatus::QueryError;
+            }
+            auto& batch = batchResult.value();
+            if (batch.empty()) {
+                return PageScanStatus::Completed;
+            }
+            const bool hasMore = static_cast<int>(batch.size()) >= pageSize;
+            lastId = batch.back().id;
+            firstPage = false;
+            if (!onBatch(batch)) {
+                return PageScanStatus::Halted;
+            }
+            if (!hasMore) {
+                return PageScanStatus::Completed;
+            }
+        }
+    }
+
+    [[nodiscard]] const std::string& queryError() const noexcept { return queryError_; }
+
+private:
+    const char* operation_;
+    std::function<bool()> isShuttingDown_;
+    RepairScanGovernance governance_;
+    const RepairService::ProgressFn& progress_;
+    std::size_t stride_;
+    std::optional<std::string> haltReason_;
+    std::string queryError_;
+};
+
+/// Read, optionally CNRK-decompress, and deserialize a manifest file on disk.
+Result<manifest::Manifest> decodeManifestFile(manifest::ManifestManager& manifests,
+                                              const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::vector<char> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad()) {
+        return Error{ErrorCode::IOError, "read failed"};
+    }
+    const auto rawBytes = std::as_bytes(std::span(raw));
+    std::vector<std::byte> decodedPayload;
+    auto manifestBytes = rawBytes;
+    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
+        compression::CompressionHeader::parse(rawBytes.first(compression::CompressionHeader::SIZE))
+            .has_value()) {
+        auto decoded = compression::decodeFramedPayload(rawBytes);
+        if (!decoded) {
+            return decoded.error();
+        }
+        decodedPayload = std::move(decoded).value();
+        manifestBytes = decodedPayload;
+    }
+    return manifests.deserialize(manifestBytes);
+}
+
 } // namespace
 
 RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool verbose,
@@ -2355,11 +2530,8 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
         return result;
     }
 
-    if (auto reason =
-            checkRepairScanEntry(isShuttingDown(), governance.foreground,
-                                 governance.cancelRequested, governance.hostAdmittedCache)) {
-        result.failed = 1;
-        result.message = std::move(*reason);
+    GovernedCorpusScan scan("orphans", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -2405,41 +2577,43 @@ RepairOperationResult RepairService::cleanOrphanedMetadata(bool dryRun, bool ver
         }
     }
 
-    // Phase 2: Scan for orphaned metadata entries (docs without CAS blocks)
-    auto docsResult = metadata::queryDocumentsByPattern(*meta, "%");
-    if (!docsResult) {
-        result.message = "Failed to query: " + docsResult.error().message;
-        return result;
-    }
-
+    // Phase 2: Stream documents in keyset-paginated batches to avoid full-corpus RAM spikes.
+    constexpr int kOrphanBatchSize = 5000;
     std::vector<int64_t> orphanedIds;
     std::size_t uncheckable = 0;
     std::size_t scanned = 0;
-    for (const auto& doc : docsResult.value()) {
-        if (scanned > 0 && (scanned % kRepairScanGovernanceStride) == 0) {
-            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
-                                                      governance.cancelRequested)) {
-                result.processed = scanned;
-                result.failed = std::max<uint64_t>(result.failed + uncheckable, 1);
-                result.message = std::move(*reason);
-                return result;
+    const auto pageStatus = scan.forEachDocumentPage(
+        *meta, metadata::DocumentQueryOptions{}, kOrphanBatchSize, result,
+        [&](const std::vector<metadata::DocumentInfo>& batch) {
+            for (const auto& doc : batch) {
+                if (!scan.checkStride(scanned, result, scanned, uncheckable)) {
+                    return false;
+                }
+                ++scanned;
+                auto existsResult = store->exists(doc.sha256Hash);
+                if (!existsResult) {
+                    // A failed check is not evidence the blob is gone; never delete on it.
+                    ++uncheckable;
+                    spdlog::warn("[RepairService] Orphan check skipped {}: {}", doc.sha256Hash,
+                                 existsResult.error().message);
+                    continue;
+                }
+                if (!existsResult.value())
+                    orphanedIds.push_back(doc.id);
             }
-        }
-        ++scanned;
-        auto existsResult = store->exists(doc.sha256Hash);
-        if (!existsResult) {
-            // A failed check is not evidence the blob is gone; never delete on it.
-            ++uncheckable;
-            spdlog::warn("[RepairService] Orphan check skipped {}: {}", doc.sha256Hash,
-                         existsResult.error().message);
-            continue;
-        }
-        if (!existsResult.value())
-            orphanedIds.push_back(doc.id);
+            return true;
+        });
+    if (pageStatus == PageScanStatus::QueryError) {
+        result.message = "Failed to query: " + scan.queryError();
+        return result;
+    }
+    if (pageStatus == PageScanStatus::Halted) {
+        result.processed = scanned;
+        result.failed = std::max<uint64_t>(result.failed + uncheckable, 1);
+        return result;
     }
     result.failed += uncheckable;
-
-    result.processed = docsResult.value().size();
+    result.processed = scanned;
 
     if (orphanedIds.empty()) {
         result.message = "No orphaned entries";
@@ -2506,11 +2680,8 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose, 
         return result;
     }
 
-    if (auto reason =
-            checkRepairScanEntry(isShuttingDown(), governance.foreground,
-                                 governance.cancelRequested, governance.hostAdmittedCache)) {
-        result.failed = 1;
-        result.message = std::move(*reason);
+    GovernedCorpusScan scan("mime", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -2524,124 +2695,85 @@ RepairOperationResult RepairService::repairMimeTypes(bool dryRun, bool verbose, 
 
     constexpr int kBatchSize = 5000;
     constexpr uint64_t kProgressStride = 100;
-    const auto emit = [&](std::string phase, uint64_t processed, const std::string& message) {
-        if (!progress)
-            return;
-        RepairEvent ev;
-        ev.phase = std::move(phase);
-        ev.operation = "mime";
-        ev.processed = processed;
-        ev.succeeded = result.succeeded;
-        ev.failed = result.failed;
-        ev.skipped = result.skipped;
-        ev.message = message;
-        progress(ev);
-    };
 
     uint64_t totalScanned = 0;
     uint64_t totalCandidates = 0;
-    int offset = 0;
-    while (true) {
-        if (offset > 0) {
-            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
-                                                      governance.cancelRequested)) {
-                result.processed = totalScanned;
-                result.failed = std::max<uint64_t>(result.failed, 1);
-                result.message = std::move(*reason);
-                metaFacade.flush();
-                return result;
-            }
-        }
-        metadata::DocumentQueryOptions opts;
-        opts.limit = kBatchSize;
-        opts.offset = offset;
-        auto batchResult = meta->queryDocuments(opts);
-        if (!batchResult) {
-            result.message = "Failed to query: " + batchResult.error().message;
-            return result;
-        }
-        const auto& batch = batchResult.value();
-        if (batch.empty())
-            break;
-
-        std::vector<std::pair<metadata::DocumentInfo, std::string>> toRepair;
-        toRepair.reserve(batch.size());
-        for (const auto& doc : batch) {
-            if (totalScanned > 0 && (totalScanned % kRepairScanGovernanceStride) == 0) {
-                if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
-                                                          governance.cancelRequested)) {
-                    result.processed = totalScanned;
-                    result.failed = std::max<uint64_t>(result.failed, 1);
-                    result.message = std::move(*reason);
+    const auto pageStatus = scan.forEachDocumentPage(
+        *meta, metadata::DocumentQueryOptions{}, kBatchSize, result,
+        [&](const std::vector<metadata::DocumentInfo>& batch) {
+            std::vector<std::pair<metadata::DocumentInfo, std::string>> toRepair;
+            toRepair.reserve(batch.size());
+            for (const auto& doc : batch) {
+                if (!scan.checkStride(totalScanned, result, totalScanned)) {
                     metaFacade.flush();
-                    return result;
+                    return false;
+                }
+                ++totalScanned;
+                if (shouldRedetectMime(doc)) {
+                    const auto detectedMime = bestEffortMimeForDocument(doc, store);
+                    if (!detectedMime.empty() && detectedMime != doc.mimeType) {
+                        toRepair.push_back({doc, detectedMime});
+                        ++totalCandidates;
+                    }
+                }
+                if (totalScanned % kProgressStride == 0) {
+                    scan.emitProgress(result, totalScanned, 0, "Scanning documents");
                 }
             }
-            ++totalScanned;
-            if (shouldRedetectMime(doc)) {
-                const auto detectedMime = bestEffortMimeForDocument(doc, store);
-                if (!detectedMime.empty() && detectedMime != doc.mimeType) {
-                    toRepair.push_back({doc, detectedMime});
-                    ++totalCandidates;
-                }
-            }
-            if (totalScanned % kProgressStride == 0) {
-                emit("repairing", totalScanned, "Scanning documents");
-            }
-        }
 
-        if (dryRun) {
-            result.skipped += toRepair.size();
-        } else {
-            std::size_t repairedInBatch = 0;
-            for (auto& [doc, mimeType] : toRepair) {
-                if (repairedInBatch > 0 && (repairedInBatch % kRepairScanGovernanceStride) == 0) {
-                    if (auto reason = checkRepairScanContinue(
-                            isShuttingDown(), governance.foreground, governance.cancelRequested)) {
-                        result.processed = totalScanned;
-                        result.failed = std::max<uint64_t>(result.failed, 1);
-                        result.message = std::move(*reason);
+            if (dryRun) {
+                result.skipped += toRepair.size();
+            } else {
+                std::size_t repairedInBatch = 0;
+                for (auto& [doc, mimeType] : toRepair) {
+                    if (!scan.checkStride(repairedInBatch, result, totalScanned)) {
                         metaFacade.flush();
-                        return result;
+                        return false;
                     }
-                }
-                ++repairedInBatch;
-                const int64_t id = doc.id;
-                const bool oldWasText = detector.isTextMimeType(doc.mimeType);
-                const bool newIsText = detector.isTextMimeType(mimeType);
-                doc.mimeType = std::move(mimeType);
+                    ++repairedInBatch;
+                    const int64_t id = doc.id;
+                    const bool oldWasText = detector.isTextMimeType(doc.mimeType);
+                    const bool newIsText = detector.isTextMimeType(mimeType);
+                    doc.mimeType = std::move(mimeType);
 
-                metadata::MetadataOpScope opScope("repair_mime_update");
-                if (meta->updateDocument(doc)) {
-                    if (oldWasText && !newIsText) {
-                        (void)meta->deleteContent(id);
-                        (void)meta->removeFromIndex(id);
-                        // The vectors embed the text just cleared; left behind, vector search
-                        // keeps returning a document that has no text.
-                        if (vectorDb && !vectorDb->deleteVectorsByDocument(doc.sha256Hash)) {
-                            spdlog::warn("RepairService: MIME repair could not delete vectors "
-                                         "of {}",
-                                         doc.sha256Hash);
+                    metadata::MetadataOpScope opScope("repair_mime_update");
+                    if (meta->updateDocument(doc)) {
+                        if (oldWasText && !newIsText) {
+                            (void)meta->deleteContent(id);
+                            (void)meta->removeFromIndex(id);
+                            // The vectors embed the text just cleared; left behind, vector search
+                            // keeps returning a document that has no text.
+                            if (vectorDb && !vectorDb->deleteVectorsByDocument(doc.sha256Hash)) {
+                                spdlog::warn("RepairService: MIME repair could not delete vectors "
+                                             "of {}",
+                                             doc.sha256Hash);
+                            }
+                            metaFacade.updateExtractionStatus(
+                                id, false, metadata::ExtractionStatus::Pending,
+                                "MIME repaired; stale text content cleared");
                         }
-                        metaFacade.updateExtractionStatus(
-                            id, false, metadata::ExtractionStatus::Pending,
-                            "MIME repaired; stale text content cleared");
+                        result.succeeded++;
+                    } else {
+                        result.failed++;
                     }
-                    result.succeeded++;
-                } else {
-                    result.failed++;
-                }
-                if ((result.succeeded + result.failed) % kProgressStride == 0) {
-                    emit("repairing", totalScanned, "Repairing MIME types");
+                    if ((result.succeeded + result.failed) % kProgressStride == 0) {
+                        scan.emitProgress(result, totalScanned, 0, "Repairing MIME types");
+                    }
                 }
             }
-        }
 
-        emit("repairing", totalScanned, "Processed batch");
-
-        if (static_cast<int>(batch.size()) < kBatchSize)
-            break;
-        offset += kBatchSize;
+            scan.emitProgress(result, totalScanned, 0, "Processed batch");
+            return true;
+        });
+    if (pageStatus == PageScanStatus::QueryError) {
+        result.message = "Failed to query: " + scan.queryError();
+        metaFacade.flush();
+        return result;
+    }
+    if (pageStatus == PageScanStatus::Halted) {
+        result.processed = totalScanned;
+        metaFacade.flush();
+        return result;
     }
 
     result.processed = totalScanned;
@@ -2670,21 +2802,12 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
         return result;
     }
 
-    if (auto reason =
-            checkRepairScanEntry(isShuttingDown(), governance.foreground,
-                                 governance.cancelRequested, governance.hostAdmittedCache)) {
-        result.failed = 1;
-        result.message = std::move(*reason);
+    GovernedCorpusScan scan("downloads", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
-    auto docsResult = metadata::queryDocumentsByPattern(*meta, "%://%");
-    if (!docsResult) {
-        result.failed = 1;
-        result.message = "Failed to query";
-        return result;
-    }
-
+    const auto downloadOpts = metadata::buildQueryOptionsForSqlLikePattern("%://%");
     auto is_url = [](const std::string& s) { return s.find("://") != std::string::npos; };
     auto extract_host = [](const std::string& url) -> std::string {
         auto p = url.find("://");
@@ -2710,103 +2833,115 @@ RepairOperationResult RepairService::repairDownloads(bool dryRun, bool verbose,
         return url;
     };
 
+    constexpr int kDownloadBatchSize = 5000;
     std::size_t scanned = 0;
-    for (auto& doc : docsResult.value()) {
-        if (scanned > 0 && (scanned % kRepairScanGovernanceStride) == 0) {
-            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
-                                                      governance.cancelRequested)) {
-                result.failed = std::max<uint64_t>(result.failed, 1);
-                result.message = std::move(*reason);
-                return result;
+    const auto pageStatus = scan.forEachDocumentPage(
+        *meta, downloadOpts, kDownloadBatchSize, result,
+        [&](std::vector<metadata::DocumentInfo>& batch) {
+            for (auto& doc : batch) {
+                if (!scan.checkStride(scanned, result)) {
+                    return false;
+                }
+                ++scanned;
+                std::string sourceUrl;
+                if (is_url(doc.filePath))
+                    sourceUrl = doc.filePath;
+                if (sourceUrl.empty())
+                    continue;
+                // Already repaired: the URL stays the path, so source_url marks a finished
+                // document.
+                if (auto prior = meta->getMetadata(doc.id, "source_url"); prior && prior.value())
+                    continue;
+
+                result.processed++;
+                if (dryRun) {
+                    result.skipped++;
+                    continue;
+                }
+
+                std::string filename = filename_from_url(sourceUrl);
+                std::string ext;
+                auto dotPos = filename.rfind('.');
+                if (dotPos != std::string::npos)
+                    ext = filename.substr(dotPos);
+                // Keep the URL as the path: it is unique and its path-derived columns stay valid.
+                // A bare file name would collide across URLs (two report.pdf downloads).
+                doc.fileName = std::move(filename);
+                doc.fileExtension = std::move(ext);
+
+                {
+                    metadata::MetadataOpScope opScope("repair_download_url_update");
+                    auto up = meta->updateDocument(doc);
+                    if (!up && (up.error().code == ErrorCode::DatabaseError ||
+                                up.error().code == ErrorCode::Timeout)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        up = meta->updateDocument(doc);
+                    }
+                    if (!up) {
+                        spdlog::warn("RepairService: failed to update download doc {}: {}",
+                                     sourceUrl, up.error().message);
+                        result.failed++;
+                        continue;
+                    }
+                }
+                // Path-aware listings read the name from the live location, not the documents row.
+                if (auto named = meta->setDocumentPathName(doc.id, doc.filePath, doc.fileName,
+                                                           doc.fileExtension);
+                    !named) {
+                    spdlog::debug("RepairService: failed to rename download location {}: {}",
+                                  sourceUrl, named.error().message);
+                    result.failed++;
+                    continue;
+                }
+
+                // Path-aware tag filters read location metadata, so the tags go there too.
+                const auto host = extract_host(sourceUrl);
+                const auto scheme = extract_scheme(sourceUrl);
+                std::vector<std::pair<std::string, std::optional<std::string>>> pathChanges{
+                    {"source_url", sourceUrl}, {"tag:downloaded", std::string("downloaded")}};
+                if (!host.empty())
+                    pathChanges.emplace_back("tag:host:" + host, "host:" + host);
+                if (!scheme.empty())
+                    pathChanges.emplace_back("tag:scheme:" + scheme, "scheme:" + scheme);
+                if (auto mirrored = meta->applyDocumentPathMetadata(doc.id, pathChanges);
+                    !mirrored) {
+                    spdlog::debug("RepairService: failed to mirror download tags for {}: {}",
+                                  sourceUrl, mirrored.error().message);
+                    result.failed++;
+                    continue;
+                }
+
+                // source_url marks the document repaired, so write all tags + source_url
+                // synchronously and verify persistence before counting success.
+                std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> batchEntries;
+                batchEntries.emplace_back(doc.id, "tag:downloaded",
+                                          metadata::MetadataValue("downloaded"));
+                if (!host.empty()) {
+                    batchEntries.emplace_back(doc.id, "tag:host:" + host,
+                                              metadata::MetadataValue("host:" + host));
+                }
+                if (!scheme.empty()) {
+                    batchEntries.emplace_back(doc.id, "tag:scheme:" + scheme,
+                                              metadata::MetadataValue("scheme:" + scheme));
+                }
+                batchEntries.emplace_back(doc.id, "source_url", metadata::MetadataValue(sourceUrl));
+                if (auto batchRes = meta->setMetadataBatch(batchEntries); !batchRes) {
+                    spdlog::debug("RepairService: failed to persist download metadata for {}: {}",
+                                  sourceUrl, batchRes.error().message);
+                    result.failed++;
+                } else {
+                    result.succeeded++;
+                }
             }
-        }
-        ++scanned;
-        std::string sourceUrl;
-        if (is_url(doc.filePath))
-            sourceUrl = doc.filePath;
-        if (sourceUrl.empty())
-            continue;
-        // Already repaired: the URL stays the path, so source_url marks a finished document.
-        if (auto prior = meta->getMetadata(doc.id, "source_url"); prior && prior.value())
-            continue;
-
-        result.processed++;
-        if (dryRun) {
-            result.skipped++;
-            continue;
-        }
-
-        std::string filename = filename_from_url(sourceUrl);
-        std::string ext;
-        auto dotPos = filename.rfind('.');
-        if (dotPos != std::string::npos)
-            ext = filename.substr(dotPos);
-        // Keep the URL as the path: it is unique and its path-derived columns stay valid.
-        // A bare file name would collide across URLs (two report.pdf downloads).
-        doc.fileName = std::move(filename);
-        doc.fileExtension = std::move(ext);
-
-        {
-            metadata::MetadataOpScope opScope("repair_download_url_update");
-            auto up = meta->updateDocument(doc);
-            if (!up && (up.error().code == ErrorCode::DatabaseError ||
-                        up.error().code == ErrorCode::Timeout)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                up = meta->updateDocument(doc);
-            }
-            if (!up) {
-                spdlog::warn("RepairService: failed to update download doc {}: {}", sourceUrl,
-                             up.error().message);
-                result.failed++;
-                continue;
-            }
-        }
-        // Path-aware listings read the name from the live location, not the documents row.
-        if (auto named =
-                meta->setDocumentPathName(doc.id, doc.filePath, doc.fileName, doc.fileExtension);
-            !named) {
-            spdlog::debug("RepairService: failed to rename download location {}: {}", sourceUrl,
-                          named.error().message);
-            result.failed++;
-            continue;
-        }
-
-        // Path-aware tag filters read location metadata, so the tags go there too.
-        const auto host = extract_host(sourceUrl);
-        const auto scheme = extract_scheme(sourceUrl);
-        std::vector<std::pair<std::string, std::optional<std::string>>> pathChanges{
-            {"source_url", sourceUrl}, {"tag:downloaded", std::string("downloaded")}};
-        if (!host.empty())
-            pathChanges.emplace_back("tag:host:" + host, "host:" + host);
-        if (!scheme.empty())
-            pathChanges.emplace_back("tag:scheme:" + scheme, "scheme:" + scheme);
-        if (auto mirrored = meta->applyDocumentPathMetadata(doc.id, pathChanges); !mirrored) {
-            spdlog::debug("RepairService: failed to mirror download tags for {}: {}", sourceUrl,
-                          mirrored.error().message);
-            result.failed++;
-            continue;
-        }
-
-        // source_url marks the document repaired, so write all tags + source_url synchronously
-        // and verify persistence before counting success.
-        std::vector<std::tuple<int64_t, std::string, metadata::MetadataValue>> batchEntries;
-        batchEntries.emplace_back(doc.id, "tag:downloaded", metadata::MetadataValue("downloaded"));
-        if (!host.empty()) {
-            batchEntries.emplace_back(doc.id, "tag:host:" + host,
-                                      metadata::MetadataValue("host:" + host));
-        }
-        if (!scheme.empty()) {
-            batchEntries.emplace_back(doc.id, "tag:scheme:" + scheme,
-                                      metadata::MetadataValue("scheme:" + scheme));
-        }
-        batchEntries.emplace_back(doc.id, "source_url", metadata::MetadataValue(sourceUrl));
-        if (auto batchRes = meta->setMetadataBatch(batchEntries); !batchRes) {
-            spdlog::debug("RepairService: failed to persist download metadata for {}: {}",
-                          sourceUrl, batchRes.error().message);
-            result.failed++;
-        } else {
-            result.succeeded++;
-        }
+            return true;
+        });
+    if (pageStatus == PageScanStatus::QueryError) {
+        result.failed = 1;
+        result.message = "Failed to query";
+        return result;
+    }
+    if (pageStatus == PageScanStatus::Halted) {
+        return result;
     }
 
     result.message = "Updated " + std::to_string(result.succeeded) + " download documents";
@@ -2827,11 +2962,8 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
         return result;
     }
 
-    if (auto reason =
-            checkRepairScanEntry(isShuttingDown(), governance.foreground,
-                                 governance.cancelRequested, governance.hostAdmittedCache)) {
-        result.failed = 1;
-        result.message = std::move(*reason);
+    GovernedCorpusScan scan("dedupe", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -2874,14 +3006,8 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
     }
 
     for (size_t i = 0; i < groups.size(); ++i) {
-        if (i > 0) {
-            if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
-                                                      governance.cancelRequested)) {
-                result.processed = i;
-                result.failed = std::max<uint64_t>(result.failed, 1);
-                result.message = std::move(*reason);
-                return result;
-            }
+        if (i > 0 && !scan.checkContinue(result, i)) {
+            return result;
         }
         const auto& group = groups[i];
         if (!group.canonicalDocumentId.has_value()) {
@@ -2937,19 +3063,9 @@ RepairOperationResult RepairService::applySemanticDedupe(const RepairRequest& re
             }
         }
 
-        if (progress) {
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "dedupe";
-            ev.processed = i + 1;
-            ev.total = groups.size();
-            ev.succeeded = result.succeeded;
-            ev.failed = result.failed;
-            ev.skipped = result.skipped;
-            ev.message = req.dryRun ? "Previewing semantic duplicate removals"
-                                    : "Removing semantic duplicates";
-            progress(ev);
-        }
+        scan.emitProgress(result, i + 1, groups.size(),
+                          req.dryRun ? "Previewing semantic duplicate removals"
+                                     : "Removing semantic duplicates");
     }
 
     if (req.dryRun) {
@@ -2977,11 +3093,8 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
         return result;
     }
 
-    if (auto reason =
-            checkRepairScanEntry(isShuttingDown(), governance.foreground,
-                                 governance.cancelRequested, governance.hostAdmittedCache)) {
-        result.failed = 1;
-        result.message = std::move(*reason);
+    GovernedCorpusScan scan("path_tree", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -3009,32 +3122,13 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
     std::lock_guard<std::timed_mutex> exclusive(pathTreeRepairMutex_);
 
     // The on-demand repair runs a full pass; only the background pass works in slices.
-    std::optional<std::string> governanceStopReason;
-    const auto shouldStop = [&]() -> bool {
-        if (auto reason = checkRepairScanContinue(isShuttingDown(), governance.foreground,
-                                                  governance.cancelRequested)) {
-            if (!governanceStopReason) {
-                governanceStopReason = std::move(*reason);
-            }
-            return true;
-        }
-        return false;
-    };
     metadata::PathTreeRepairOptions options;
-    options.shouldContinue = [&]() { return !shouldStop(); };
-    options.shouldAbort = [&]() { return shouldStop(); };
+    options.shouldContinue = [&]() { return scan.shouldContinueRaw(); };
+    options.shouldAbort = [&]() { return !scan.shouldContinueRaw(); };
     const auto stats = metadata::repairMissingPathTree(
         *concreteRepo, options, [&progress](const metadata::PathTreeRepairStats& running) {
-            if (!progress)
-                return;
-            RepairEvent ev;
-            ev.phase = "repairing";
-            ev.operation = "path_tree";
-            ev.processed = running.documentsScanned;
-            ev.succeeded = running.nodesCreated;
-            ev.failed = running.errors;
-            ev.message = "Rebuilding path tree";
-            progress(ev);
+            emitRepairProgress(progress, "path_tree", "repairing", running.documentsScanned, 0,
+                               running.nodesCreated, running.errors, 0, "Rebuilding path tree");
         });
     if (state_ && stats.nodesCreated > 0) {
         state_->stats.repairPathTreeRepaired.fetch_add(stats.nodesCreated,
@@ -3055,8 +3149,8 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
                    " documents: " + stats.error->message;
     } else if (!stats.finished) {
         result.failed = std::max<uint64_t>(result.failed, 1);
-        if (governanceStopReason) {
-            message += "; " + *governanceStopReason;
+        if (scan.haltReason()) {
+            message += "; " + *scan.haltReason();
         } else {
             message += "; canceled after " + std::to_string(stats.documentsScanned) + " documents";
         }
@@ -3067,15 +3161,25 @@ RepairOperationResult RepairService::rebuildPathTree(bool dryRun, const Progress
 
 RepairOperationResult RepairService::repairKnowledgeGraph(const RepairRequest& req,
                                                           const ProgressFn& progress,
-                                                          std::atomic<bool>* cancelRequested) {
+                                                          std::atomic<bool>* cancelRequested,
+                                                          RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "graph";
+    governance.foreground = governance.foreground || req.foreground;
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
 
     auto graphComponent = ctx_.getGraphComponent ? ctx_.getGraphComponent() : nullptr;
     auto kgStore = ctx_.getKgStore ? ctx_.getKgStore() : nullptr;
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!graphComponent || !kgStore || !meta) {
         result.message = "Knowledge graph components not available";
+        return result;
+    }
+
+    GovernedCorpusScan scan("graph", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -3405,7 +3509,8 @@ RepairService::KgCleanupStats RepairService::cleanOrphanedKgEntries(bool dryRun,
 
 RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbose,
                                                          const ProgressFn& progress,
-                                                         std::chrono::seconds minAge) {
+                                                         std::chrono::seconds minAge,
+                                                         RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "chunks";
 
@@ -3416,6 +3521,11 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
 
     if (!fs::exists(refsDbPath) || !fs::exists(objectsPath)) {
         result.message = "No refs.db or objects directory found";
+        return result;
+    }
+
+    GovernedCorpusScan scan("chunks", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -3474,36 +3584,7 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                  it.increment(ec)) {
                 if (!it->is_regular_file(ec) || it->path().extension() != ".manifest")
                     continue;
-                std::ifstream in(it->path(), std::ios::binary);
-                std::vector<char> raw((std::istreambuf_iterator<char>(in)),
-                                      std::istreambuf_iterator<char>());
-                Result<manifest::Manifest> parsed = Error{ErrorCode::IOError, "read failed"};
-                if (!in.bad()) {
-                    const auto rawBytes = std::as_bytes(std::span(raw));
-                    std::vector<std::byte> decodedPayload;
-                    auto manifestBytes = rawBytes;
-                    bool decodeOk = true;
-                    // CompressedStorageEngine wraps manifests larger than compressionThreshold in
-                    // a 64-byte CNRK CompressionHeader envelope; decode and CRC-verify it before
-                    // deserializing so compressed manifests are recognized while corrupt ones
-                    // still refuse chunk deletion.
-                    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
-                        compression::CompressionHeader::parse(
-                            rawBytes.first(compression::CompressionHeader::SIZE))
-                            .has_value()) {
-                        auto decoded = compression::decodeFramedPayload(rawBytes);
-                        if (!decoded) {
-                            parsed = decoded.error();
-                            decodeOk = false;
-                        } else {
-                            decodedPayload = std::move(decoded).value();
-                            manifestBytes = decodedPayload;
-                        }
-                    }
-                    if (decodeOk) {
-                        parsed = manifests.deserialize(manifestBytes);
-                    }
-                }
+                auto parsed = decodeManifestFile(manifests, it->path());
                 if (!parsed) {
                     ++manifestFailures;
                     spdlog::warn("[RepairService] chunks: cannot read manifest {}: {}",
@@ -3600,32 +3681,7 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                 if (!mtimeEc && mtime < refreshCutoff) {
                     continue;
                 }
-                std::ifstream in(it->path(), std::ios::binary);
-                std::vector<char> raw((std::istreambuf_iterator<char>(in)),
-                                      std::istreambuf_iterator<char>());
-                Result<manifest::Manifest> parsed = Error{ErrorCode::IOError, "read failed"};
-                if (!in.bad()) {
-                    const auto rawBytes = std::as_bytes(std::span(raw));
-                    std::vector<std::byte> decodedPayload;
-                    auto manifestBytes = rawBytes;
-                    bool decodeOk = true;
-                    if (rawBytes.size() >= compression::CompressionHeader::SIZE &&
-                        compression::CompressionHeader::parse(
-                            rawBytes.first(compression::CompressionHeader::SIZE))
-                            .has_value()) {
-                        auto decoded = compression::decodeFramedPayload(rawBytes);
-                        if (!decoded) {
-                            parsed = decoded.error();
-                            decodeOk = false;
-                        } else {
-                            decodedPayload = std::move(decoded).value();
-                            manifestBytes = decodedPayload;
-                        }
-                    }
-                    if (decodeOk) {
-                        parsed = manifests.deserialize(manifestBytes);
-                    }
-                }
+                auto parsed = decodeManifestFile(manifests, it->path());
                 if (!parsed) {
                     ++refreshFailures;
                     continue;
@@ -3745,9 +3801,13 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
 
 RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool verbose,
                                                            const ProgressFn& progress,
-                                                           std::atomic<bool>* cancelRequested) {
+                                                           std::atomic<bool>* cancelRequested,
+                                                           RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "block_refs";
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
 
     namespace fs = std::filesystem;
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
@@ -3755,6 +3815,12 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
 
     if (!fs::exists(objectsPath)) {
         result.message = "No objects directory";
+        return result;
+    }
+
+    GovernedCorpusScan scan(
+        "block_refs", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -3771,19 +3837,10 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     options.manifestsPath = cfg_.dataDir / "storage" / "manifests";
     options.metadataDbPath = cfg_.dataDir / "yams.db";
     options.progress = [&progress](uint64_t processed, uint64_t total) {
-        if (!progress)
-            return;
-        RepairEvent ev;
-        ev.phase = "repairing";
-        ev.operation = "block_refs";
-        ev.processed = processed;
-        ev.total = total;
-        ev.message = "Scanning block references";
-        progress(ev);
+        emitRepairProgress(progress, "block_refs", "repairing", processed, total, 0, 0, 0,
+                           "Scanning block references");
     };
-    options.shouldContinue = [cancelRequested]() {
-        return !(cancelRequested && cancelRequested->load(std::memory_order_relaxed));
-    };
+    options.shouldContinue = [&]() { return scan.shouldContinueRaw(); };
 
     auto repairResult = yams::storage::repairBlockReferences(objectsPath, refsDbPath, options);
     if (!repairResult && repairResult.error().code == ErrorCode::OperationCancelled) {
@@ -3813,9 +3870,14 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
 
 RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
                                                       const ProgressFn& progress,
-                                                      std::atomic<bool>* cancelRequested) {
+                                                      std::atomic<bool>* cancelRequested,
+                                                      RepairScanGovernance governance) {
     RepairOperationResult result;
     result.operation = "fts5";
+    governance.foreground = governance.foreground || req.foreground;
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
 
     auto isCanceled = [&]() {
         return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
@@ -3828,6 +3890,11 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
     auto meta = ctx_.getMetadataRepo ? ctx_.getMetadataRepo() : nullptr;
     if (!store || !meta) {
         result.message = "Store or metadata not available";
+        return result;
+    }
+
+    GovernedCorpusScan scan("fts5", [this] { return isShuttingDown(); }, governance, progress);
+    if (!scan.admit(result)) {
         return result;
     }
 
@@ -3847,7 +3914,7 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
             ftsRowIds = std::move(ftsResult.value());
     }
 
-    const RepairBudget budget{std::max<std::size_t>(1, cfg_.maxBatch),
+    const RepairBudget budget{std::max<std::size_t>(1, maxBatch_.load()),
                               std::chrono::milliseconds(250)};
     std::int64_t cursorDocumentId = 0;
     std::size_t docsSeen = 0;
@@ -3861,8 +3928,13 @@ RepairOperationResult RepairService::rebuildFts5Index(const RepairRequest& req,
 
     while (!finished) {
         if (isCanceled()) {
+            metaFacade.flush();
             result.message =
                 "FTS5 rebuild canceled after scanning " + std::to_string(docsSeen) + " documents";
+            return result;
+        }
+        if (docsSeen > 0 && !scan.checkContinue(result, docsSeen)) {
+            metaFacade.flush();
             return result;
         }
 
@@ -4190,7 +4262,21 @@ PreparedEmbeddingRepair prepareEmbeddingRepairCandidates(const RepairServiceCont
 
 boost::asio::awaitable<RepairOperationResult>
 RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                              std::atomic<bool>* cancelRequested) {
+                                              std::atomic<bool>* cancelRequested,
+                                              RepairScanGovernance governance) {
+    governance.foreground = governance.foreground || req.foreground;
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
+    {
+        RepairOperationResult entryResult;
+        entryResult.operation = "embeddings";
+        GovernedCorpusScan scan(
+            "embeddings", [this] { return isShuttingDown(); }, governance, progress);
+        if (!scan.admit(entryResult)) {
+            co_return entryResult;
+        }
+    }
     auto isCanceled = [&]() {
         return cancelRequested && cancelRequested->load(std::memory_order_relaxed);
     };
@@ -4208,7 +4294,7 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
     const uint32_t embedCap = TuneAdvisor::embedJobChannelCapacity();
     auto embedQ = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", embedCap);
-    const std::size_t batchSize = std::max<std::size_t>(1u, cfg_.maxBatch);
+    const std::size_t batchSize = std::max<std::size_t>(1u, maxBatch_.load());
     boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
 
     for (std::size_t i = 0; i < hashes.size(); i += batchSize) {
@@ -4236,6 +4322,9 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
         // Batch semantic graph maintenance outside the per-job embedding hot path.
         // Per-job corpus scans cause large transient heap spikes during repair.
         job.updateSemanticGraph = false;
+        // Nobody waits for these jobs here, so the embedding service counts what they commit.
+        // The foreground path below adds its own results and must not set this.
+        job.fromRepair = true;
 
         const std::string jobLabel =
             "embed batch " + std::to_string(batchIndex) + "/" + std::to_string(totalBatches);
@@ -4272,14 +4361,28 @@ RepairService::generateMissingEmbeddingsAsync(const RepairRequest& req, const Pr
 
 RepairOperationResult RepairService::generateMissingEmbeddings(const RepairRequest& req,
                                                                const ProgressFn& progress,
-                                                               std::atomic<bool>* cancelRequested) {
+                                                               std::atomic<bool>* cancelRequested,
+                                                               RepairScanGovernance governance) {
+    governance.foreground = governance.foreground || req.foreground;
+    if (!governance.cancelRequested) {
+        governance.cancelRequested = cancelRequested;
+    }
     if (!req.foreground) {
         boost::asio::io_context io;
         auto fut = boost::asio::co_spawn(
-            io, generateMissingEmbeddingsAsync(req, progress, cancelRequested),
+            io, generateMissingEmbeddingsAsync(req, progress, cancelRequested, governance),
             boost::asio::use_future);
         io.run();
         return fut.get();
+    }
+    {
+        RepairOperationResult entryResult;
+        entryResult.operation = "embeddings";
+        GovernedCorpusScan scan(
+            "embeddings", [this] { return isShuttingDown(); }, governance, progress);
+        if (!scan.admit(entryResult)) {
+            return entryResult;
+        }
     }
 
     auto isCanceled = [&]() {
@@ -4300,7 +4403,7 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
     auto embedQ = InternalEventBus::instance().get_or_create_channel<InternalEventBus::EmbedJob>(
         "embed_jobs", embedCap);
 
-    const std::size_t batchSize = std::max<std::size_t>(1u, cfg_.maxBatch);
+    const std::size_t batchSize = std::max<std::size_t>(1u, maxBatch_.load());
     const std::size_t totalDocs = hashes.size();
     const std::size_t totalBatches = (hashes.size() + batchSize - 1) / batchSize;
     std::size_t completedDocs = 0;

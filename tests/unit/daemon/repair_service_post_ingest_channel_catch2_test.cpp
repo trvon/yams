@@ -794,6 +794,17 @@ TEST_CASE_METHOD(
     CHECK((op->succeeded == 1));
     CHECK((op->failed == 0));
 
+    // Nobody waits for the queued job, so it must ask the embedding service to count it.
+    bool queuedJobSeen = false;
+    InternalEventBus::EmbedJob queuedJob;
+    while (embedChannel->try_pop(queuedJob)) {
+        if (queuedJob.hashes == std::vector<std::string>{hash}) {
+            queuedJobSeen = true;
+            CHECK(queuedJob.fromRepair);
+        }
+    }
+    CHECK(queuedJobSeen);
+
     repair.stop();
     drainQueue(embedChannel);
     sm->shutdown();

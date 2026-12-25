@@ -651,6 +651,8 @@ DaemonMetrics::DaemonMetrics(const DaemonLifecycleFsm* lifecycle, const StateCom
                              const SocketServer* socketServer)
     : lifecycle_(lifecycle), state_(state), services_(services), socketServer_(socketServer),
       strand_(coordinator->getExecutor()), coordinator_(coordinator) {
+    static std::atomic<std::uint64_t> nextInstanceId{1};
+    instanceId_ = nextInstanceId.fetch_add(1, std::memory_order_relaxed);
     cacheMs_ = TuneAdvisor::metricsCacheMs();
 }
 
@@ -686,6 +688,7 @@ void DaemonMetrics::dispatchPhysicalWalk() const {
         std::uint64_t dbWalBytes = 0;
         std::uint64_t dbShmBytes = 0;
         std::uint64_t vecDbBytes = 0;
+        std::uint64_t vecWalBytes = 0;
         std::uint64_t vecIdxBytes = 0;
         std::uint64_t tmpBytes = 0;
         std::uint64_t indexBytes = 0;
@@ -774,6 +777,7 @@ void DaemonMetrics::dispatchPhysicalWalk() const {
                 dbWalBytes = sizeOf(dd / "yams.db-wal");
                 dbShmBytes = sizeOf(dd / "yams.db-shm");
                 vecDbBytes = sizeOf(dd / "vectors.db");
+                vecWalBytes = sizeOf(dd / "vectors.db-wal");
                 vecIdxBytes = sizeOf(dd / "vector_index.bin");
                 std::uint64_t extIndex = 0;
                 std::error_code e3;
@@ -820,6 +824,9 @@ void DaemonMetrics::dispatchPhysicalWalk() const {
         self->cached_.vectorPhysicalBytes = vecBytes;
         self->cached_.logsTmpPhysicalBytes = tmpBytes;
         self->cached_.physicalTotalBytes = (totalComputed > 0) ? totalComputed : total;
+        self->cachedMetadataWalBytes_ = dbWalBytes;
+        self->cachedVectorWalBytes_ = vecWalBytes;
+        self->hasWalSizeCache_ = true;
     });
 }
 
@@ -828,25 +835,27 @@ void DaemonMetrics::dispatchStoreStatsRefresh() const {
         return;
     }
     auto self = shared_from_this();
-    dispatchOffStrand(storeStatsCollectInFlight_, "store stats refresh",
-                      [self = std::move(self)]() {
-                          auto cs = self->services_->getContentStore();
-                          if (!cs)
-                              return;
-                          auto ss = cs->getStats();
-                          CachedStoreStats cached;
-                          cached.totalObjects = ss.totalObjects;
-                          cached.totalBytes = ss.totalBytes;
-                          cached.totalUncompressedBytes = ss.totalUncompressedBytes;
-                          cached.deduplicatedBytes = ss.deduplicatedBytes;
-                          cached.uniqueBlocks = ss.uniqueBlocks;
-                          cached.compressionSaved = ss.compressionSaved();
-                          cached.dedupRatio = ss.dedupRatio();
-                          cached.populated = true;
-                          std::unique_lock lock(self->cacheMutex_);
-                          self->cachedStoreStats_ = cached;
-                          self->lastStoreStatsAt_ = std::chrono::steady_clock::now();
-                      });
+    dispatchOffStrand(
+        storeStatsCollectInFlight_, "store stats refresh", [self = std::move(self)]() {
+            auto cs = self->services_->getContentStore();
+            if (!cs)
+                return;
+            auto ss = cs->getStats();
+            CachedStoreStats cached;
+            cached.totalObjects = ss.totalObjects;
+            cached.totalBytes = ss.totalBytes;
+            cached.totalUncompressedBytes = ss.totalUncompressedBytes;
+            cached.deduplicatedBytes = ss.deduplicatedBytes;
+            cached.uniqueBlocks = ss.uniqueBlocks;
+            cached.compressionSaved = ss.compressionSaved();
+            cached.dedupRatio = ss.dedupRatio();
+            cached.populated = true;
+            self->cachedDedupSavedBytes_.store(cached.deduplicatedBytes, std::memory_order_relaxed);
+            self->cachedStoreStatsPopulated_.store(true, std::memory_order_release);
+            std::unique_lock lock(self->cacheMutex_);
+            self->cachedStoreStats_ = cached;
+            self->lastStoreStatsAt_ = std::chrono::steady_clock::now();
+        });
 }
 
 void DaemonMetrics::dispatchDetailedCollect() const {
@@ -854,9 +863,18 @@ void DaemonMetrics::dispatchDetailedCollect() const {
     dispatchOffStrand(detailedCollectInFlight_, "detailed collect", [self = std::move(self)]() {
         auto detailedSnapshot = std::make_shared<MetricsSnapshot>(self->collectSnapshot(true));
         const auto publishedAt = std::chrono::steady_clock::now();
-        std::unique_lock lock(self->cacheMutex_);
-        self->cachedDetailedSnapshot_ = detailedSnapshot;
-        self->lastDetailedUpdate_ = publishedAt;
+        auto bundle = std::make_shared<CachedSnapshotState>();
+        {
+            std::unique_lock lock(self->cacheMutex_);
+            self->cachedDetailedSnapshot_ = detailedSnapshot;
+            self->lastDetailedUpdate_ = publishedAt;
+            bundle->fast = self->cachedSnapshot_;
+            bundle->detailed = self->cachedDetailedSnapshot_;
+            bundle->fastAt = self->lastUpdate_;
+            bundle->detailedAt = self->lastDetailedUpdate_;
+        }
+        bundle->generation = self->bundleGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        self->publishedBundle_.store(std::move(bundle));
     });
 }
 
@@ -872,6 +890,8 @@ void DaemonMetrics::setSocketServer(const SocketServer* socketServer) {
         lastUpdate_ = {};
         lastDetailedUpdate_ = {};
     }
+    bundleGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    publishedBundle_.store(nullptr);
 }
 
 // A failed shutdown must not return while coroutines still use this object;
@@ -895,6 +915,8 @@ namespace {
 // iteration while its io_context runs; it never completes when the WorkCoordinator stopped first
 // (the frame is abandoned at its co_await until the io_context is destroyed).
 constexpr auto kPollingStopBudget = std::chrono::milliseconds(2000);
+// A crash loses at most this much of the lifetime totals.
+constexpr auto kLifetimeSaveInterval = std::chrono::seconds(60);
 } // namespace
 
 void DaemonMetrics::stopPolling() {
@@ -929,10 +951,176 @@ void DaemonMetrics::stopPolling() {
     while (std::chrono::steady_clock::now() < deadline) {
         const bool anyInFlight = physicalWalkInFlight_.load(std::memory_order_acquire) ||
                                  detailedCollectInFlight_.load(std::memory_order_acquire) ||
-                                 storeStatsCollectInFlight_.load(std::memory_order_acquire);
+                                 storeStatsCollectInFlight_.load(std::memory_order_acquire) ||
+                                 lifetimeIoInFlight_.load(std::memory_order_acquire);
         if (!anyInFlight)
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+LifetimeCounters::LifetimeReadout
+DaemonMetrics::readCumulativeCounts(std::uint64_t& outSeq,
+                                    std::optional<std::uint64_t> preloadedSearchQueries,
+                                    bool hasPreloadedSearch) const {
+    LifetimeTotals currents{};
+    std::uint8_t mask = 0;
+    auto setVal = [&](LifetimeCounter counter, std::uint64_t val) noexcept {
+        const auto idx = static_cast<std::size_t>(counter);
+        currents[idx] = val;
+        mask |= static_cast<std::uint8_t>(1U << idx);
+    };
+    if (state_) {
+        const auto& stats = state_->stats;
+        setVal(LifetimeCounter::Requests, stats.requestsProcessed.load(std::memory_order_relaxed));
+        setVal(LifetimeCounter::RepairBatches,
+               stats.repairBatchesAttempted.load(std::memory_order_relaxed));
+        setVal(LifetimeCounter::RepairEmbeddings,
+               stats.repairEmbeddingsGenerated.load(std::memory_order_relaxed));
+    }
+    if (services_) {
+        // Without an engine the count reads zero, which observe() would take as a restart.
+        if (hasPreloadedSearch) {
+            if (preloadedSearchQueries.has_value()) {
+                setVal(LifetimeCounter::Searches, *preloadedSearchQueries);
+            }
+        } else if (auto engine = services_->getSearchEngineSnapshot()) {
+            setVal(LifetimeCounter::Searches,
+                   engine->getStatistics().totalQueries.load(std::memory_order_relaxed));
+        }
+        if (auto queue = services_->getPostIngestQueue()) {
+            setVal(LifetimeCounter::PostIngestProcessed, queue->processed());
+            setVal(LifetimeCounter::PostIngestFailed, queue->failed());
+        }
+    }
+    if (cachedStoreStatsPopulated_.load(std::memory_order_acquire)) {
+        setVal(LifetimeCounter::DedupSavedBytes,
+               cachedDedupSavedBytes_.load(std::memory_order_relaxed));
+    }
+
+    // Lock-free seqlock fast path: when none of the observed raw counters moved since the last
+    // observation, serve the published monotonic totals without acquiring any mutex.
+    const auto seq1 = lifetimeSeq_.load(std::memory_order_acquire);
+    if ((seq1 & 1ULL) == 0 && seq1 != 0 && lastRawMask_.load(std::memory_order_relaxed) == mask) {
+        bool unchanged = true;
+        for (std::size_t i = 0; i < kLifetimeCounterCount; ++i) {
+            if (lastRawObserved_[i].load(std::memory_order_relaxed) != currents[i]) {
+                unchanged = false;
+                break;
+            }
+        }
+        if (unchanged) {
+            LifetimeCounters::LifetimeReadout fastOut{};
+            for (std::size_t i = 0; i < kLifetimeCounterCount; ++i) {
+                fastOut.sinceStart[i] = cachedSinceStart_[i].load(std::memory_order_relaxed);
+                fastOut.totals[i] = cachedTotals_[i].load(std::memory_order_relaxed);
+            }
+            fastOut.isOpen = cachedLifetimeOpen_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (lifetimeSeq_.load(std::memory_order_relaxed) == seq1) {
+                outSeq = seq1;
+                return fastOut;
+            }
+        }
+    }
+
+    // Slow path: at least one raw counter moved (or first observation / open() invalidated cache).
+    std::lock_guard observeLock(lifetimeObserveMutex_);
+    const auto readout = lifetime_.observeBatch(currents, mask);
+    const auto prevSeq = lifetimeSeq_.load(std::memory_order_relaxed);
+    lifetimeSeq_.store(prevSeq + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    for (std::size_t i = 0; i < kLifetimeCounterCount; ++i) {
+        lastRawObserved_[i].store(currents[i], std::memory_order_relaxed);
+        cachedSinceStart_[i].store(readout.sinceStart[i], std::memory_order_relaxed);
+        cachedTotals_[i].store(readout.totals[i], std::memory_order_relaxed);
+    }
+    lastRawMask_.store(mask, std::memory_order_relaxed);
+    cachedLifetimeOpen_.store(readout.isOpen, std::memory_order_relaxed);
+    const auto newSeq = prevSeq + 2;
+    lifetimeSeq_.store(newSeq, std::memory_order_release);
+    outSeq = newSeq;
+    return readout;
+}
+
+void DaemonMetrics::observeLifetimeCounters() const {
+    std::uint64_t seq = 0;
+    (void)readCumulativeCounts(seq);
+}
+
+void DaemonMetrics::populateCumulativeCounts(MetricsSnapshot& out) const {
+    std::uint64_t seq = 0;
+    const auto readout = readCumulativeCounts(seq);
+    // Cached snapshots can be tens of seconds old, and the search count restarts with the
+    // engine. Take the counts since start from the same place as the totals.
+    const auto of = [&readout](LifetimeCounter counter) {
+        return readout.sinceStart[static_cast<std::size_t>(counter)];
+    };
+    out.requestsProcessed = of(LifetimeCounter::Requests);
+    out.searchExecuted = of(LifetimeCounter::Searches);
+    out.postIngestProcessed = of(LifetimeCounter::PostIngestProcessed);
+    out.postIngestFailed = of(LifetimeCounter::PostIngestFailed);
+    out.repairBatchesAttempted = of(LifetimeCounter::RepairBatches);
+    out.repairEmbeddingsGenerated = of(LifetimeCounter::RepairEmbeddings);
+    out.casDedupSavedBytes = of(LifetimeCounter::DedupSavedBytes);
+    if (readout.isOpen) {
+        out.lifetimeTotals = readout.totals;
+    }
+}
+
+void DaemonMetrics::openOrSaveLifetimeCounters() {
+    if (!lifetime_.isOpen()) {
+        const auto dataDir = services_ ? services_->getResolvedDataDir() : std::filesystem::path{};
+        if (dataDir.empty()) {
+            return;
+        }
+        if (auto opened = lifetime_.open(dataDir / "lifetime_counters.json"); !opened) {
+            spdlog::warn("DaemonMetrics: {}", opened.error().message);
+            return;
+        }
+        // Monotonically advance lifetimeSeq_ (never reset to 0, preventing ABA collisions with
+        // concurrent readers and DecoratedSlot) and install an impossible 7-bit mask so the next
+        // readCumulativeCounts() refreshes the cache with the newly loaded totals.
+        std::lock_guard observeLock(lifetimeObserveMutex_);
+        const auto prevSeq = lifetimeSeq_.load(std::memory_order_relaxed);
+        lifetimeSeq_.store(prevSeq + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        lastRawMask_.store(0xFFu, std::memory_order_relaxed);
+        cachedLifetimeOpen_.store(true, std::memory_order_relaxed);
+        lifetimeSeq_.store(prevSeq + 2, std::memory_order_release);
+    }
+    if (auto saved = lifetime_.save(); !saved) {
+        spdlog::warn("DaemonMetrics: {}", saved.error().message);
+    }
+}
+
+void DaemonMetrics::dispatchLifetimeIo(std::chrono::steady_clock::time_point now) {
+    if (lastLifetimeIoAt_.time_since_epoch().count() != 0 &&
+        now - lastLifetimeIoAt_ < kLifetimeSaveInterval) {
+        return;
+    }
+    if (!services_ || services_->getResolvedDataDir().empty()) {
+        return; // polling starts before the data directory is known; look again next time
+    }
+    lastLifetimeIoAt_ = now;
+    dispatchOffStrand(lifetimeIoInFlight_, "lifetime counters",
+                      [self = shared_from_this()]() { self->openOrSaveLifetimeCounters(); });
+}
+
+void DaemonMetrics::saveLifetimeCounters() {
+    try {
+        if (auto store = services_ ? services_->getContentStore() : nullptr) {
+            const auto deduplicated = store->getStats().deduplicatedBytes;
+            cachedDedupSavedBytes_.store(deduplicated, std::memory_order_relaxed);
+            cachedStoreStatsPopulated_.store(true, std::memory_order_release);
+            std::unique_lock lock(cacheMutex_);
+            cachedStoreStats_.deduplicatedBytes = deduplicated;
+            cachedStoreStats_.populated = true;
+        }
+        observeLifetimeCounters();
+        openOrSaveLifetimeCounters();
+    } catch (const std::exception& e) {
+        spdlog::warn("DaemonMetrics: lifetime counters not saved: {}", e.what());
     }
 }
 
@@ -1090,12 +1278,9 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
                                       static_cast<std::uint64_t>(tunerStateTtlMs_);
                 }
             }
-            {
-                std::unique_lock lock(cacheMutex_);
-                cachedSnapshot_ = fastSnapshot;
-                lastUpdate_ = publishedAt;
-            }
+            publishSnapshotPair(fastSnapshot, nullptr, publishedAt);
             refreshQueued_.store(false, std::memory_order_release);
+            dispatchLifetimeIo(publishedAt);
             // collectSnapshot(true) runs enrichDetailedSnapshot which hits SQLite
             // (corpus stats) and SearchEngineManager; can take tens of seconds on
             // big corpora. Run it off the strand so fast snapshot publishes are
@@ -1152,14 +1337,30 @@ std::shared_ptr<const MetricsSnapshot> DaemonMetrics::getSnapshot(bool detailed)
     return buildDecoratedSnapshot(detailed);
 }
 
+std::shared_ptr<const DaemonMetrics::CachedSnapshotState>
+DaemonMetrics::loadPublishedBundle() const {
+    const auto gen = bundleGeneration_.load(std::memory_order_acquire);
+    struct TlsBundlePin {
+        std::uint64_t instanceId{0};
+        std::uint64_t generation{0};
+        std::shared_ptr<const CachedSnapshotState> bundle;
+    };
+    thread_local TlsBundlePin pin{};
+    if (pin.instanceId == instanceId_ && pin.generation == gen && pin.bundle) {
+        return pin.bundle;
+    }
+    auto loaded = publishedBundle_.load();
+    pin.instanceId = instanceId_;
+    pin.generation = loaded ? loaded->generation : gen;
+    pin.bundle = loaded;
+    return loaded;
+}
+
 DaemonMetrics::CachedSnapshotState DaemonMetrics::loadCachedSnapshotState() const {
-    CachedSnapshotState state;
-    std::shared_lock lock(cacheMutex_);
-    state.fast = cachedSnapshot_;
-    state.detailed = cachedDetailedSnapshot_;
-    state.fastAt = lastUpdate_;
-    state.detailedAt = lastDetailedUpdate_;
-    return state;
+    if (auto bundle = loadPublishedBundle()) {
+        return *bundle;
+    }
+    return {};
 }
 
 DaemonMetrics::SnapshotFreshness
@@ -1192,6 +1393,7 @@ void DaemonMetrics::applySnapshotFreshness(MetricsSnapshot& snapshot,
 void DaemonMetrics::publishSnapshotPair(const std::shared_ptr<MetricsSnapshot>& fastSnapshot,
                                         const std::shared_ptr<MetricsSnapshot>& detailedSnapshot,
                                         std::chrono::steady_clock::time_point publishedAt) const {
+    auto bundle = std::make_shared<CachedSnapshotState>();
     {
         std::unique_lock lock(cacheMutex_);
         cachedSnapshot_ = fastSnapshot;
@@ -1200,12 +1402,13 @@ void DaemonMetrics::publishSnapshotPair(const std::shared_ptr<MetricsSnapshot>& 
             cachedDetailedSnapshot_ = detailedSnapshot;
             lastDetailedUpdate_ = publishedAt;
         }
+        bundle->fast = cachedSnapshot_;
+        bundle->detailed = cachedDetailedSnapshot_;
+        bundle->fastAt = lastUpdate_;
+        bundle->detailedAt = lastDetailedUpdate_;
     }
-
-    try {
-    } catch (...) {
-        spdlog::debug("[DaemonMetrics] best-effort metric probe failed with unknown exception");
-    }
+    bundle->generation = bundleGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    publishedBundle_.store(std::move(bundle));
 }
 
 std::shared_ptr<const MetricsSnapshot>
@@ -1357,11 +1560,110 @@ MetricsSnapshot DaemonMetrics::buildMinimalSnapshot() const {
     return out;
 }
 
-std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(bool detailed) const {
-    auto now = std::chrono::steady_clock::now();
+DaemonMetrics::LiveCounterOverlay
+DaemonMetrics::collectLiveOverlay(const MetricsSnapshot& base) const {
+    LiveCounterOverlay live;
+    if (!services_) {
+        return live;
+    }
+    live.populated = true;
+    live.documentsTotal = base.documentsTotal;
+    live.documentsIndexed = base.documentsIndexed;
+    live.documentsContentExtracted = base.documentsContentExtracted;
+    live.documentsEmbedded = base.documentsEmbedded;
+    live.vectorRowsPerEmbeddedDoc = base.vectorRowsPerEmbeddedDoc;
+    live.postIngestQueued = base.postIngestQueued;
+    live.postIngestInflight = base.postIngestInflight;
+    live.searchActive = base.searchActive;
+    live.searchQueued = base.searchQueued;
+    live.searchExecuted = base.searchExecuted;
+    live.requestsProcessed = base.requestsProcessed;
+    live.postIngestProcessed = base.postIngestProcessed;
+    live.postIngestFailed = base.postIngestFailed;
+    live.repairBatchesAttempted = base.repairBatchesAttempted;
+    live.repairEmbeddingsGenerated = base.repairEmbeddingsGenerated;
+    live.casDedupSavedBytes = base.casDedupSavedBytes;
+    live.lifetimeTotals = base.lifetimeTotals;
+    try {
+        if (auto mr = services_->getMetadataRepo()) {
+            live.documentsTotal = mr->getCachedDocumentCount();
+            live.documentsIndexed = mr->getCachedIndexedCount();
+            live.documentsContentExtracted = mr->getCachedExtractedCount();
+            live.documentsEmbedded = mr->getCachedEmbeddedCount();
+        }
+        if (auto vdb = services_->getVectorDatabase(); vdb && vdb->isInitialized()) {
+            const uint64_t vectorRows = vdb->getVectorCount();
+            live.vectorRowsPerEmbeddedDoc =
+                live.documentsEmbedded > 0
+                    ? static_cast<double>(vectorRows) / static_cast<double>(live.documentsEmbedded)
+                    : 0.0;
+        }
+        if (auto pq = services_->getPostIngestQueue()) {
+            live.postIngestQueued = pq->size();
+            live.postIngestInflight = pq->totalInFlight();
+        }
+        live.searchActive = services_->getSearchActiveCount();
+        live.searchQueued = services_->getSearchQueuedCount();
+        std::optional<std::uint64_t> searchQueries;
+        if (auto engine = services_->getSearchEngineSnapshot()) {
+            searchQueries = engine->getStatistics().totalQueries.load(std::memory_order_relaxed);
+            live.searchExecuted = *searchQueries;
+        }
+        const auto readout =
+            readCumulativeCounts(live.lifetimeSeq, searchQueries, /*hasPreloadedSearch=*/true);
+        const auto of = [&readout](LifetimeCounter counter) {
+            return readout.sinceStart[static_cast<std::size_t>(counter)];
+        };
+        live.requestsProcessed = of(LifetimeCounter::Requests);
+        live.searchExecuted = of(LifetimeCounter::Searches);
+        live.postIngestProcessed = of(LifetimeCounter::PostIngestProcessed);
+        live.postIngestFailed = of(LifetimeCounter::PostIngestFailed);
+        live.repairBatchesAttempted = of(LifetimeCounter::RepairBatches);
+        live.repairEmbeddingsGenerated = of(LifetimeCounter::RepairEmbeddings);
+        live.casDedupSavedBytes = of(LifetimeCounter::DedupSavedBytes);
+        if (readout.isOpen) {
+            live.lifetimeTotals = readout.totals;
+        }
+    } catch (...) {
+        spdlog::debug(
+            "[DaemonMetrics] best-effort live atomic overlay failed with unknown exception");
+    }
+    return live;
+}
 
-    const auto state = loadCachedSnapshotState();
-    if (!state.fast) {
+std::optional<DaemonMetrics::SnapshotView> DaemonMetrics::getSnapshotView(bool detailed) const {
+    const auto now = std::chrono::steady_clock::now();
+    auto bundle = loadPublishedBundle();
+    if (!bundle || !bundle->fast) {
+        auto snap = collectAndPublishSnapshot(detailed);
+        if (!snap) {
+            return std::nullopt;
+        }
+        SnapshotFreshness freshness;
+        freshness.snapshotAgeMs = 0;
+        freshness.snapshotStale = false;
+        freshness.detailAgeMs = 0;
+        freshness.detailStale = !detailed;
+        freshness.detailAvailable = detailed;
+        LiveCounterOverlay live = collectLiveOverlay(*snap);
+        return SnapshotView{std::move(snap), freshness, std::move(live)};
+    }
+
+    const auto freshness = evaluateSnapshotFreshness(*bundle, now);
+    if (freshness.needsSyncRefresh(detailed)) {
+        scheduleBackgroundRefresh(detailed);
+    }
+
+    const auto& chosen = (detailed && bundle->detailed) ? bundle->detailed : bundle->fast;
+    LiveCounterOverlay live = collectLiveOverlay(*chosen);
+    return SnapshotView{chosen, freshness, std::move(live)};
+}
+
+std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(bool detailed) const {
+    const auto now = std::chrono::steady_clock::now();
+
+    auto bundle = loadPublishedBundle();
+    if (!bundle || !bundle->fast) {
         // First call before the polling loop has published: one synchronous
         // collect so callers without a running polling loop (tests) see a
         // fully-populated snapshot. This is bounded — collectSnapshot(false)
@@ -1369,12 +1671,7 @@ std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(boo
         return collectAndPublishSnapshot(detailed);
     }
 
-    MetricsSnapshot out = *state.fast;
-    if (detailed && state.detailed) {
-        out = *state.detailed;
-    }
-
-    const auto freshness = evaluateSnapshotFreshness(state, now);
+    const auto freshness = evaluateSnapshotFreshness(*bundle, now);
     if (freshness.needsSyncRefresh(detailed)) {
         // Subsequent requests whose cache went stale: return cached (with
         // stale flag surfaced in the response) and kick off an async refresh
@@ -1385,39 +1682,99 @@ std::shared_ptr<const MetricsSnapshot> DaemonMetrics::buildDecoratedSnapshot(boo
         scheduleBackgroundRefresh(detailed);
     }
 
-    if (services_) {
-        // Overlay zero-cost live atomic counters so idle-to-busy transitions are visible
-        // immediately without waiting for the background polling timer or touching SQLite.
-        try {
-            if (auto mr = services_->getMetadataRepo()) {
-                out.documentsTotal = mr->getCachedDocumentCount();
-                out.documentsIndexed = mr->getCachedIndexedCount();
-                out.documentsContentExtracted = mr->getCachedExtractedCount();
-                out.documentsEmbedded = mr->getCachedEmbeddedCount();
-            }
-            if (auto vdb = services_->getVectorDatabase(); vdb && vdb->isInitialized()) {
-                const uint64_t vectorRows = vdb->getVectorCount();
-                out.vectorRowsPerEmbeddedDoc = out.documentsEmbedded > 0
-                                                   ? static_cast<double>(vectorRows) /
-                                                         static_cast<double>(out.documentsEmbedded)
-                                                   : 0.0;
-            }
-            if (auto pq = services_->getPostIngestQueue()) {
-                out.postIngestQueued = pq->size();
-                out.postIngestInflight = pq->totalInFlight();
-            }
-            auto searchLoad = services_->getSearchLoadMetrics();
-            out.searchActive = searchLoad.active;
-            out.searchQueued = searchLoad.queued;
-            out.searchExecuted = searchLoad.executed;
-        } catch (...) {
-            spdlog::debug(
-                "[DaemonMetrics] best-effort live atomic overlay failed with unknown exception");
-        }
+    const auto& src = (detailed && bundle->detailed) ? *bundle->detailed : *bundle->fast;
+    const LiveCounterOverlay live = collectLiveOverlay(src);
+
+    // Zero-copy thread-local cache: when the published bundle, millisecond freshness, and live
+    // atomic counters are all unchanged, return the cached immutable shared_ptr without cloning
+    // MetricsSnapshot's maps/strings or contending on a shared control block.
+    struct DecoratedSlot {
+        std::uint64_t instanceId{0};
+        std::uint64_t bundleGen{0};
+        std::uint64_t snapshotAgeMs{0};
+        std::uint64_t detailAgeMs{0};
+        bool snapshotStale{false};
+        bool detailStale{false};
+        bool detailAvailable{false};
+        bool hasLive{false};
+        std::uint64_t lifetimeSeq{0};
+        std::uint64_t docsTotal{0};
+        std::uint64_t docsIndexed{0};
+        std::uint64_t docsExtracted{0};
+        std::uint64_t docsEmbedded{0};
+        double vectorRowsPerEmbeddedDoc{0.0};
+        std::size_t postIngestQueued{0};
+        std::size_t postIngestInflight{0};
+        std::uint32_t searchActive{0};
+        std::uint32_t searchQueued{0};
+        std::uint64_t searchExecuted{0};
+        std::shared_ptr<const MetricsSnapshot> snapshot;
+    };
+    thread_local std::array<DecoratedSlot, 2> tlsSlots{};
+    auto& slot = tlsSlots[detailed ? 1 : 0];
+    if (slot.snapshot && slot.instanceId == instanceId_ && slot.bundleGen == bundle->generation &&
+        slot.snapshotAgeMs == freshness.snapshotAgeMs &&
+        slot.detailAgeMs == freshness.detailAgeMs &&
+        slot.snapshotStale == freshness.snapshotStale &&
+        slot.detailStale == freshness.detailStale &&
+        slot.detailAvailable == freshness.detailAvailable && slot.hasLive == live.populated &&
+        (!live.populated ||
+         (slot.lifetimeSeq == live.lifetimeSeq && slot.docsTotal == live.documentsTotal &&
+          slot.docsIndexed == live.documentsIndexed &&
+          slot.docsExtracted == live.documentsContentExtracted &&
+          slot.docsEmbedded == live.documentsEmbedded &&
+          slot.vectorRowsPerEmbeddedDoc == live.vectorRowsPerEmbeddedDoc &&
+          slot.postIngestQueued == live.postIngestQueued &&
+          slot.postIngestInflight == live.postIngestInflight &&
+          slot.searchActive == live.searchActive && slot.searchQueued == live.searchQueued &&
+          slot.searchExecuted == live.searchExecuted))) {
+        return slot.snapshot;
+    }
+
+    MetricsSnapshot out = src;
+    if (live.populated) {
+        out.documentsTotal = live.documentsTotal;
+        out.documentsIndexed = live.documentsIndexed;
+        out.documentsContentExtracted = live.documentsContentExtracted;
+        out.documentsEmbedded = live.documentsEmbedded;
+        out.vectorRowsPerEmbeddedDoc = live.vectorRowsPerEmbeddedDoc;
+        out.postIngestQueued = live.postIngestQueued;
+        out.postIngestInflight = live.postIngestInflight;
+        out.searchActive = live.searchActive;
+        out.searchQueued = live.searchQueued;
+        out.searchExecuted = live.searchExecuted;
+        out.requestsProcessed = live.requestsProcessed;
+        out.postIngestProcessed = live.postIngestProcessed;
+        out.postIngestFailed = live.postIngestFailed;
+        out.repairBatchesAttempted = live.repairBatchesAttempted;
+        out.repairEmbeddingsGenerated = live.repairEmbeddingsGenerated;
+        out.casDedupSavedBytes = live.casDedupSavedBytes;
+        out.lifetimeTotals = live.lifetimeTotals;
     }
 
     applySnapshotFreshness(out, freshness);
-    return std::make_shared<const MetricsSnapshot>(std::move(out));
+    auto published = std::make_shared<const MetricsSnapshot>(std::move(out));
+    slot.instanceId = instanceId_;
+    slot.bundleGen = bundle->generation;
+    slot.snapshotAgeMs = freshness.snapshotAgeMs;
+    slot.detailAgeMs = freshness.detailAgeMs;
+    slot.snapshotStale = freshness.snapshotStale;
+    slot.detailStale = freshness.detailStale;
+    slot.detailAvailable = freshness.detailAvailable;
+    slot.hasLive = live.populated;
+    slot.lifetimeSeq = live.lifetimeSeq;
+    slot.docsTotal = live.documentsTotal;
+    slot.docsIndexed = live.documentsIndexed;
+    slot.docsExtracted = live.documentsContentExtracted;
+    slot.docsEmbedded = live.documentsEmbedded;
+    slot.vectorRowsPerEmbeddedDoc = live.vectorRowsPerEmbeddedDoc;
+    slot.postIngestQueued = live.postIngestQueued;
+    slot.postIngestInflight = live.postIngestInflight;
+    slot.searchActive = live.searchActive;
+    slot.searchQueued = live.searchQueued;
+    slot.searchExecuted = live.searchExecuted;
+    slot.snapshot = published;
+    return published;
 }
 
 void DaemonMetrics::scheduleBackgroundRefresh(bool detailed) const {
@@ -1444,6 +1801,7 @@ MetricsSnapshot DaemonMetrics::collectSnapshot(bool detailed) const {
     if (detailed) {
         enrichDetailedSnapshot(out);
     }
+    populateCumulativeCounts(out);
     return out;
 }
 
@@ -1974,6 +2332,7 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
             std::size_t liveVectorRows = 0;
             // Exact rows and file size via cached values (updated periodically in background).
             bool needVectorDbSizeFallback = false;
+            bool needWalSizeFallback = false;
             {
                 std::shared_lock lock(cacheMutex_);
                 out.vectorRowsExact = std::max<std::uint64_t>(cachedVectorRows_, liveVectorRows);
@@ -1982,15 +2341,42 @@ void DaemonMetrics::populateResourceVectorSnapshot(MetricsSnapshot& out, bool de
                 } else {
                     needVectorDbSizeFallback = true;
                 }
+                if (hasWalSizeCache_) {
+                    out.metadataWalBytes = cachedMetadataWalBytes_;
+                    out.vectorWalBytes = cachedVectorWalBytes_;
+                } else {
+                    needWalSizeFallback = true;
+                }
             }
-            if (needVectorDbSizeFallback) {
+            if (needVectorDbSizeFallback || needWalSizeFallback) {
                 try {
                     auto dd = services_->getResolvedDataDir();
                     if (!dd.empty()) {
                         std::error_code ec;
-                        const auto sz = std::filesystem::file_size(dd / "vectors.db", ec);
-                        if (!ec) {
-                            out.vectorDbSizeBytes = static_cast<std::size_t>(sz);
+                        if (needVectorDbSizeFallback) {
+                            const auto sz = std::filesystem::file_size(dd / "vectors.db", ec);
+                            if (!ec) {
+                                out.vectorDbSizeBytes = static_cast<std::size_t>(sz);
+                            }
+                        }
+                        if (needWalSizeFallback) {
+                            ec.clear();
+                            const auto metaWal = std::filesystem::file_size(dd / "yams.db-wal", ec);
+                            if (!ec) {
+                                out.metadataWalBytes = static_cast<std::uint64_t>(metaWal);
+                            }
+                            ec.clear();
+                            const auto vecWal =
+                                std::filesystem::file_size(dd / "vectors.db-wal", ec);
+                            if (!ec) {
+                                out.vectorWalBytes = static_cast<std::uint64_t>(vecWal);
+                            }
+                            std::unique_lock lock(cacheMutex_);
+                            if (!hasWalSizeCache_) {
+                                cachedMetadataWalBytes_ = out.metadataWalBytes;
+                                cachedVectorWalBytes_ = out.vectorWalBytes;
+                                hasWalSizeCache_ = true;
+                            }
                         }
                     }
                 } catch (...) {
@@ -2189,19 +2575,8 @@ void DaemonMetrics::populateCommonSnapshot(MetricsSnapshot& out, bool detailed) 
                     "[DaemonMetrics] best-effort metric probe failed with unknown exception");
             }
             // Content store stats and sizes (logical always, deep stats when detailed)
-            bool disableStoreStats = false;
-            try {
-                if (const char* env =
-                        std::getenv("YAMS_DISABLE_STORE_STATS")) { // NOLINT(concurrency-mt-unsafe):
-                                                                   // read-only daemon setting
-                    std::string v(env);
-                    std::transform(v.begin(), v.end(), v.begin(), ::tolower);
-                    disableStoreStats = (v == "1" || v == "true" || v == "yes" || v == "on");
-                }
-            } catch (...) {
-                spdlog::debug(
-                    "[DaemonMetrics] best-effort metric probe failed with unknown exception");
-            }
+            static const bool disableStoreStats =
+                yams::config::read_env_bool("YAMS_DISABLE_STORE_STATS").valueOr(false);
             if (cs) {
                 // Read cached ContentStore stats. cs->getStats() triggers a
                 // full-table scan on block_references; caching it at DaemonMetrics
@@ -2255,6 +2630,7 @@ void DaemonMetrics::populateCommonSnapshot(MetricsSnapshot& out, bool detailed) 
                         out.vectorPhysicalBytes = cached_.vectorPhysicalBytes;
                         out.logsTmpPhysicalBytes = cached_.logsTmpPhysicalBytes;
                         out.physicalTotalBytes = cached_.physicalTotalBytes;
+                        out.physicalScanPending = lastPhysicalAt_.time_since_epoch().count() == 0;
                     }
                     if (services_) {
                         dataDirForVolume = services_->getResolvedDataDir();
@@ -2523,14 +2899,17 @@ void DaemonMetrics::enrichDetailedSnapshot(MetricsSnapshot& out) const {
                         lastTunerStateAt_ = now;
                     }
 
+                    auto engine = services_->getSearchEngineSnapshot();
                     {
                         std::shared_lock tunerLock(tunerCacheMutex_);
                         out.searchTuningState = cachedTuningState_;
                         out.searchTuningReason = cachedTuningReason_;
-                        out.searchTuningParams = cachedTuningParams_;
+                        if (!engine) {
+                            out.searchTuningParams = cachedTuningParams_;
+                        }
                     }
 
-                    if (auto engine = services_->getSearchEngineSnapshot()) {
+                    if (engine) {
                         const auto& cfg = engine->getConfig();
                         out.searchTuningParams["rrf_k"] = static_cast<double>(cfg.rrfK);
                         out.searchTuningParams["text_weight"] = static_cast<double>(cfg.textWeight);

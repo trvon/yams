@@ -498,4 +498,25 @@ TEST_CASE("Repair scans enforce mid-scan governance in MIME, dedupe, and path-tr
         CHECK(ptRes.succeeded < static_cast<uint64_t>(kDocs));
         CHECK(ptRes.message.find("deferred mid-scan") != std::string::npos);
     }
+
+    SECTION("newly governed operations (fts5, stuck_docs) defer under Critical pressure") {
+        fx.seedDocs();
+        gov.testing_setPressureState(ResourcePressureLevel::Critical,
+                                     std::chrono::steady_clock::now());
+        gov.testing_updateScalingCaps(ResourcePressureLevel::Critical);
+
+        RepairRequest req;
+        req.repairFts5 = true;
+        req.repairStuckDocs = true;
+        req.dryRun = true;
+        req.foreground = false;
+
+        const auto resp = fx.repair->executeRepair(req, {});
+        CHECK_FALSE(resp.success);
+        REQUIRE(resp.operationResults.size() == 2);
+        for (const auto& opRes : resp.operationResults) {
+            CHECK(opRes.failed >= 1);
+            CHECK(opRes.message.find("deferred") != std::string::npos);
+        }
+    }
 }

@@ -708,6 +708,9 @@ awaitable<void> SocketServer::accept_loop(bool isProxy) {
     }
 
     uint32_t noSlotRejectStreak = 0;
+#if defined(__APPLE__)
+    int einval_streak = 0;
+#endif
 
     while (running_ && !stopping_) {
         // IMPORTANT: Accept first, then try to acquire a slot.
@@ -735,7 +738,6 @@ awaitable<void> SocketServer::accept_loop(bool isProxy) {
                 auto backoff_ms = config_.acceptBackoffMs;
 
 #if defined(__APPLE__)
-                static int einval_streak = 0;
                 if (ec.value() == EINVAL) {
                     ++einval_streak;
                     spdlog::debug("Accept error (EINVAL): {} (streak={})", ec.message(),
@@ -743,9 +745,8 @@ awaitable<void> SocketServer::accept_loop(bool isProxy) {
                     if (einval_streak >= 3) {
                         try {
                             boost::system::error_code rebuild_ec;
-                            if (activeAcceptor)
-                                // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
-                                activeAcceptor->close(rebuild_ec);
+                            // NOLINTNEXTLINE(bugprone-unused-return-value): result is in ec
+                            activeAcceptor->close(rebuild_ec);
                             std::filesystem::path rebuildPath;
                             if (isProxy) {
                                 rebuildPath = proxySocketPath();
@@ -765,20 +766,12 @@ awaitable<void> SocketServer::accept_loop(bool isProxy) {
                             rebuilt->open(endpoint.protocol());
                             rebuilt->bind(endpoint);
                             rebuilt->listen(boost::asio::socket_base::max_listen_connections);
-                            if (isProxy) {
-                                proxyAcceptor_ = std::move(rebuilt);
-                                activeAcceptor = proxyAcceptor_.get();
-                                {
-                                    std::lock_guard<std::mutex> lk(socketPathsMutex_);
-                                    proxySocketPath_ = rebuildPath;
-                                }
-                            } else {
-                                acceptor_ = std::move(rebuilt);
-                                activeAcceptor = acceptor_.get();
-                                {
-                                    std::lock_guard<std::mutex> lk(socketPathsMutex_);
-                                    actualSocketPath_ = rebuildPath;
-                                }
+                            // Replace the acceptor in place: stop() reads the owning pointer from
+                            // another thread, and only the strand touches the acceptor itself.
+                            *activeAcceptor = std::move(*rebuilt);
+                            {
+                                std::lock_guard<std::mutex> lk(socketPathsMutex_);
+                                (isProxy ? proxySocketPath_ : actualSocketPath_) = rebuildPath;
                             }
                             static std::atomic<bool> s_warned_once{false};
                             if (!s_warned_once.exchange(true)) {

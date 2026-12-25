@@ -18,63 +18,93 @@ namespace yams::cli {
 // DaemonClientPool
 // ============================================================================
 
+struct DaemonClientPool::State {
+    explicit State(Config config) : cfg(std::move(config)) {}
+
+    Config cfg;
+    mutable std::mutex mtx;
+    std::condition_variable cv;
+    std::condition_variable prune_cv;
+    std::vector<std::shared_ptr<Entry>> entries;
+    std::atomic<size_t> next_id{1};
+    bool stop{false};
+    size_t waiters{0};
+
+    size_t total_acquires{0};
+    size_t total_releases{0};
+    size_t acquire_timeouts{0};
+    size_t connect_failures{0};
+};
+
 void DaemonClientPool::Lease::release() {
-    if (!pool_ || client_ == nullptr) {
+    if (!state_ || client_ == nullptr) {
         return;
     }
-    // Mark entry free under lock
+    bool shouldNotify = false;
     {
-        std::lock_guard<std::mutex> lk(pool_->mtx_);
+        std::lock_guard<std::mutex> lk(state_->mtx);
         if (entry_) {
             entry_->in_use = false;
             entry_->last_used = std::chrono::steady_clock::now();
         }
-        pool_->total_releases_++;
+        state_->total_releases++;
+        shouldNotify = state_->waiters > 0;
     }
-    pool_->cv_.notify_one();
+    if (shouldNotify) {
+        state_->cv.notify_one();
+    }
 
-    pool_ = nullptr;
+    state_.reset();
     client_ = nullptr;
     entry_.reset();
 }
 
-DaemonClientPool::DaemonClientPool(Config cfg) : cfg_(std::move(cfg)), next_id_(1), stop_(false) {
+DaemonClientPool::DaemonClientPool(Config cfg) : state_(std::make_shared<State>(std::move(cfg))) {
     // Pre-create min_clients unless the pool is configured for in-process transport.
     // Embedded clients can be expensive to tear down, and in-process mode does not benefit
     // much from eager warmup because the first request can create the client on demand.
     const bool eagerWarmup =
-        cfg_.client_config.transportMode != yams::daemon::ClientTransportMode::InProcess;
-    for (size_t i = 0; eagerWarmup && i < cfg_.min_clients && i < cfg_.max_clients; ++i) {
+        state_->cfg.client_config.transportMode != yams::daemon::ClientTransportMode::InProcess;
+    for (size_t i = 0; eagerWarmup && i < state_->cfg.min_clients && i < state_->cfg.max_clients;
+         ++i) {
         (void)create_entry_unlocked(); // best effort
     }
 
-    // Start pruning thread
-    pruning_thread_ = std::thread([this] { pruning_loop(); });
+    // Start event-driven pruning thread (blocks with zero wakeups while entries <= min_clients).
+    pruning_thread_ = std::thread([st = state_] { pruning_loop(std::move(st)); });
 }
 
 DaemonClientPool::~DaemonClientPool() {
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        stop_ = true;
+    if (state_) {
+        {
+            std::lock_guard<std::mutex> lk(state_->mtx);
+            state_->stop = true;
+        }
+        state_->cv.notify_all();
+        state_->prune_cv.notify_all();
     }
-    cv_.notify_all();
     if (pruning_thread_.joinable()) {
         pruning_thread_.join();
     }
-    // Explicitly cleanup
-    std::lock_guard<std::mutex> lk(mtx_);
-    entries_.clear();
+    if (state_) {
+        std::lock_guard<std::mutex> lk(state_->mtx);
+        state_->entries.clear();
+    }
+}
+
+const DaemonClientPool::Config& DaemonClientPool::config() const {
+    return state_->cfg;
 }
 
 Result<DaemonClientPool::Lease> DaemonClientPool::acquire() {
-    return try_acquire_for(cfg_.acquire_timeout);
+    return try_acquire_for(state_->cfg.acquire_timeout);
 }
 
 Result<DaemonClientPool::Lease>
 DaemonClientPool::try_acquire_for(std::chrono::milliseconds timeout) {
     auto start_wait = std::chrono::steady_clock::now();
 
-    std::unique_lock<std::mutex> lk(mtx_);
+    std::unique_lock<std::mutex> lk(state_->mtx);
 
     // Fast path: find a free entry
     size_t idx = find_free_unlocked_index_unlocked();
@@ -85,9 +115,12 @@ DaemonClientPool::try_acquire_for(std::chrono::milliseconds timeout) {
     }
 
     // Create a new one if we have capacity
-    if (entries_.size() < cfg_.max_clients) {
+    if (state_->entries.size() < state_->cfg.max_clients) {
         size_t idx_new = create_entry_unlocked();
         if (idx_new != npos) {
+            if (state_->entries.size() == state_->cfg.min_clients + 1) {
+                state_->prune_cv.notify_one();
+            }
             auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - start_wait);
             return make_lease_unlocked(lk, idx_new, waited);
@@ -95,11 +128,14 @@ DaemonClientPool::try_acquire_for(std::chrono::milliseconds timeout) {
     }
 
     // Wait for an entry to become free
-    bool woke = cv_.wait_for(
-        lk, timeout, [this] { return stop_ || find_free_unlocked_index_unlocked() != npos; });
+    ++state_->waiters;
+    const bool woke = state_->cv.wait_for(lk, timeout, [this] {
+        return state_->stop || find_free_unlocked_index_unlocked() != npos;
+    });
+    --state_->waiters;
 
-    if (!woke || stop_) {
-        acquire_timeouts_++;
+    if (!woke || state_->stop) {
+        state_->acquire_timeouts++;
         return Error{ErrorCode::Timeout, "Timed out waiting for daemon client from pool"};
     }
 
@@ -115,26 +151,26 @@ DaemonClientPool::try_acquire_for(std::chrono::milliseconds timeout) {
 }
 
 DaemonClientPool::Stats DaemonClientPool::stats() const {
-    std::lock_guard<std::mutex> lk(mtx_);
+    std::lock_guard<std::mutex> lk(state_->mtx);
     Stats s;
-    s.total_clients = entries_.size();
-    for (auto const& e : entries_) {
+    s.total_clients = state_->entries.size();
+    for (auto const& e : state_->entries) {
         if (e->in_use) {
             s.busy_clients++;
         } else {
             s.idle_clients++;
         }
     }
-    s.total_acquires = total_acquires_;
-    s.total_releases = total_releases_;
-    s.acquire_timeouts = acquire_timeouts_;
-    s.connect_failures = connect_failures_;
+    s.total_acquires = state_->total_acquires;
+    s.total_releases = state_->total_releases;
+    s.acquire_timeouts = state_->acquire_timeouts;
+    s.connect_failures = state_->connect_failures;
     return s;
 }
 
 size_t DaemonClientPool::find_free_unlocked_index_unlocked() const {
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        if (!entries_[i]->in_use) {
+    for (size_t i = 0; i < state_->entries.size(); ++i) {
+        if (!state_->entries[i]->in_use) {
             return i;
         }
     }
@@ -142,11 +178,11 @@ size_t DaemonClientPool::find_free_unlocked_index_unlocked() const {
 }
 
 size_t DaemonClientPool::create_entry_unlocked() {
-    if (entries_.size() >= cfg_.max_clients) {
+    if (state_->entries.size() >= state_->cfg.max_clients) {
         return npos;
     }
 
-    auto client_cfg = cfg_.client_config;
+    auto client_cfg = state_->cfg.client_config;
     // Nudge timeouts up slightly to handle bursty conditions
     if (client_cfg.headerTimeout < std::chrono::milliseconds(90000)) {
         client_cfg.headerTimeout = std::chrono::milliseconds(90000);
@@ -162,71 +198,77 @@ size_t DaemonClientPool::create_entry_unlocked() {
     e->client = std::move(client);
     e->last_used = std::chrono::steady_clock::now();
     e->in_use = false;
-    e->id = next_id_++;
+    e->id = state_->next_id++;
 
-    entries_.emplace_back(e);
-    if (cfg_.verbose) {
-        spdlog::debug("[DaemonClientPool] Created and connected client {}", entries_.back()->id);
+    state_->entries.emplace_back(e);
+    if (state_->cfg.verbose) {
+        spdlog::debug("[DaemonClientPool] Created and connected client {}",
+                      state_->entries.back()->id);
     }
-    return entries_.size() - 1;
+    return state_->entries.size() - 1;
 }
 
 Result<DaemonClientPool::Lease>
 DaemonClientPool::make_lease_unlocked(std::unique_lock<std::mutex>& lk, size_t idx,
                                       std::chrono::milliseconds waited) {
     // Mark the entry as in use and capture required state while locked.
-    auto entry = entries_[idx];
+    auto entry = state_->entries[idx];
     entry->in_use = true;
     entry->last_used = std::chrono::steady_clock::now();
-    total_acquires_++;
+    state_->total_acquires++;
     const auto captured_id = entry->id;
-    // Capture client pointer while still holding the lock
     yams::daemon::DaemonClient* client_ptr = entry->client.get();
+    const bool verbose = state_->cfg.verbose;
+    const auto acqTimeoutMs = state_->cfg.acquire_timeout.count();
+    const auto reqTimeoutMs = state_->cfg.client_config.requestTimeout.count();
 
-    // We drop the lock during connect; another thread won't see this entry because in_use=true
     lk.unlock();
 
-    if (cfg_.verbose) {
+    if (verbose) {
         spdlog::debug("[DaemonClientPool] Acquire client {} (waited {} ms, timeout={} ms, "
                       "request_timeout={} ms)",
-                      captured_id, waited.count(), cfg_.acquire_timeout.count(),
-                      cfg_.client_config.requestTimeout.count());
+                      captured_id, waited.count(), acqTimeoutMs, reqTimeoutMs);
     }
 
-    return Lease(this, std::move(entry), client_ptr, waited, captured_id);
+    return Lease(state_, std::move(entry), client_ptr, waited, captured_id);
 }
 
-void DaemonClientPool::pruning_loop() {
+void DaemonClientPool::pruning_loop(std::shared_ptr<State> state) {
     using namespace std::chrono_literals;
-    constexpr auto kWakeInterval = 100ms;
-    while (true) {
-        std::unique_lock<std::mutex> lk(mtx_);
-        if (cv_.wait_for(lk, kWakeInterval, [this] { return stop_; })) {
+    std::unique_lock<std::mutex> lk(state->mtx);
+    while (!state->stop) {
+        // Sleep indefinitely with zero wakeups while pool size is at or below min_clients.
+        if (state->entries.size() <= state->cfg.min_clients) {
+            state->prune_cv.wait(
+                lk, [&] { return state->stop || state->entries.size() > state->cfg.min_clients; });
+            if (state->stop) {
+                break;
+            }
+        }
+
+        const auto wakeInterval = std::max<std::chrono::milliseconds>(
+            100ms,
+            std::min<std::chrono::milliseconds>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(state->cfg.idle_timeout),
+                1000ms));
+        if (state->prune_cv.wait_for(lk, wakeInterval, [&] { return state->stop; })) {
             break;
         }
 
-        auto now = std::chrono::steady_clock::now();
-        // Keep at least min_clients
-        if (entries_.size() > cfg_.min_clients) {
-            // Remove idle entries older than idle_timeout and not in use
-            size_t removed = 0;
-            for (size_t i = 0; i < entries_.size();) {
-                auto& e = entries_[i];
-                if (!e->in_use && (now - e->last_used) > cfg_.idle_timeout &&
-                    entries_.size() - removed > cfg_.min_clients) {
-                    if (cfg_.verbose) {
-                        spdlog::debug("[DaemonClientPool] Pruning idle client {}", e->id);
-                    }
-                    // erase by swap-pop
-                    using std::swap;
-                    swap(entries_[i], entries_.back());
-                    entries_.pop_back();
-                    removed++;
-                    continue;
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0;
+             i < state->entries.size() && state->entries.size() > state->cfg.min_clients;) {
+            auto& e = state->entries[i];
+            if (!e->in_use && (now - e->last_used) > state->cfg.idle_timeout) {
+                if (state->cfg.verbose) {
+                    spdlog::debug("[DaemonClientPool] Pruning idle client {}", e->id);
                 }
-                ++i;
+                using std::swap;
+                swap(state->entries[i], state->entries.back());
+                state->entries.pop_back();
+                continue;
             }
-            (void)removed;
+            ++i;
         }
     }
 }
@@ -623,23 +665,9 @@ acquire_cli_daemon_client_shared(const yams::daemon::ClientConfig& cfg, size_t m
     if (!lease)
         return lease.error();
 
-    std::shared_ptr<DaemonClientPool> poolStrong;
-    {
-        std::lock_guard<std::mutex> lk(cli_pool_mutex());
-        poolStrong = cli_pool_instance();
-    }
-
-    if (!poolStrong) {
-        return Error{ErrorCode::InternalError, "Daemon client pool unavailable"};
-    }
-
-    auto sharedLease = std::shared_ptr<DaemonClientPool::Lease>(
-        new DaemonClientPool::Lease(std::move(lease.value())),
-        [poolStrong = std::move(poolStrong)](DaemonClientPool::Lease* leasePtr) {
-            delete leasePtr;
-            (void)poolStrong;
-        });
-    return sharedLease;
+    // Lease owns shared_ptr<DaemonClientPool::State>, so it remains safe even if the global pool
+    // is later replaced or shut down.
+    return std::make_shared<DaemonClientPool::Lease>(std::move(lease.value()));
 }
 
 } // namespace yams::cli

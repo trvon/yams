@@ -347,9 +347,10 @@ public:
     // ── Live tuning hooks ──
     void setMaintenanceTokens(std::uint32_t tokens) {
         tokens_.store(tokens, std::memory_order_relaxed);
-        cfg_.maintenanceTokens = tokens;
     }
-    void setMaxBatch(std::uint32_t maxBatch) { cfg_.maxBatch = maxBatch; }
+    void setMaxBatch(std::uint32_t maxBatch) {
+        maxBatch_.store(maxBatch, std::memory_order_relaxed);
+    }
 
     /// Retention cleanup of crash-recovery leftovers in the data directory. Run periodically by
     /// the background loop when maintenance is allowed; never deletes unconfirmed data.
@@ -605,34 +606,41 @@ private:
                                           RepairScanGovernance governance = {});
     RepairOperationResult
     cleanOrphanedChunks(bool dryRun, bool verbose, const ProgressFn& progress,
-                        std::chrono::seconds minAge = kDefaultOrphanChunkGracePeriod);
+                        std::chrono::seconds minAge = kDefaultOrphanChunkGracePeriod,
+                        RepairScanGovernance governance = {});
     RepairOperationResult repairBlockReferences(bool dryRun, bool verbose,
                                                 const ProgressFn& progress,
-                                                std::atomic<bool>* cancelRequested = nullptr);
+                                                std::atomic<bool>* cancelRequested = nullptr,
+                                                RepairScanGovernance governance = {});
     RepairOperationResult repairKnowledgeGraph(const RepairRequest& req, const ProgressFn& progress,
-                                               std::atomic<bool>* cancelRequested = nullptr);
+                                               std::atomic<bool>* cancelRequested = nullptr,
+                                               RepairScanGovernance governance = {});
     RepairOperationResult rebuildTopologyArtifacts(const RepairRequest& req,
                                                    const ProgressFn& progress);
     RepairOperationResult applySemanticDedupe(const RepairRequest& req, const ProgressFn& progress,
                                               RepairScanGovernance governance = {});
     RepairOperationResult rebuildFts5Index(const RepairRequest& req, const ProgressFn& progress,
-                                           std::atomic<bool>* cancelRequested = nullptr);
+                                           std::atomic<bool>* cancelRequested = nullptr,
+                                           RepairScanGovernance governance = {});
     RepairOperationResult generateMissingEmbeddings(const RepairRequest& req,
                                                     const ProgressFn& progress,
-                                                    std::atomic<bool>* cancelRequested = nullptr);
+                                                    std::atomic<bool>* cancelRequested = nullptr,
+                                                    RepairScanGovernance governance = {});
     boost::asio::awaitable<RepairOperationResult>
     generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                   std::atomic<bool>* cancelRequested = nullptr);
+                                   std::atomic<bool>* cancelRequested = nullptr,
+                                   RepairScanGovernance governance = {});
     RepairOperationResult optimizeDatabase(bool dryRun, bool verbose, ProgressFn progress,
                                            std::atomic<bool>* cancelRequested = nullptr);
 
     // ── NEW: stuck document recovery ──
     RepairOperationResult recoverStuckDocuments(const RepairRequest& req,
-                                                const ProgressFn& progress);
+                                                const ProgressFn& progress,
+                                                RepairScanGovernance governance = {});
     boost::asio::awaitable<RepairOperationResult>
     recoverStuckDocumentsAsync(const RepairRequest& req, const ProgressFn& progress,
                                std::atomic<bool>* cancelRequested = nullptr,
-                               int maxQueueRetries = -1);
+                               int maxQueueRetries = -1, RepairScanGovernance governance = {});
 
     struct StuckDocumentInfo {
         enum Category { FailedExtraction, GhostSuccess, StalledPending, StalledProcessing };
@@ -672,8 +680,10 @@ private:
     RepairServiceContext ctx_;
     StateComponent* state_;
     std::function<size_t()> activeConnFn_;
+    // Not changed after construction. The tuner changes the two values below while repair runs.
     Config cfg_;
-    std::atomic<std::uint32_t> tokens_{0};
+    std::atomic<std::uint32_t> tokens_{cfg_.maintenanceTokens};
+    std::atomic<std::uint32_t> maxBatch_{cfg_.maxBatch};
 
     // Pending-document queue (background loop)
     std::queue<std::string> pendingDocuments_;

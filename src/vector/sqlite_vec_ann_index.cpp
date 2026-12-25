@@ -116,31 +116,41 @@ std::string SqliteVecBackend::Impl::vec0TableName(size_t dim) const {
     return "vectors_" + std::to_string(dim) + "_vec0";
 }
 
-void SqliteVecBackend::Impl::markVec0DimDirtyUnlocked(size_t dim) {
-    if (dim == 0) {
+void SqliteVecBackend::Impl::markActiveEngineDimDirtyUnlocked(size_t dim) {
+    if (usesVec0SearchEngine()) {
+        vec0_dims_.markDirty(dim);
+    } else if (usesSimeonPqSearchEngine()) {
+        spq_dims_.markDirty(dim);
+    }
+}
+
+void SqliteVecBackend::Impl::markActiveEngineDimsDirtyUnlocked(
+    const std::unordered_set<size_t>& dims) {
+    if (usesVec0SearchEngine()) {
+        vec0_dims_.markDirty(dims);
+    } else if (usesSimeonPqSearchEngine()) {
+        spq_dims_.markDirty(dims);
+    }
+}
+
+void SqliteVecBackend::Impl::adjustQueryDimCountUnlocked(size_t dim, int64_t delta) {
+    if (dim == 0 || delta == 0) {
         return;
     }
-    vec0_dirty_dims_.insert(dim);
-    vec0_ready_dims_.erase(dim);
-}
-
-void SqliteVecBackend::Impl::markVec0DimsDirtyUnlocked(const std::unordered_set<size_t>& dims) {
-    for (size_t dim : dims) {
-        markVec0DimDirtyUnlocked(dim);
-    }
-}
-
-void SqliteVecBackend::Impl::markSimeonPqDimDirtyUnlocked(size_t dim) {
-    if (dim == 0) {
+    if (delta > 0) {
+        query_dim_counts_[dim] += static_cast<size_t>(delta);
         return;
     }
-    simeon_pq_dirty_dims_.insert(dim);
-    simeon_pq_ready_dims_.erase(dim);
-}
 
-void SqliteVecBackend::Impl::markSimeonPqDimsDirtyUnlocked(const std::unordered_set<size_t>& dims) {
-    for (size_t dim : dims) {
-        markSimeonPqDimDirtyUnlocked(dim);
+    const auto found = query_dim_counts_.find(dim);
+    if (found == query_dim_counts_.end()) {
+        return;
+    }
+    const auto decrement = static_cast<size_t>(-(delta + 1)) + 1;
+    if (decrement >= found->second) {
+        query_dim_counts_.erase(found);
+    } else {
+        found->second -= decrement;
     }
 }
 
@@ -179,7 +189,27 @@ bool SqliteVecBackend::Impl::persistedBackingStoreUnchangedUnlocked(
     return dataVersion && *dataVersion == state.persisted_data_version;
 }
 
-bool SqliteVecBackend::Impl::hasCurrentSimeonPqStateUnlocked(size_t dim) {
+bool SqliteVecBackend::Impl::loadCurrentGenerationUnlocked(std::uint64_t& generation) const {
+    std::lock_guard stmtLock(stmt_mutex_);
+    if (!stmt_select_generation_ &&
+        sqlite3_prepare_v2(db_, "SELECT generation FROM vector_index_generation WHERE id = 1", -1,
+                           &stmt_select_generation_, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_reset(stmt_select_generation_);
+    detail::StmtResetGuard reset(stmt_select_generation_);
+    if (sqlite3_step(stmt_select_generation_) != SQLITE_ROW) {
+        return false;
+    }
+    const auto stored = sqlite3_column_int64(stmt_select_generation_, 0);
+    if (stored < 0) {
+        return false;
+    }
+    generation = static_cast<std::uint64_t>(stored);
+    return true;
+}
+
+bool SqliteVecBackend::Impl::hasCurrentSimeonPqStateUnlocked(size_t dim) const {
     const auto it = simeon_pq_indices_.find(dim);
     if (it == simeon_pq_indices_.end() || !it->second) {
         return false;
@@ -188,18 +218,85 @@ bool SqliteVecBackend::Impl::hasCurrentSimeonPqStateUnlocked(size_t dim) {
         return true;
     }
     std::uint64_t currentGeneration = 0;
-    return detail::loadVectorIndexGeneration(db_, currentGeneration) &&
+    return loadCurrentGenerationUnlocked(currentGeneration) &&
            currentGeneration == it->second->source_generation;
 }
 
-bool SqliteVecBackend::Impl::hasReadyCurrentSimeonPqStateUnlocked(size_t dim) {
-    return simeon_pq_ready_dims_.contains(dim) && !simeon_pq_dirty_dims_.contains(dim) &&
-           hasCurrentSimeonPqStateUnlocked(dim);
+bool SqliteVecBackend::Impl::hasReadyCurrentSimeonPqStateUnlocked(size_t dim) const {
+    return spq_dims_.isReadyAndClean(dim) && hasCurrentSimeonPqStateUnlocked(dim);
 }
 
 SqliteVecBackend::SimeonPqIndexStats SqliteVecBackend::Impl::simeonPqIndexStats() const {
     std::shared_lock lock(mutex_);
     return simeon_pq_stats_;
+}
+
+Result<bool>
+SqliteVecBackend::Impl::ensureVec0DimReadyForRead(std::shared_lock<std::shared_mutex>& lock,
+                                                  size_t dim) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (vec0_dims_.isReadyAndClean(dim)) {
+            return true;
+        }
+
+        lock.unlock();
+        std::unique_lock writeLock(mutex_);
+        if (!db_) {
+            return Error{ErrorCode::NotInitialized, "Database not initialized"};
+        }
+        auto ready = ensureVec0ReadyUnlocked(dim);
+        writeLock.unlock();
+        lock.lock();
+        if (!db_) {
+            return Error{ErrorCode::NotInitialized, "Database not initialized"};
+        }
+        if (!ready) {
+            return ready.error();
+        }
+        if (vec0_dims_.isReadyAndClean(dim)) {
+            return true;
+        }
+
+        const auto count = query_dim_counts_.find(dim);
+        if (count == query_dim_counts_.end() || count->second == 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+template <typename PqBody, typename ExactFallback>
+auto SqliteVecBackend::Impl::runLinearizedSimeonPqRead(std::shared_lock<std::shared_mutex>& lock,
+                                                       size_t dim, PqBody&& pqBody,
+                                                       ExactFallback&& exactFallback) {
+    using ResultType = std::invoke_result_t<PqBody&>;
+    static_assert(std::is_same_v<ResultType, std::invoke_result_t<ExactFallback&>>);
+
+    if (!hasReadyCurrentSimeonPqStateUnlocked(dim)) {
+        lock.unlock();
+        std::unique_lock writeLock(mutex_);
+        if (!db_) {
+            return ResultType{Error{ErrorCode::NotInitialized, "Database not initialized"}};
+        }
+        auto ready = ensureSimeonPqReadyUnlocked(dim);
+        writeLock.unlock();
+        lock.lock();
+        if (!db_) {
+            return ResultType{Error{ErrorCode::NotInitialized, "Database not initialized"}};
+        }
+        if (!ready) {
+            return ResultType{ready.error()};
+        }
+    }
+
+    if (!hasReadyCurrentSimeonPqStateUnlocked(dim)) {
+        return exactFallback();
+    }
+    auto result = pqBody();
+    if (!result || hasReadyCurrentSimeonPqStateUnlocked(dim)) {
+        return result;
+    }
+    return exactFallback();
 }
 
 Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::searchSimilar(
@@ -234,32 +331,11 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::searchSimilar(
                                             candidate_hashes, metadata_filters, diagnostics);
         }
 
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
-                lock.unlock();
-                std::unique_lock write_lock(mutex_);
-                if (!db_) {
-                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
-                }
-                auto ready = ensureVec0ReadyUnlocked(query_dim);
-                write_lock.unlock();
-                lock.lock();
-                if (!db_) {
-                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
-                }
-                if (!ready) {
-                    return ready.error();
-                }
-            }
-            if (vec0_ready_dims_.contains(query_dim)) {
-                break;
-            }
-            const auto countIt = query_dim_counts_.find(query_dim);
-            if (countIt == query_dim_counts_.end() || countIt->second == 0) {
-                return std::vector<VectorRecord>{};
-            }
+        auto ready = ensureVec0DimReadyForRead(lock, query_dim);
+        if (!ready) {
+            return ready.error();
         }
-        if (!vec0_ready_dims_.contains(query_dim)) {
+        if (!ready.value()) {
             return std::vector<VectorRecord>{};
         }
 
@@ -313,44 +389,12 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::searchSimilar(
             return exactFallback();
         }
 
-        if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
-            lock.unlock();
-            std::unique_lock write_lock(mutex_);
-            if (!db_) {
-                return Error{ErrorCode::NotInitialized, "Database not initialized"};
-            }
-            auto ready = ensureSimeonPqReadyUnlocked(query_dim);
-            write_lock.unlock();
-            lock.lock();
-            if (!db_) {
-                return Error{ErrorCode::NotInitialized, "Database not initialized"};
-            }
-            if (!ready) {
-                return ready.error();
-            }
-        }
-
-        // A second backend can commit after the first readiness check. Never serve a stale
-        // compressed snapshot; instrumentation profiles that suppress rebuilding retain an
-        // authoritative exact-search fallback.
-        if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
-            return exactFallback();
-        }
-
-        auto result = simeonPqSearchUnlocked(query_embedding, k, similarity_threshold,
-                                             candidate_hashes.empty() ? nullptr : &candidate_hashes,
-                                             diagnostics, resultSelection);
-        if (!result) {
-            return result.error();
-        }
-        // The generation may change after readiness validation while ADC candidates are
-        // being materialized from the live vectors table. Validate again at the return
-        // boundary so a search can be linearized before a concurrent commit, or discard the
-        // mixed snapshot and recompute from the authoritative table.
-        if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
-            return exactFallback();
-        }
-        return result;
+        const auto pqBody = [&] {
+            return simeonPqSearchUnlocked(query_embedding, k, similarity_threshold,
+                                          candidate_hashes.empty() ? nullptr : &candidate_hashes,
+                                          diagnostics, resultSelection);
+        };
+        return runLinearizedSimeonPqRead(lock, query_dim, pqBody, exactFallback);
     }
 
     return Error{ErrorCode::InvalidOperation, "no search engine configured"};
@@ -437,35 +481,14 @@ SqliteVecBackend::Impl::searchSimilarBatch(const std::vector<std::vector<float>>
     }
 
     if (usesVec0SearchEngine()) {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (!vec0_ready_dims_.contains(query_dim) || vec0_dirty_dims_.contains(query_dim)) {
-                lock.unlock();
-                std::unique_lock write_lock(mutex_);
-                if (!db_) {
-                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
-                }
-                auto ready = ensureVec0ReadyUnlocked(query_dim);
-                write_lock.unlock();
-                lock.lock();
-                if (!db_) {
-                    return Error{ErrorCode::NotInitialized, "Database not initialized"};
-                }
-                if (!ready) {
-                    return ready.error();
-                }
-            }
-            if (vec0_ready_dims_.contains(query_dim)) {
-                break;
-            }
-            const auto countIt = query_dim_counts_.find(query_dim);
-            if (countIt == query_dim_counts_.end() || countIt->second == 0) {
-                break;
-            }
+        auto ready = ensureVec0DimReadyForRead(lock, query_dim);
+        if (!ready) {
+            return ready.error();
         }
 
         std::vector<std::vector<VectorRecord>> results;
         results.reserve(query_embeddings.size());
-        if (!vec0_ready_dims_.contains(query_dim)) {
+        if (!ready.value()) {
             results.resize(query_embeddings.size());
             return results;
         }
@@ -480,26 +503,9 @@ SqliteVecBackend::Impl::searchSimilarBatch(const std::vector<std::vector<float>>
     }
 
     if (usesSimeonPqSearchEngine()) {
-        if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
-            lock.unlock();
-            std::unique_lock write_lock(mutex_);
-            if (!db_) {
-                return Error{ErrorCode::NotInitialized, "Database not initialized"};
-            }
-            auto ready = ensureSimeonPqReadyUnlocked(query_dim);
-            write_lock.unlock();
-            lock.lock();
-            if (!db_) {
-                return Error{ErrorCode::NotInitialized, "Database not initialized"};
-            }
-            if (!ready) {
-                return ready.error();
-            }
-        }
-
-        std::vector<std::vector<VectorRecord>> results;
-        results.reserve(query_embeddings.size());
-        if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
+        const auto exactFallback = [&]() -> Result<std::vector<std::vector<VectorRecord>>> {
+            std::vector<std::vector<VectorRecord>> results;
+            results.reserve(query_embeddings.size());
             for (const auto& query_embedding : query_embeddings) {
                 auto result = bruteForceSearchUnlocked(query_embedding, k, similarity_threshold,
                                                        std::nullopt, {}, {});
@@ -509,30 +515,20 @@ SqliteVecBackend::Impl::searchSimilarBatch(const std::vector<std::vector<float>>
                 results.push_back(std::move(result.value()));
             }
             return results;
-        }
-        for (const auto& query_embedding : query_embeddings) {
-            auto result = simeonPqSearchUnlocked(query_embedding, k, similarity_threshold);
-            if (!result) {
-                return result.error();
-            }
-            results.push_back(std::move(result.value()));
-        }
-        // Keep compressed results within one PQ vector-index generation. A concurrent vector
-        // commit during any query invalidates every PQ result in the batch, so discard them and
-        // rerun each query coherently against the authoritative table. This does not promise a
-        // database-wide snapshot spanning all exact fallback queries.
-        if (!hasReadyCurrentSimeonPqStateUnlocked(query_dim)) {
-            results.clear();
+        };
+        const auto pqBody = [&]() -> Result<std::vector<std::vector<VectorRecord>>> {
+            std::vector<std::vector<VectorRecord>> results;
+            results.reserve(query_embeddings.size());
             for (const auto& query_embedding : query_embeddings) {
-                auto result = bruteForceSearchUnlocked(query_embedding, k, similarity_threshold,
-                                                       std::nullopt, {}, {});
+                auto result = simeonPqSearchUnlocked(query_embedding, k, similarity_threshold);
                 if (!result) {
                     return result.error();
                 }
                 results.push_back(std::move(result.value()));
             }
-        }
-        return results;
+            return results;
+        };
+        return runLinearizedSimeonPqRead(lock, query_dim, pqBody, exactFallback);
     }
 
     return Error{ErrorCode::InvalidOperation, "no search engine configured"};
@@ -616,7 +612,7 @@ Result<void> SqliteVecBackend::Impl::prepareSearchIndex() {
                 continue;
             }
             if (simeon_pq_indices_.contains(dim) && !hasCurrentSimeonPqStateUnlocked(dim)) {
-                markSimeonPqDimDirtyUnlocked(dim);
+                spq_dims_.markDirty(dim);
             }
             const auto rebuildAndPersist = [&]() -> Result<void> {
                 auto rebuild = rebuildSimeonPqDimUnlocked(dim);
@@ -637,7 +633,7 @@ Result<void> SqliteVecBackend::Impl::prepareSearchIndex() {
             // Dirty means the live vectors have changed since the in-memory or persisted
             // snapshot was built. Rebuild from current rows before considering disk state;
             // loading an older snapshot here would silently omit committed mutations.
-            if (simeon_pq_dirty_dims_.contains(dim)) {
+            if (spq_dims_.isDirty(dim)) {
                 auto rebuilt = rebuildAndPersist();
                 if (!rebuilt) {
                     return rebuilt;
@@ -709,7 +705,7 @@ Result<void> SqliteVecBackend::Impl::optimize() {
     }
 
     if (usesVec0SearchEngine()) {
-        if (!vec0_dirty_dims_.empty()) {
+        if (vec0_dims_.hasDirty()) {
             if (config_.suppress_search_index_builds) {
                 spdlog::warn(
                     "[vec0] optimize rebuild suppressed by memory instrumentation profile");
@@ -723,14 +719,14 @@ Result<void> SqliteVecBackend::Impl::optimize() {
         return Result<void>{};
     }
     if (usesSimeonPqSearchEngine()) {
-        const std::vector<size_t> readyDims(simeon_pq_ready_dims_.begin(),
-                                            simeon_pq_ready_dims_.end());
+        const std::vector<size_t> readyDims(spq_dims_.readyDims().begin(),
+                                            spq_dims_.readyDims().end());
         for (size_t dim : readyDims) {
             if (!hasCurrentSimeonPqStateUnlocked(dim)) {
-                markSimeonPqDimDirtyUnlocked(dim);
+                spq_dims_.markDirty(dim);
             }
         }
-        if (!simeon_pq_dirty_dims_.empty()) {
+        if (spq_dims_.hasDirty()) {
             if (config_.suppress_search_index_builds) {
                 spdlog::warn("[SPQ] optimize rebuild suppressed by memory instrumentation profile");
             } else {
@@ -740,7 +736,7 @@ Result<void> SqliteVecBackend::Impl::optimize() {
                 }
             }
         }
-        for (size_t dim : simeon_pq_ready_dims_) {
+        for (size_t dim : spq_dims_.readyDims()) {
             auto saved = saveSimeonPqDimUnlocked(dim);
             if (!saved) {
                 return saved;
@@ -764,7 +760,7 @@ Result<void> SqliteVecBackend::Impl::persistIndex() {
     }
 
     if (usesVec0SearchEngine()) {
-        if (!vec0_dirty_dims_.empty()) {
+        if (vec0_dims_.hasDirty()) {
             if (config_.suppress_search_index_builds) {
                 spdlog::warn(
                     "[vec0] persistIndex rebuild suppressed by memory instrumentation profile");
@@ -778,14 +774,14 @@ Result<void> SqliteVecBackend::Impl::persistIndex() {
         return checkpointWalUnlocked();
     }
     if (usesSimeonPqSearchEngine()) {
-        const std::vector<size_t> readyDims(simeon_pq_ready_dims_.begin(),
-                                            simeon_pq_ready_dims_.end());
+        const std::vector<size_t> readyDims(spq_dims_.readyDims().begin(),
+                                            spq_dims_.readyDims().end());
         for (size_t dim : readyDims) {
             if (!hasCurrentSimeonPqStateUnlocked(dim)) {
-                markSimeonPqDimDirtyUnlocked(dim);
+                spq_dims_.markDirty(dim);
             }
         }
-        if (!simeon_pq_dirty_dims_.empty()) {
+        if (spq_dims_.hasDirty()) {
             if (config_.suppress_search_index_builds) {
                 spdlog::warn(
                     "[SPQ] persistIndex rebuild suppressed by memory instrumentation profile");
@@ -807,7 +803,7 @@ Result<void> SqliteVecBackend::Impl::persistIndex() {
                 }
             }
         }
-        for (size_t dim : simeon_pq_ready_dims_) {
+        for (size_t dim : spq_dims_.readyDims()) {
             auto saved = saveSimeonPqDimUnlocked(dim);
             if (!saved) {
                 return saved;
@@ -824,21 +820,24 @@ bool SqliteVecBackend::Impl::hasLegacyEmbeddingDimRowsUnlocked() const {
     // SQLite sorts NULL < integers <= 0 < positive integers, so checking the
     // minimum entry touches 0 table pages on modern DBs where every row has
     // embedding_dim > 0.
-    static constexpr const char* kSql =
-        "SELECT embedding_dim FROM vectors ORDER BY embedding_dim ASC LIMIT 1";
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kSql, -1, &stmt, nullptr) != SQLITE_OK) {
+    std::lock_guard stmtLock(stmt_mutex_);
+    if (!stmt_has_legacy_dim_ &&
+        sqlite3_prepare_v2(db_,
+                           "SELECT embedding_dim FROM vectors ORDER BY embedding_dim ASC LIMIT 1",
+                           -1, &stmt_has_legacy_dim_, nullptr) != SQLITE_OK) {
         return true;
     }
-    detail::StmtFinalizeGuard finalize(stmt);
-    const int rc = sqlite3_step(stmt);
+    sqlite3_reset(stmt_has_legacy_dim_);
+    detail::StmtResetGuard reset(stmt_has_legacy_dim_);
+    const int rc = sqlite3_step(stmt_has_legacy_dim_);
     if (rc == SQLITE_DONE) {
         return false;
     }
     if (rc != SQLITE_ROW) {
         return true;
     }
-    return !(sqlite3_column_type(stmt, 0) == SQLITE_INTEGER && sqlite3_column_int64(stmt, 0) > 0);
+    return !(sqlite3_column_type(stmt_has_legacy_dim_, 0) == SQLITE_INTEGER &&
+             sqlite3_column_int64(stmt_has_legacy_dim_, 0) > 0);
 }
 
 Result<std::vector<size_t>> SqliteVecBackend::Impl::queryVectorDimsUnlocked() {
@@ -1083,7 +1082,7 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
 
     // Mark dirty/unready before clearing vec0 so any error mid-rebuild never leaves
     // a cleared or partial table marked ready.
-    markVec0DimDirtyUnlocked(dim);
+    vec0_dims_.markDirty(dim);
 
     const std::string delete_sql = "DELETE FROM \"" + vec0TableName(dim) + "\"";
     char* err_msg = nullptr;
@@ -1164,13 +1163,12 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
 
     // Reconcile the startup covering-index upper bound to the exact count of valid searchable
     // vec0 rows (excluding any zero-norm, non-finite, or length-mismatched legacy BLOBs).
-    vec0_dirty_dims_.erase(dim);
     if (inserted_count > 0) {
         query_dim_counts_[dim] = inserted_count;
-        vec0_ready_dims_.insert(dim);
+        vec0_dims_.markReady(dim);
     } else {
         query_dim_counts_.erase(dim);
-        vec0_ready_dims_.erase(dim);
+        vec0_dims_.erase(dim);
     }
 
     return Result<void>{};
@@ -1192,8 +1190,7 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0IndicesUnlocked(std::optional<si
             if (sqlite3_exec(db_, drop_sql.c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
                 sqlite3_free(err_msg);
             }
-            vec0_dirty_dims_.erase(*focus_dim);
-            vec0_ready_dims_.erase(*focus_dim);
+            vec0_dims_.erase(*focus_dim);
             return Result<void>{};
         }
         dims = {*focus_dim};
@@ -1210,11 +1207,11 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0IndicesUnlocked(std::optional<si
 }
 
 Result<void> SqliteVecBackend::Impl::ensureVec0ReadyUnlocked(size_t dim) {
-    if (vec0_ready_dims_.contains(dim) && !vec0_dirty_dims_.contains(dim)) {
+    if (vec0_dims_.isReadyAndClean(dim)) {
         return Result<void>{};
     }
     if (config_.suppress_search_index_builds) {
-        if (vec0_ready_dims_.contains(dim)) {
+        if (vec0_dims_.isReady(dim)) {
             return Result<void>{};
         }
         return Error{ErrorCode::InvalidOperation,
@@ -1282,12 +1279,12 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
     const auto verifySourceGeneration = [&]() -> Result<void> {
         std::uint64_t currentGeneration = 0;
         if (!detail::loadVectorIndexGeneration(db_, currentGeneration)) {
-            markSimeonPqDimDirtyUnlocked(dim);
+            spq_dims_.markDirty(dim);
             return Error{ErrorCode::DatabaseError,
                          "Failed to read vector mutation generation after Simeon PQ rebuild"};
         }
         if (currentGeneration != sourceGeneration) {
-            markSimeonPqDimDirtyUnlocked(dim);
+            spq_dims_.markDirty(dim);
             return Error{ErrorCode::InvalidState,
                          "Vectors changed while building the Simeon PQ snapshot"};
         }
@@ -1298,8 +1295,7 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
 
     // No row of a zero dimension can decode, so there is nothing to index.
     if (dim == 0) {
-        simeon_pq_dirty_dims_.erase(dim);
-        simeon_pq_ready_dims_.insert(dim);
+        spq_dims_.markReady(dim);
         return Result<void>{};
     }
     YAMS_PRECONDITION(dim <= static_cast<size_t>(std::numeric_limits<std::uint32_t>::max()),
@@ -1381,8 +1377,7 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
     }
 
     if (state->rowids.empty()) {
-        simeon_pq_dirty_dims_.erase(dim);
-        simeon_pq_ready_dims_.insert(dim);
+        spq_dims_.markReady(dim);
         return Result<void>{};
     }
 
@@ -1425,8 +1420,7 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
         state->source_structural_generation = sourceStructuralGeneration;
         state->trained_vector_count = state->rowids.size();
         simeon_pq_indices_[dim] = std::move(state);
-        simeon_pq_dirty_dims_.erase(dim);
-        simeon_pq_ready_dims_.insert(dim);
+        spq_dims_.markReady(dim);
         spdlog::info("[SPQ] Using exact search for dim={} with {} vectors; PQ needs at least "
                      "{} training samples",
                      dim, simeon_pq_indices_[dim]->rowids.size(), k);
@@ -1470,7 +1464,7 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
             return secondPass;
         }
         if (!sameRows || encoded != state->rowids.size()) {
-            markSimeonPqDimDirtyUnlocked(dim);
+            spq_dims_.markDirty(dim);
             return Error{ErrorCode::InvalidState,
                          "Vectors changed while building the Simeon PQ snapshot"};
         }
@@ -1490,8 +1484,7 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
     state->source_structural_generation = sourceStructuralGeneration;
     state->trained_vector_count = state->rowids.size();
     simeon_pq_indices_[dim] = std::move(state);
-    simeon_pq_dirty_dims_.erase(dim);
-    simeon_pq_ready_dims_.insert(dim);
+    spq_dims_.markReady(dim);
     const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - buildStart)
                              .count();
@@ -1520,8 +1513,7 @@ SqliteVecBackend::Impl::rebuildSimeonPqIndicesUnlocked(std::optional<size_t> foc
     std::unordered_set<size_t> available_dims(dims.begin(), dims.end());
     if (focus_dim) {
         if (!available_dims.contains(*focus_dim)) {
-            simeon_pq_dirty_dims_.erase(*focus_dim);
-            simeon_pq_ready_dims_.erase(*focus_dim);
+            spq_dims_.erase(*focus_dim);
             simeon_pq_indices_.erase(*focus_dim);
             return Result<void>{};
         }
@@ -1622,8 +1614,7 @@ bool SqliteVecBackend::Impl::loadPersistedSimeonPqDimUnlocked(size_t dim) {
     const auto m = state->pq.m();
     const auto k = state->pq.k();
     simeon_pq_indices_[dim] = std::move(state);
-    simeon_pq_dirty_dims_.erase(dim);
-    simeon_pq_ready_dims_.insert(dim);
+    spq_dims_.markReady(dim);
     spdlog::info("[SPQ] Loaded persisted PQ index for dim={} with {} vectors m={} k={}", dim,
                  simeon_pq_indices_[dim]->rowids.size(), m, k);
     return true;
@@ -1662,7 +1653,7 @@ bool SqliteVecBackend::Impl::hasReusablePersistedSimeonPqUnlocked(size_t dim) {
         persistedBackingStoreUnchangedUnlocked(*current->second)) {
         return true;
     }
-    if (simeon_pq_dirty_dims_.contains(dim)) {
+    if (spq_dims_.isDirty(dim)) {
         return false;
     }
     // Loading validates the persistence recipe, every code width and rowid, live row
@@ -1697,8 +1688,7 @@ bool SqliteVecBackend::Impl::tryAppendSimeonPqDimUnlocked(size_t dim) {
     }
     if (generation == state.source_generation) {
         // Nothing changed for this dim (the flag was set for another reason).
-        simeon_pq_dirty_dims_.erase(dim);
-        simeon_pq_ready_dims_.insert(dim);
+        spq_dims_.markReady(dim);
         return true;
     }
 
@@ -1737,7 +1727,7 @@ bool SqliteVecBackend::Impl::tryAppendSimeonPqDimUnlocked(size_t dim) {
         state.rowids.resize(previousCount);
         state.codes.resize(previousCount * m);
         state.tie_break_keys.resize(previousCount);
-        markSimeonPqDimDirtyUnlocked(dim);
+        spq_dims_.markDirty(dim);
     };
 
     state.rowids.reserve(previousCount + newRowids.size());
@@ -1774,8 +1764,7 @@ bool SqliteVecBackend::Impl::tryAppendSimeonPqDimUnlocked(size_t dim) {
     state.updateDocumentIndexPayloadBytes();
     state.source_generation = generation;
     state.persisted_snapshot = false;
-    simeon_pq_dirty_dims_.erase(dim);
-    simeon_pq_ready_dims_.insert(dim);
+    spq_dims_.markReady(dim);
     simeon_pq_stats_.incremental_appends += 1;
     simeon_pq_stats_.appended_vectors += newRowids.size();
     const auto appendMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1803,20 +1792,20 @@ Result<void> SqliteVecBackend::Impl::ensureSimeonPqReadyUnlocked(size_t dim) {
         return Result<void>{};
     }
     if (simeon_pq_indices_.contains(dim) && !hasCurrentSimeonPqStateUnlocked(dim)) {
-        markSimeonPqDimDirtyUnlocked(dim);
+        spq_dims_.markDirty(dim);
     }
     if (config_.suppress_search_index_builds) {
         if (hasReadyCurrentSimeonPqStateUnlocked(dim)) {
             return Result<void>{};
         }
-        if (!simeon_pq_dirty_dims_.contains(dim) && loadPersistedSimeonPqDimUnlocked(dim)) {
+        if (!spq_dims_.isDirty(dim) && loadPersistedSimeonPqDimUnlocked(dim)) {
             return Result<void>{};
         }
         spdlog::debug("[SPQ] ensure ready skipped: build suppressed by memory instrumentation "
                       "profile");
         return Result<void>{};
     }
-    if (!simeon_pq_dirty_dims_.contains(dim) && loadPersistedSimeonPqDimUnlocked(dim)) {
+    if (!spq_dims_.isDirty(dim) && loadPersistedSimeonPqDimUnlocked(dim)) {
         return Result<void>{};
     }
     return refreshSimeonPqDimUnlocked(dim);
@@ -1909,10 +1898,13 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::simeonPqSearchUnlocked
         return std::vector<VectorRecord>{};
     }
 
-    const auto rerankFactor = it->second->rerank_factor;
-    const size_t rerankBudget = k > std::numeric_limits<size_t>::max() / rerankFactor
-                                    ? std::numeric_limits<size_t>::max()
-                                    : k * rerankFactor;
+    const std::size_t rerankFactor =
+        std::max<std::size_t>(1, static_cast<std::size_t>(it->second->rerank_factor));
+    const std::size_t requestedK = static_cast<std::size_t>(k);
+    const std::size_t rerankBudget =
+        requestedK > std::numeric_limits<std::size_t>::max() / rerankFactor
+            ? std::numeric_limits<std::size_t>::max()
+            : requestedK * rerankFactor;
     const size_t approxK = resultSelection == detail::SimeonResultSelection::DocumentTopK
                                ? candidateCount
                                : std::min(candidateCount, std::max(k, rerankBudget));

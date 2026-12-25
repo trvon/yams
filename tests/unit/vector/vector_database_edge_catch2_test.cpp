@@ -1023,6 +1023,18 @@ TEST_CASE_METHOD(VectorDbEdgeFixture,
                          {0.9f, 0.4359f, 0.0f, 0.0f}, "int gamma()", "function");
     REQUIRE(db.insertEntityVectorsBatch({e2, e3}).has_value());
 
+    auto tiny = makeEntity("fn_tiny", "doc_tiny", EntityEmbeddingType::SIGNATURE,
+                           {1.0e-7f, 0.0f, 0.0f, 0.0f}, "void tiny()", "function");
+    REQUIRE(db.insertEntityVector(tiny).has_value());
+    EntitySearchParams tinySearch;
+    tinySearch.k = 1;
+    tinySearch.similarity_threshold = 0.99f;
+    tinySearch.document_hash = "doc_tiny";
+    auto tinyHits = db.searchEntitiesChecked({1.0f, 0.0f, 0.0f, 0.0f}, tinySearch);
+    REQUIRE(tinyHits.has_value());
+    REQUIRE(tinyHits.value().size() == 1);
+    REQUIRE(db.deleteEntityVectorsByNode("fn_tiny").has_value());
+
     auto countChecked = db.getEntityVectorCountChecked();
     REQUIRE(countChecked.has_value());
     CHECK(countChecked.value() == 3);
