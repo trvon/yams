@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.26.2 (2026-12-25)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### Other Changes
+* chore: back-merge main (v0.26.0) into experimental by @trvon in https://github.com/trvon/yams/pull/902
+* chore(formal): remove retired Lean topology formalization by @trvon in https://github.com/trvon/yams/pull/903
+* chore: back-merge main (v0.26.1) into experimental by @trvon in https://github.com/trvon/yams/pull/906
+* fix(vector): make rerankBudget types explicit std::size_t and guard non-zero factor by @trvon in https://github.com/trvon/yams/pull/907
+* refactor(p2p,mobile,formal): clean-room P2P protocol/delta codec, shared P2pQueryClient, and P2pSessionProtocol TLA+ by @trvon in https://github.com/trvon/yams/pull/908
+* refactor(daemon,mcp): clean-room streaming collectors and supervised MCP dispatch by @trvon in https://github.com/trvon/yams/pull/909
+* refactor(sqlite): unify SQLite retry runtime, close-safe statement cache, and lazy pool tags by @trvon in https://github.com/trvon/yams/pull/910
+* refactor(storage,api): clean-room refcount writer, batch commit core, and content store pipeline by @trvon in https://github.com/trvon/yams/pull/911
+* fix(storage): stop GC and remove() from deleting referenced chunks by @0xkite in https://github.com/trvon/yams/pull/920
+* fix(storage): report failed folder syncs and verify raw reads by @trvon in https://github.com/trvon/yams/pull/921
+* perf(ingest): default to 32 adds in flight for small files by @trvon in https://github.com/trvon/yams/pull/922
+* fix(daemon): save queued adds before shutdown and refuse unservable ones by @0xkite in https://github.com/trvon/yams/pull/924
+* fix(metadata): apply each migration once when two processes open a store by @0xkite in https://github.com/trvon/yams/pull/925
+* perf(ingest): store folder adds in larger, more parallel batches by @0xkite in https://github.com/trvon/yams/pull/926
+* fix(ipc): close and keep reading connections while other requests stream by @0xkite in https://github.com/trvon/yams/pull/927
+* fix(client): stop callbacks after cancellation and bound the drain by @0xkite in https://github.com/trvon/yams/pull/918
+* refactor(memory_sync): unify signed control artifacts, winner traversal, and tamper-proof SweepStore decode by @trvon in https://github.com/trvon/yams/pull/912
+* refactor(cli,daemon): clean-room client pool ownership, typed RPC dispatch, and dead-code purge by @trvon in https://github.com/trvon/yams/pull/913
+* refactor(vector): linearize index state transitions by @0xkite in https://github.com/trvon/yams/pull/914
+* fix(client): deliver embedded responses that finish before the wait starts by @0xkite in https://github.com/trvon/yams/pull/928
+* build(hardening): check libc++ bounds and zero locals in release builds by @0xkite in https://github.com/trvon/yams/pull/929
+* fix(daemon): keep status totals across restarts and correct store sizes by @0xkite in https://github.com/trvon/yams/pull/930
+* fix(daemon): stop startup from racing with metrics readers by @trvon in https://github.com/trvon/yams/pull/935
+* fix(client): keep the logger alive until the client's workers stop by @trvon in https://github.com/trvon/yams/pull/936
+* fix(daemon): stop five races on the worker and I/O threads by @trvon in https://github.com/trvon/yams/pull/937
+* build: choose the C++ standard in one place by @trvon in https://github.com/trvon/yams/pull/931
+* build: reject dangling references and unlocked access at compile time by @trvon in https://github.com/trvon/yams/pull/932
+* test: stop the race detector from hiding YAMS races by @trvon in https://github.com/trvon/yams/pull/933
+* docs: state the C++ standard, safety checks and thread rules once by @trvon in https://github.com/trvon/yams/pull/934
+* fix(build): build with the lock annotations on Xcode 16 by @trvon in https://github.com/trvon/yams/pull/939
+* perf(topology,crypto): consolidate RFC 4648 base64 and vectorize topology codec by @trvon in https://github.com/trvon/yams/pull/943
+* perf(mcp): cache tool registry dispatch/list and unify typed DTO codecs by @trvon in https://github.com/trvon/yams/pull/944
+* perf(daemon): lock-free TuneAdvisor env snapshot and unified bounded parsers by @trvon in https://github.com/trvon/yams/pull/945
+* perf(config): cache parsed TOML snapshots, atomic migration writes, and lock-free path checks by @trvon in https://github.com/trvon/yams/pull/947
+* refactor(cli): batch atomic config storage writes and deduplicate parsers by @trvon in https://github.com/trvon/yams/pull/949
+* perf(daemon,cli): lock-free metrics snapshot, zero-syscall status projection, and renderer dedup by @trvon in https://github.com/trvon/yams/pull/950
+* refactor(daemon): unify 11 RepairService corpus scans onto GovernedCorpusScan with keyset paging by @trvon in https://github.com/trvon/yams/pull/951
+* fix(daemon): publish polled fast snapshots to publishedBundle_ by @trvon in https://github.com/trvon/yams/pull/955
+* perf(metadata): type-erase executeQueryOnPool and executeBestEffortWrite by @trvon in https://github.com/trvon/yams/pull/952
+* perf(build): isolate version_generated.h into single version_info TU by @trvon in https://github.com/trvon/yams/pull/953
+* perf(build): add target-scoped PCH, hidden visibility, and Linux fast linker by @trvon in https://github.com/trvon/yams/pull/954
+* fix(tests,build): invalidate TOML cache in writeToml and disable Clang PCH timestamps by @trvon in https://github.com/trvon/yams/pull/956
+* fix(p2p): persist peer public keys across daemon restarts, fail-closed mobile key load, and revoke listener pin on forget by @0xkite in https://github.com/trvon/yams/pull/942
+* test(p2p): add multi-scenario isolated Docker P2P test suite by @0xkite in https://github.com/trvon/yams/pull/946
+* chore: promote experimental to main (v0.26.2 candidate) by @trvon in https://github.com/trvon/yams/pull/957
+
+
+**Full Changelog**: https://github.com/trvon/yams/compare/v0.26.1...v0.26.2
+
 ## [0.26.1](https://github.com/trvon/yams/compare/v0.25.0...v0.26.1) (2026-12-20)
 
 *Supersedes the unpublished `v0.26.0` draft with Linux/Windows release packaging fixes (#904).*
