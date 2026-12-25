@@ -192,21 +192,19 @@ yams_daemon_lib = static_library('yams_daemon',
     dependency('zlib'),
     nlohmann_json_dep,
     protobuf_dep,
-    version_generated_dep,
   ] + yams_tracy_deps + daemon_platform_deps,
   cpp_args: yams_tracy_args + daemon_testing_cpp_args + (cpp.get_id() == 'msvc' ? ['/wd4100'] : ['-Wno-unused-parameter']),
   include_directories: [
     include_directories('../../include'),
     include_directories('.'),
-    generated_inc,
   ],
   install: false,
 )
 
 yams_daemon_dep = declare_dependency(
   link_with: yams_daemon_lib,
-  include_directories: [include_directories('../../include'), generated_inc],
-  dependencies: [yams_daemon_client_dep, version_generated_dep, dependency('yams_memory_sync'),
+  include_directories: [include_directories('../../include')],
+  dependencies: [yams_daemon_client_dep, dependency('yams_memory_sync'),
                  yams_p2p_dep, dependency('yams_tune_advisor')] +
                 daemon_platform_deps,
 )

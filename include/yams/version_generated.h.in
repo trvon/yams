@@ -14,6 +14,8 @@
 #define YAMS_GIT_DESCRIBE      "@YAMS_GIT_DESCRIBE@"      // May be empty if git not present
 #define YAMS_GIT_COMMIT        "@YAMS_GIT_COMMIT@"        // Short commit hash (7 chars)
 
+#ifndef YAMS_VERSION_INFO_DEFINED
+#define YAMS_VERSION_INFO_DEFINED 1
 namespace yams {
 struct VersionInfo {
   const char* effective_version = YAMS_EFFECTIVE_VERSION;
@@ -24,3 +26,4 @@ struct VersionInfo {
   const char* git_commit        = YAMS_GIT_COMMIT;
 };
 }
+#endif
