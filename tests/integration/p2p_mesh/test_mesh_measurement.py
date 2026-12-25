@@ -4,6 +4,7 @@ import importlib.util
 import json
 import math
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -165,7 +166,17 @@ class MemoryMeasurementTests(unittest.TestCase):
         )
         assert sc_spec is not None and sc_spec.loader is not None
         sc = importlib.util.module_from_spec(sc_spec)
-        sc_spec.loader.exec_module(sc)
+        # Python <=3.12 dataclasses with `from __future__ import annotations`
+        # resolves annotations through `sys.modules[cls.__module__]`.
+        prev = sys.modules.get(sc_spec.name)
+        sys.modules[sc_spec.name] = sc
+        try:
+            sc_spec.loader.exec_module(sc)
+        finally:
+            if prev is None:
+                sys.modules.pop(sc_spec.name, None)
+            else:
+                sys.modules[sc_spec.name] = prev
         expected = {
             "baseline",
             "first_contact_restart",
