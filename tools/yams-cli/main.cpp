@@ -9,15 +9,11 @@
 #include <spdlog/spdlog.h>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
-#include <yams/daemon/client/asio_connection.h>
 #include <yams/cli/cli_perf_trace.h>
 #include <yams/cli/yams_cli.h>
+#include <yams/daemon/client/asio_connection.h>
 #include <yams/platform/windows_init.h>
 #include <yams/version.hpp>
-
-#if __has_include(<version_generated.h>)
-#include <version_generated.h>
-#endif
 
 namespace {
 
@@ -44,22 +40,7 @@ int main(int argc, char* argv[]) {
 #endif
 
         if (argc == 2 && argv[1] != nullptr && std::string_view(argv[1]) == "--version") {
-#if __has_include(<version_generated.h>)
-            yams::VersionInfo ver{};
-            std::string longVersion = std::string(ver.effective_version);
-            std::string commit = ver.git_commit ? std::string(ver.git_commit) : "";
-            if (!commit.empty()) {
-                longVersion += " (commit: " + commit + ")";
-            } else if (std::string(ver.git_describe).size()) {
-                longVersion += " (" + std::string(ver.git_describe) + ")";
-            }
-            longVersion += " built:" + std::string(ver.build_timestamp);
-            std::cout << longVersion << '\n';
-#elif defined(YAMS_VERSION_LONG_STRING)
-            std::cout << YAMS_VERSION_LONG_STRING << '\n';
-#else
-            std::cout << YAMS_VERSION_STRING << '\n';
-#endif
+            std::cout << yams::version::cli_version_string() << '\n';
             yams::cli::cli_perf_trace("main.total",
                                       std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now() - mainStart),

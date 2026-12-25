@@ -2248,7 +2248,7 @@ if catch2_dep.found()
 #CLI submodule tests split by behavior cluster to improve Meson parallelism
 #and keep failures localized without dropping coverage.
 #Migrated from GTest as part of yams - 3s4 / yams - cli
-  cli_test_deps = [version_generated_dep, catch2_dep, catch2_main_dep] + test_deps
+  cli_test_deps = [catch2_dep, catch2_main_dep] + test_deps
   cli_test_cpp_args = test_cpp_noerror_args + ['-DYAMS_TESTING=1']
   if get_option('build-mcp-server')
     # command_catalog.h sizes its table on this; keep tests and the CLI on one definition.

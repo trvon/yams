@@ -1,75 +1,81 @@
 /*
- * Fallback version header for YAMS
+ * Version interface for YAMS
  *
- * This header provides default version macros so the codebase compiles even
- * when the generated header is not present. When the build system exposes
- * version_generated.h on the include path, we import it first and map the
- * generated metadata onto the legacy macros used throughout the codebase.
- *
- * Macros mirror those in the generated header to avoid conditional code paths.
+ * Runtime version metadata (git commit, build timestamp, effective version) is
+ * compiled once in src/core/version_info.cpp so regenerating version_generated.h
+ * on new commits does not force downstream CLI/daemon/MCP TUs to recompile.
  */
 
 #pragma once
 
-#if __has_include(<version_generated.h>)
-#define YAMS_HAS_GENERATED_VERSION_HEADER 1
-#include <version_generated.h>
-#else
-#define YAMS_HAS_GENERATED_VERSION_HEADER 0
+#if defined(__cplusplus)
+#include <string>
+
+#ifndef YAMS_VERSION_INFO_DEFINED
+#define YAMS_VERSION_INFO_DEFINED 1
+namespace yams {
+
+struct VersionInfo {
+    const char* effective_version;
+    const char* project_version;
+    const char* override_version;
+    const char* build_timestamp;
+    const char* git_describe;
+    const char* git_commit;
+};
+
+} // namespace yams
 #endif
 
-// Semantic version components (fallback to 0.0.0)
-#ifndef YAMS_VERSION_MAJOR
-#define YAMS_VERSION_MAJOR 0
-#endif
+namespace yams::version {
 
-#ifndef YAMS_VERSION_MINOR
-#define YAMS_VERSION_MINOR 5
-#endif
+const VersionInfo& info() noexcept;
+const char* string() noexcept;
+const char* commit() noexcept;
+const char* build_date() noexcept;
+const char* long_string() noexcept;
+std::string cli_version_string();
 
-#ifndef YAMS_VERSION_PATCH
-#define YAMS_VERSION_PATCH 0
-#endif
+extern const char* const string_v;
+extern const char* const commit_v;
+extern const char* const build_date_v;
+extern const char* const long_string_v;
 
-// Combined version string (prefer generated effective version when available)
+} // namespace yams::version
+
 #ifndef YAMS_VERSION_STRING
-#ifdef YAMS_EFFECTIVE_VERSION
-#define YAMS_VERSION_STRING YAMS_EFFECTIVE_VERSION
-#else
+#define YAMS_VERSION_STRING (::yams::version::string())
+#endif
+
+#ifndef YAMS_GIT_COMMIT
+#define YAMS_GIT_COMMIT (::yams::version::commit())
+#endif
+
+#ifndef YAMS_BUILD_DATE
+#define YAMS_BUILD_DATE (::yams::version::build_date())
+#endif
+
+#ifndef YAMS_VERSION_LONG_STRING
+#define YAMS_VERSION_LONG_STRING (::yams::version::long_string())
+#endif
+
+#else // !__cplusplus
+
+#ifndef YAMS_VERSION_STRING
 #define YAMS_VERSION_STRING "0.0.0-dev"
 #endif
-#endif
 
-// Extended metadata (fall back to unknowns if not provided by build system)
 #ifndef YAMS_GIT_COMMIT
 #define YAMS_GIT_COMMIT "unknown"
 #endif
 
 #ifndef YAMS_BUILD_DATE
-#ifdef YAMS_BUILD_TIMESTAMP
-#define YAMS_BUILD_DATE YAMS_BUILD_TIMESTAMP
-#else
 #define YAMS_BUILD_DATE "unknown"
 #endif
-#endif
 
-// Long version string: "X.Y.Z+qual (commit: abcdef1, built: YYYY-MM-DD HH:MM:SS)"
 #ifndef YAMS_VERSION_LONG_STRING
 #define YAMS_VERSION_LONG_STRING                                                                   \
     YAMS_VERSION_STRING " (commit: " YAMS_GIT_COMMIT ", built: " YAMS_BUILD_DATE ")"
 #endif
 
-// Optional C++ convenience constants (do not rely on these in C code)
-#if defined(__cplusplus)
-namespace yams {
-namespace version {
-constexpr int major_v = YAMS_VERSION_MAJOR;
-constexpr int minor_v = YAMS_VERSION_MINOR;
-constexpr int patch_v = YAMS_VERSION_PATCH;
-constexpr const char* string_v = YAMS_VERSION_STRING;
-constexpr const char* commit_v = YAMS_GIT_COMMIT;
-constexpr const char* build_date_v = YAMS_BUILD_DATE;
-constexpr const char* long_string_v = YAMS_VERSION_LONG_STRING;
-} // namespace version
-} // namespace yams
-#endif
+#endif // __cplusplus
