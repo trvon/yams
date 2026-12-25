@@ -853,6 +853,22 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_cli_pool_dispatch', cli_pool_dispatch_bench)
+
+  # Clean-room Slice 8B benchmark: MCP ToolRegistry, ToolWrapper, and DTO JSON codecs.
+  mcp_tool_registry_bench = executable('mcp_tool_registry_bench',
+    files('mcp_tool_registry_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('boost'),
+      dependency('yams_mcp'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_mcp_tool_registry', mcp_tool_registry_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif

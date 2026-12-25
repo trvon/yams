@@ -29,15 +29,18 @@ using json = nlohmann::json;
 namespace detail {
 
 inline bool mcp_perf_trace_enabled() {
-    const char* raw = std::getenv("YAMS_MCP_PERF_TRACE"); // NOLINT(concurrency-mt-unsafe)
-    if (raw == nullptr || *raw == '\0') {
-        return false;
-    }
-    std::string value(raw);
-    for (auto& ch : value) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return value == "1" || value == "true" || value == "on" || value == "yes";
+    static const bool enabled = []() {
+        const char* raw = std::getenv("YAMS_MCP_PERF_TRACE"); // NOLINT(concurrency-mt-unsafe)
+        if (raw == nullptr || *raw == '\0') {
+            return false;
+        }
+        std::string value(raw);
+        for (auto& ch : value) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        return value == "1" || value == "true" || value == "on" || value == "yes";
+    }();
+    return enabled;
 }
 
 inline void mcp_perf_trace(std::string_view tool, std::string_view stage,
@@ -52,11 +55,21 @@ inline void mcp_perf_trace(std::string_view tool, std::string_view stage,
 }
 
 inline json makeTextContent(std::string text) {
-    return json::array({json{{"type", "text"}, {"text", std::move(text)}}});
+    json item = json::object();
+    auto& obj = item.get_ref<json::object_t&>();
+    obj.emplace("type", "text");
+    obj.emplace("text", std::move(text));
+    json arr = json::array();
+    arr.get_ref<json::array_t&>().push_back(std::move(item));
+    return arr;
 }
 
 [[nodiscard]] inline json makeErrorResponse(std::string message) {
-    return json{{"content", makeTextContent(std::move(message))}, {"isError", true}};
+    json out = json::object();
+    auto& obj = out.get_ref<json::object_t&>();
+    obj.emplace("content", makeTextContent(std::move(message)));
+    obj.emplace("isError", true);
+    return out;
 }
 
 [[nodiscard]] inline json makeErrorResponse(std::string_view message) {
@@ -211,8 +224,9 @@ struct NormalizedAddParams {
 // protocol relaxes the constraint; callers rely on the text payload today.
 [[maybe_unused]] inline nlohmann::json wrapToolResult(const nlohmann::json& structured,
                                                       bool /*isError*/ = false) {
-    nlohmann::json result;
-    result["content"] = detail::makeTextContent(structured.dump());
+    nlohmann::json result = nlohmann::json::object();
+    result.get_ref<nlohmann::json::object_t&>().emplace("content",
+                                                        detail::makeTextContent(structured.dump()));
     return result;
 }
 
@@ -299,68 +313,6 @@ concept AsyncToolHandler = std::invocable<Handler&, const Request&> &&
                                         boost::asio::awaitable<Result<Response>>>;
 
 } // namespace detail
-
-#define YAMS_MCP_FROM_JSON_FIELDS(Type, ...)                                                       \
-    static Type fromJson(const json& j) {                                                          \
-        Type r;                                                                                    \
-        auto _add = [&](auto& value, std::string_view key) {                                       \
-            using T = std::decay_t<decltype(value)>;                                               \
-            if constexpr (std::is_same_v<T, bool>)                                                 \
-                value = yams::mcp::detail::jsonValueOr(j, key, value);                             \
-            else if constexpr (std::is_same_v<T, int> || std::is_same_v<T, int64_t>)               \
-                value = yams::mcp::detail::jsonValueOr(j, key, value);                             \
-            else if constexpr (std::is_same_v<T, unsigned int> || std::is_same_v<T, uint64_t>)     \
-                value = yams::mcp::detail::jsonValueOr(j, key, value);                             \
-            else if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)              \
-                value = yams::mcp::detail::jsonValueOr(j, key, value);                             \
-            else if constexpr (std::is_same_v<T, std::string>)                                     \
-                value = yams::mcp::detail::jsonValueOr(j, key, value);                             \
-            else if constexpr (std::is_same_v<T, std::vector<std::string>>)                        \
-                yams::mcp::detail::readStringArray(j, key, value);                                 \
-            else if constexpr (std::is_same_v<T, json>)                                            \
-                value = yams::mcp::detail::jsonValueOr(j, key, value);                             \
-        };                                                                                         \
-        _add(r.running, "running");                                                                \
-        _add(r.ready, "ready");                                                                    \
-        _add(r.overallStatus, "overallStatus");                                                    \
-        _add(r.lifecycleState, "lifecycleState");                                                  \
-        _add(r.lastError, "lastError");                                                            \
-        _add(r.version, "version");                                                                \
-        _add(r.uptimeSeconds, "uptimeSeconds");                                                    \
-        _add(r.requestsProcessed, "requestsProcessed");                                            \
-        _add(r.activeConnections, "activeConnections");                                            \
-        _add(r.memoryUsageMb, "memoryUsageMb");                                                    \
-        _add(r.cpuUsagePercent, "cpuUsagePercent");                                                \
-        _add(r.counters, "counters");                                                              \
-        _add(r.readinessStates, "readinessStates");                                                \
-        _add(r.initProgress, "initProgress");                                                      \
-        return r;                                                                                  \
-    }
-
-#define YAMS_MCP_TO_JSON_FIELDS(...)                                                               \
-    json toJson() const {                                                                          \
-        json j;                                                                                    \
-        j["running"] = running;                                                                    \
-        j["ready"] = ready;                                                                        \
-        j["overallStatus"] = overallStatus;                                                        \
-        j["lifecycleState"] = lifecycleState;                                                      \
-        j["lastError"] = lastError;                                                                \
-        j["version"] = version;                                                                    \
-        j["uptimeSeconds"] = uptimeSeconds;                                                        \
-        j["requestsProcessed"] = requestsProcessed;                                                \
-        j["activeConnections"] = activeConnections;                                                \
-        j["memoryUsageMb"] = memoryUsageMb;                                                        \
-        j["cpuUsagePercent"] = cpuUsagePercent;                                                    \
-        j["counters"] = counters;                                                                  \
-        j["readinessStates"] = readinessStates;                                                    \
-        j["initProgress"] = initProgress;                                                          \
-        return j;                                                                                  \
-    }
-
-#define YAMS_MCP_FIELD(field) _add(r.field, #field)
-#define YAMS_MCP_FIELD_ALIAS(field, alias) _add(r.field, alias)
-#define YAMS_MCP_SET(field) _set(field, #field)
-#define YAMS_MCP_SET_ALIAS(field, alias) _set(field, alias)
 
 // Tool request/response DTOs
 struct MCPSearchRequest {
@@ -1655,6 +1607,22 @@ public:
         : toolName_(std::move(toolName)), handler_(HandlerFn(std::forward<Handler>(handler))) {}
 
     json operator()(const json& args) {
+        if (!detail::mcp_perf_trace_enabled()) {
+            try {
+                auto req = RequestType::fromJson(args);
+                auto result = handler_(req);
+                if (!result) {
+                    return detail::makeErrorResponse(std::string("Error: ") +
+                                                     result.error().message);
+                }
+                return wrapToolResult(result.value().toJson());
+            } catch (const json::exception& e) {
+                return detail::makeErrorResponse(std::string("JSON error: ") + e.what());
+            } catch (const std::exception& e) {
+                return detail::makeErrorResponse(std::string("Error: ") + e.what());
+            }
+        }
+
         const auto totalStart = std::chrono::steady_clock::now();
         try {
             const auto parseStart = std::chrono::steady_clock::now();
@@ -1719,6 +1687,22 @@ public:
     }
 
     boost::asio::awaitable<json> operator()(const json& args) {
+        if (!detail::mcp_perf_trace_enabled()) {
+            try {
+                auto req = RequestType::fromJson(args);
+                auto result = co_await handler_(req);
+                if (!result) {
+                    co_return detail::makeErrorResponse(std::string("Error: ") +
+                                                        result.error().message);
+                }
+                co_return wrapToolResult(result.value().toJson());
+            } catch (const json::exception& e) {
+                co_return detail::makeErrorResponse(std::string("JSON error: ") + e.what());
+            } catch (const std::exception& e) {
+                co_return detail::makeErrorResponse(std::string("Error: ") + e.what());
+            }
+        }
+
         const auto totalStart = std::chrono::steady_clock::now();
         try {
             const auto parseStart = std::chrono::steady_clock::now();
@@ -1779,6 +1763,8 @@ public:
     ToolRegistry() {
         handlers_.reserve(32); // Pre-allocate for performance
         descriptors_.reserve(32);
+        cachedListTools_ = json::object();
+        cachedListTools_.get_ref<json::object_t&>().emplace("tools", json::array());
     }
 
     template <ToolRequest RequestType, ToolResponse ResponseType, typename Handler>
@@ -1787,49 +1773,14 @@ public:
     void registerTool(std::string_view name, Handler&& handler, json schema = {},
                       std::string description = {}, std::string title = {},
                       std::optional<ToolAnnotation> annotations = std::nullopt) {
-        // IMPORTANT: don't move handlerFn into emplace() before we know whether insertion will
-        // happen. unordered_map::emplace may still consume/move arguments even on duplicate keys,
-        // leaving handlerFn moved-from (and thus the stored handler empty).
-        const std::string key(name);
-        auto wrapper =
-            AsyncToolWrapper<RequestType, ResponseType>(key, std::forward<Handler>(handler));
-        auto handlerFn = [wrapper](const json& args) mutable -> boost::asio::awaitable<json> {
+        auto wrapper = AsyncToolWrapper<RequestType, ResponseType>(std::string(name),
+                                                                   std::forward<Handler>(handler));
+        auto handlerFn = [wrapper = std::move(wrapper)](
+                             const json& args) mutable -> boost::asio::awaitable<json> {
             return wrapper(args);
         };
-        auto it = handlers_.find(key);
-        if (it == handlers_.end()) {
-            auto [nit, inserted] = handlers_.emplace(key, std::move(handlerFn));
-            (void)inserted;
-            descriptors_.push_back({nit->first, std::move(schema), std::move(description),
-                                    std::move(title), std::move(annotations)});
-            return;
-        }
-
-        // Tool already registered: keep handler map current and patch descriptor metadata.
-        // This avoids losing newly-added annotations when a tool is registered more than once.
-        it->second = std::move(handlerFn);
-
-        // Should be unreachable (handled above), but keep behavior safe.
-        auto dit = std::ranges::find_if(
-            descriptors_, [&](const AsyncToolDescriptor& d) { return d.name == it->first; });
-        if (dit == descriptors_.end()) {
-            descriptors_.push_back({it->first, std::move(schema), std::move(description),
-                                    std::move(title), std::move(annotations)});
-            return;
-        }
-
-        if (!schema.empty()) {
-            dit->schema = std::move(schema);
-        }
-        if (!description.empty()) {
-            dit->description = std::move(description);
-        }
-        if (!title.empty()) {
-            dit->title = std::move(title);
-        }
-        if (annotations.has_value()) {
-            dit->annotations = std::move(annotations);
-        }
+        registerRawTool(name, std::move(handlerFn), std::move(schema), std::move(description),
+                        std::move(title), std::move(annotations));
     }
 
     // Register a tool handler that already returns a fully-formed MCP CallToolResult payload
@@ -1838,60 +1789,19 @@ public:
                          std::function<boost::asio::awaitable<json>(const json&)> handler,
                          json schema = {}, std::string description = {}, std::string title = {},
                          std::optional<ToolAnnotation> annotations = std::nullopt) {
+        // IMPORTANT: never move handler into emplace() before checking existence;
+        // unordered_map::emplace may consume arguments even when the key already exists.
         if (auto it = handlers_.find(name); it != handlers_.end()) {
-            // Tool already registered: keep handler map current and patch descriptor metadata.
             it->second = std::move(handler);
-
-            auto dit = std::ranges::find_if(
-                descriptors_, [&](const AsyncToolDescriptor& d) { return d.name == it->first; });
-            if (dit == descriptors_.end()) {
-                descriptors_.push_back({it->first, std::move(schema), std::move(description),
-                                        std::move(title), std::move(annotations)});
-                return;
-            }
-
-            if (!schema.empty()) {
-                dit->schema = std::move(schema);
-            }
-            if (!description.empty()) {
-                dit->description = std::move(description);
-            }
-            if (!title.empty()) {
-                dit->title = std::move(title);
-            }
-            if (annotations.has_value()) {
-                dit->annotations = std::move(annotations);
-            }
+            upsertDescriptor(it->first, std::move(schema), std::move(description), std::move(title),
+                             std::move(annotations));
             return;
         }
 
         auto [it, inserted] = handlers_.emplace(std::string(name), std::move(handler));
-        if (inserted) {
-            descriptors_.push_back({it->first, std::move(schema), std::move(description),
-                                    std::move(title), std::move(annotations)});
-            return;
-        }
-
-        auto dit = std::ranges::find_if(
-            descriptors_, [&](const AsyncToolDescriptor& d) { return d.name == it->first; });
-        if (dit == descriptors_.end()) {
-            descriptors_.push_back({it->first, std::move(schema), std::move(description),
-                                    std::move(title), std::move(annotations)});
-            return;
-        }
-
-        if (!schema.empty()) {
-            dit->schema = std::move(schema);
-        }
-        if (!description.empty()) {
-            dit->description = std::move(description);
-        }
-        if (!title.empty()) {
-            dit->title = std::move(title);
-        }
-        if (annotations.has_value()) {
-            dit->annotations = std::move(annotations);
-        }
+        (void)inserted;
+        upsertDescriptor(it->first, std::move(schema), std::move(description), std::move(title),
+                         std::move(annotations));
     }
 
     bool hasTool(std::string_view name) const { return handlers_.contains(name); }
@@ -1903,38 +1813,7 @@ public:
         co_return detail::makeErrorResponse(std::string("Unknown tool: ") + std::string(name));
     }
 
-    json listTools() const {
-        json tools = json::array();
-        std::ranges::transform(descriptors_, std::back_inserter(tools), [](const auto& desc) {
-            json tool;
-            tool["name"] = desc.name;
-            if (!desc.title.empty()) {
-                tool["title"] = desc.title;
-            }
-            tool["description"] = desc.description;
-            tool["inputSchema"] = desc.schema.empty() ? json{{"type", "object"}} : desc.schema;
-            // Always include annotations field per MCP 2024-11-05 (even if empty, clients
-            // expect it)
-            json ann = json::object();
-            if (desc.annotations) {
-                if (desc.annotations->readOnlyHint.has_value()) {
-                    ann["readOnlyHint"] = desc.annotations->readOnlyHint.value();
-                }
-                if (desc.annotations->destructiveHint.has_value()) {
-                    ann["destructiveHint"] = desc.annotations->destructiveHint.value();
-                }
-                if (desc.annotations->idempotentHint.has_value()) {
-                    ann["idempotentHint"] = desc.annotations->idempotentHint.value();
-                }
-                if (desc.annotations->openWorldHint.has_value()) {
-                    ann["openWorldHint"] = desc.annotations->openWorldHint.value();
-                }
-            }
-            tool["annotations"] = std::move(ann);
-            return tool;
-        });
-        return json{{"tools", std::move(tools)}};
-    }
+    json listTools() const { return cachedListTools_; }
 
 private:
     struct AsyncToolDescriptor {
@@ -1945,8 +1824,72 @@ private:
         std::optional<ToolAnnotation> annotations;
     };
 
+    static json buildToolEntry(const AsyncToolDescriptor& desc) {
+        json tool = json::object();
+        auto& obj = tool.get_ref<json::object_t&>();
+        obj.emplace("name", desc.name);
+        if (!desc.title.empty()) {
+            obj.emplace("title", desc.title);
+        }
+        obj.emplace("description", desc.description);
+        if (desc.schema.empty()) {
+            json defSchema = json::object();
+            defSchema.get_ref<json::object_t&>().emplace("type", "object");
+            obj.emplace("inputSchema", std::move(defSchema));
+        } else {
+            obj.emplace("inputSchema", desc.schema);
+        }
+        // Always include annotations field per MCP 2024-11-05 (even if empty, clients expect it).
+        json ann = json::object();
+        if (desc.annotations) {
+            auto& annObj = ann.get_ref<json::object_t&>();
+            if (desc.annotations->readOnlyHint.has_value()) {
+                annObj.emplace("readOnlyHint", *desc.annotations->readOnlyHint);
+            }
+            if (desc.annotations->destructiveHint.has_value()) {
+                annObj.emplace("destructiveHint", *desc.annotations->destructiveHint);
+            }
+            if (desc.annotations->idempotentHint.has_value()) {
+                annObj.emplace("idempotentHint", *desc.annotations->idempotentHint);
+            }
+            if (desc.annotations->openWorldHint.has_value()) {
+                annObj.emplace("openWorldHint", *desc.annotations->openWorldHint);
+            }
+        }
+        obj.emplace("annotations", std::move(ann));
+        return tool;
+    }
+
+    void upsertDescriptor(const std::string& key, json schema, std::string description,
+                          std::string title, std::optional<ToolAnnotation> annotations) {
+        auto& toolsArr = cachedListTools_["tools"].get_ref<json::array_t&>();
+        for (std::size_t i = 0; i < descriptors_.size(); ++i) {
+            if (descriptors_[i].name == key) {
+                auto& d = descriptors_[i];
+                if (!schema.empty()) {
+                    d.schema = std::move(schema);
+                }
+                if (!description.empty()) {
+                    d.description = std::move(description);
+                }
+                if (!title.empty()) {
+                    d.title = std::move(title);
+                }
+                if (annotations.has_value()) {
+                    d.annotations = std::move(annotations);
+                }
+                toolsArr[i] = buildToolEntry(d);
+                return;
+            }
+        }
+        descriptors_.push_back({key, std::move(schema), std::move(description), std::move(title),
+                                std::move(annotations)});
+        toolsArr.push_back(buildToolEntry(descriptors_.back()));
+    }
+
     AsyncHandlerMap handlers_;
     std::vector<AsyncToolDescriptor> descriptors_;
+    json cachedListTools_;
 };
 
 } // namespace yams::mcp
