@@ -650,3 +650,21 @@ TEST_CASE("ConfigCommand - config get and list honor --json", "[cli][config][jso
         CHECK(parsed.value("version.config_version", "") == "3");
     }
 }
+
+TEST_CASE("ConfigCommand - storage validation error does not partially mutate config",
+          "[cli][config][storage][catch2]") {
+    ConfigCommandFixture fixture;
+    const fs::path cfgPath = fixture.testConfigHome / "config.toml";
+    const std::string initial = "[version]\nconfig_version = 3\n";
+    fixture.overwriteConfig(initial);
+
+    CaptureStderr err;
+    const int rc = fixture.runCommand({"yams", "config", "storage", "--engine", "s3", "--s3-url",
+                                       "s3://bucket/prefix", "--s3-r2-api-token", "tok",
+                                       "--s3-r2-api-token-keychain", "kc-tok"});
+    CHECK(rc != 0);
+
+    std::ifstream in(cfgPath);
+    const std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(after == initial);
+}

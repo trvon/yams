@@ -132,10 +132,6 @@
     "src/chunking/gear_cutter.cpp": {
       "-Wunsafe-buffer-usage": 2
     },
-    "src/cli/commands/config_command.cpp": {
-      "-Wunsafe-buffer-usage": 1,
-      "-Wunsafe-buffer-usage-in-libc-call": 1
-    },
     "src/cli/commands/daemon_command.cpp": {
       "-Wunsafe-buffer-usage": 2,
       "-Wunsafe-buffer-usage-in-libc-call": 1

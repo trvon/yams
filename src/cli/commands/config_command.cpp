@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -21,6 +22,7 @@
 #include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/config/config_migration.h>
+#include <yams/config/detail/config_parse_utils.h>
 #include <yams/storage/storage_runtime_resolver.h>
 
 namespace yams::cli {
@@ -314,47 +316,12 @@ private:
     fs::path getConfigPath() const { return yams::config::get_config_path(configPath_); }
 
     static std::vector<std::string> parseStringList(const std::string& raw) {
+        const auto paths = yams::config::parse_path_list(raw);
         std::vector<std::string> items;
-        std::string s = raw;
-        auto trim_inplace = [](std::string& str) {
-            while (!str.empty() && std::isspace(static_cast<unsigned char>(str.front())))
-                str.erase(str.begin());
-            while (!str.empty() && std::isspace(static_cast<unsigned char>(str.back())))
-                str.pop_back();
-        };
-
-        trim_inplace(s);
-        if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
-            s = s.substr(1, s.size() - 2);
+        items.reserve(paths.size());
+        for (const auto& p : paths) {
+            items.push_back(p.string());
         }
-
-        std::string current;
-        bool inQuote = false;
-        char quoteChar = '\0';
-        for (char ch : s) {
-            if ((ch == '"' || ch == '\'') && (!inQuote || ch == quoteChar)) {
-                inQuote = !inQuote;
-                quoteChar = inQuote ? ch : '\0';
-                continue;
-            }
-            if (ch == ',' && !inQuote) {
-                trim_inplace(current);
-                if (!current.empty()) {
-                    items.push_back(current);
-                }
-                current.clear();
-                continue;
-            }
-            current.push_back(ch);
-        }
-        trim_inplace(current);
-        if (!current.empty()) {
-            items.push_back(current);
-        }
-
-        items.erase(std::remove_if(items.begin(), items.end(),
-                                   [](const std::string& v) { return v.empty(); }),
-                    items.end());
         return items;
     }
 
@@ -450,14 +417,7 @@ private:
                             "tuning.profile must be one of: efficient|balanced|aggressive"};
                     }
                 } else {
-                    auto is_number = [&](const std::string& s) {
-                        if (s.empty())
-                            return false;
-                        char* end = nullptr;
-                        std::strtod(s.c_str(), &end);
-                        return end && *end == '\0';
-                    };
-                    if (!is_number(value_)) {
+                    if (!yams::config::detail::parseDouble(value_).has_value()) {
                         return Error{ErrorCode::InvalidArgument, "tuning value must be numeric"};
                     }
                 }
@@ -588,8 +548,8 @@ private:
                 return std::nullopt;
             }
             int v = 0;
-            const char* begin = s.data();
-            const char* end = begin + s.size();
+            const char* const begin = std::to_address(s.begin());
+            const char* const end = std::to_address(s.end());
             auto [ptr, ec] = std::from_chars(begin, end, v);
             if (ec != std::errc{} || ptr != end) {
                 return std::nullopt;
@@ -1066,11 +1026,8 @@ private:
     Result<void> executePathTreeEnable() {
         auto mode = normalizePathTreeMode(pathTreeMode_, "preferred");
 
-        auto result = writeConfigValue("search.path_tree.enable", "true");
-        if (!result)
-            return result;
-
-        result = writeConfigValue("search.path_tree.mode", mode);
+        auto result = setMultipleConfigs(
+            {{"search.path_tree.enable", "true"}, {"search.path_tree.mode", mode}});
         if (!result)
             return result;
 
@@ -1500,79 +1457,40 @@ private:
                 storageEngine_ = normalized;
             }
 
-            if (!storageEngine_.empty()) {
-                auto r = writeConfigValue("storage.engine", storageEngine_);
-                if (!r)
-                    return r;
+            if (!s3R2ApiTokenKeychain_.empty() && !s3R2ApiToken_.empty()) {
+                return Error{ErrorCode::InvalidArgument,
+                             "Specify only one of --s3-r2-api-token and "
+                             "--s3-r2-api-token-keychain"};
             }
-            if (!s3Url_.empty()) {
-                auto r = writeConfigValue("storage.s3.url", s3Url_);
-                if (!r)
-                    return r;
-            }
-            if (!s3Region_.empty()) {
-                auto r = writeConfigValue("storage.s3.region", s3Region_);
-                if (!r)
-                    return r;
-            }
-            if (!s3Endpoint_.empty()) {
-                auto r = writeConfigValue("storage.s3.endpoint", s3Endpoint_);
-                if (!r)
-                    return r;
-            }
-            if (!s3AccessKey_.empty()) {
-                auto r = writeConfigValue("storage.s3.access_key", s3AccessKey_);
-                if (!r)
-                    return r;
-            }
-            if (!s3SecretKey_.empty()) {
-                auto r = writeConfigValue("storage.s3.secret_key", s3SecretKey_);
-                if (!r)
-                    return r;
-            }
-            if (!s3SessionToken_.empty()) {
-                auto r = writeConfigValue("storage.s3.session_token", s3SessionToken_);
-                if (!r)
-                    return r;
-            }
-            if (s3UsePathStyle_) {
-                auto r = writeConfigValue("storage.s3.use_path_style", "true");
-                if (!r)
-                    return r;
-            }
-            if (!s3FallbackPolicy_.empty()) {
-                auto r = writeConfigValue("storage.s3.fallback_policy", s3FallbackPolicy_);
-                if (!r)
-                    return r;
-            }
-            if (!s3FallbackLocalDataDir_.empty()) {
-                auto r =
-                    writeConfigValue("storage.s3.fallback_local_data_dir", s3FallbackLocalDataDir_);
-                if (!r)
-                    return r;
-            }
-            if (clearS3FallbackLocalDataDir_) {
-                auto r = writeConfigValue("storage.s3.fallback_local_data_dir", "");
-                if (!r)
-                    return r;
-            }
-            if (!s3R2AuthMode_.empty()) {
-                auto r = writeConfigValue("storage.s3.r2.auth_mode", s3R2AuthMode_);
-                if (!r)
-                    return r;
-            }
-            if (!s3R2ApiToken_.empty()) {
-                auto r = writeConfigValue("storage.s3.r2.api_token", s3R2ApiToken_);
-                if (!r)
-                    return r;
-            }
-            if (!s3R2ApiTokenKeychain_.empty()) {
-                if (!s3R2ApiToken_.empty()) {
-                    return Error{ErrorCode::InvalidArgument,
-                                 "Specify only one of --s3-r2-api-token and "
-                                 "--s3-r2-api-token-keychain"};
-                }
 
+            std::vector<std::pair<std::string, std::string>> updates;
+            updates.reserve(16);
+            auto queueIfNonEmpty = [&](std::string key, const std::string& val) {
+                if (!val.empty()) {
+                    updates.emplace_back(std::move(key), val);
+                }
+            };
+
+            queueIfNonEmpty("storage.engine", storageEngine_);
+            queueIfNonEmpty("storage.s3.url", s3Url_);
+            queueIfNonEmpty("storage.s3.region", s3Region_);
+            queueIfNonEmpty("storage.s3.endpoint", s3Endpoint_);
+            queueIfNonEmpty("storage.s3.access_key", s3AccessKey_);
+            queueIfNonEmpty("storage.s3.secret_key", s3SecretKey_);
+            queueIfNonEmpty("storage.s3.session_token", s3SessionToken_);
+            if (s3UsePathStyle_) {
+                updates.emplace_back("storage.s3.use_path_style", "true");
+            }
+            queueIfNonEmpty("storage.s3.fallback_policy", s3FallbackPolicy_);
+            if (clearS3FallbackLocalDataDir_) {
+                updates.emplace_back("storage.s3.fallback_local_data_dir", "");
+            } else {
+                queueIfNonEmpty("storage.s3.fallback_local_data_dir", s3FallbackLocalDataDir_);
+            }
+            queueIfNonEmpty("storage.s3.r2.auth_mode", s3R2AuthMode_);
+            queueIfNonEmpty("storage.s3.r2.api_token", s3R2ApiToken_);
+
+            if (!s3R2ApiTokenKeychain_.empty()) {
                 std::string accountId = s3R2AccountId_;
                 if (accountId.empty()) {
                     accountId = getValue("storage.s3.r2.account_id", "");
@@ -1593,31 +1511,18 @@ private:
                                  "Failed to store R2 API token in keychain: " +
                                      storeToken.error().message};
                 }
+                updates.emplace_back("storage.s3.r2.api_token", "");
+            }
 
-                auto clearPlainToken = writeConfigValue("storage.s3.r2.api_token", "");
-                if (!clearPlainToken) {
-                    return clearPlainToken;
-                }
-            }
-            if (!s3R2AccountId_.empty()) {
-                auto r = writeConfigValue("storage.s3.r2.account_id", s3R2AccountId_);
-                if (!r)
-                    return r;
-            }
-            if (!s3R2ParentAccessKeyId_.empty()) {
-                auto r =
-                    writeConfigValue("storage.s3.r2.parent_access_key_id", s3R2ParentAccessKeyId_);
-                if (!r)
-                    return r;
-            }
-            if (!s3R2Permission_.empty()) {
-                auto r = writeConfigValue("storage.s3.r2.permission", s3R2Permission_);
-                if (!r)
-                    return r;
-            }
+            queueIfNonEmpty("storage.s3.r2.account_id", s3R2AccountId_);
+            queueIfNonEmpty("storage.s3.r2.parent_access_key_id", s3R2ParentAccessKeyId_);
+            queueIfNonEmpty("storage.s3.r2.permission", s3R2Permission_);
             if (s3R2TtlSeconds_ > 0) {
-                auto r =
-                    writeConfigValue("storage.s3.r2.ttl_seconds", std::to_string(s3R2TtlSeconds_));
+                updates.emplace_back("storage.s3.r2.ttl_seconds", std::to_string(s3R2TtlSeconds_));
+            }
+
+            if (!updates.empty()) {
+                auto r = setMultipleConfigs(updates);
                 if (!r)
                     return r;
             }
