@@ -911,6 +911,24 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_daemon_metrics_status', daemon_metrics_status_bench)
+
+  repair_governed_scan_bench = executable('repair_governed_scan_bench',
+    files('repair_governed_scan_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_daemon'),
+      dependency('yams_storage_engine'),
+      dependency('yams_metadata'),
+      dependency('yams_api'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_repair_governed_scan', repair_governed_scan_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif
