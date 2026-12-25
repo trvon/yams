@@ -397,6 +397,8 @@ if cpp.get_id() == 'clang'
   add_project_arguments(cpp.get_supported_arguments(
     '-Werror=dangling', '-Werror=return-stack-address', '-Wthread-safety', '-Werror=thread-safety',
   ), language: 'cpp')
+  # libc++ before 21 (Xcode 16) leaves std::mutex unannotated without this.
+  add_project_arguments('-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS', language: 'cpp')
 endif
 
 if host_machine.system() == 'darwin' and cpp.get_id() == 'clang'
