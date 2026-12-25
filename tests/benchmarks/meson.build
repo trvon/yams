@@ -453,6 +453,34 @@ mcp_stream_dispatch_bench = executable('mcp_stream_dispatch_bench',
 
 alias_target('bench_mcp_stream_dispatch', mcp_stream_dispatch_bench)
 
+ipc_proto_serializer_bench = executable('ipc_proto_serializer_bench',
+  files('ipc_proto_serializer_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_daemon'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_ipc_proto_serializer', ipc_proto_serializer_bench)
+
+topology_codec_bench = executable('topology_codec_bench',
+  files('topology_codec_bench.cpp'),
+  include_directories: incs,
+  dependencies: [
+    dependency('yams_topology'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  build_rpath: ':'.join(_test_rpaths),
+  install: false,
+)
+
+alias_target('bench_topology_codec', topology_codec_bench)
+
 sqlite_runtime_bench = executable('sqlite_runtime_bench',
   files('sqlite_runtime_bench.cpp'),
   include_directories: incs,

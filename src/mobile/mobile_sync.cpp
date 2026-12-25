@@ -526,40 +526,7 @@ bool isTextLikeForFts(std::string_view mimeType, std::span<const std::byte> byte
 }
 
 std::string base64Encode(std::span<const std::byte> bytes) {
-    static constexpr char kAlphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((bytes.size() + 2U) / 3U) * 4U);
-    std::size_t i = 0;
-    while (i + 3U <= bytes.size()) {
-        const std::uint32_t triple =
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i])) << 16U) |
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i + 1U])) << 8U) |
-            static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i + 2U]));
-        out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 6U) & 0x3FU]);
-        out.push_back(kAlphabet[triple & 0x3FU]);
-        i += 3U;
-    }
-    const std::size_t rem = bytes.size() - i;
-    if (rem == 1U) {
-        const std::uint32_t triple =
-            static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i])) << 16U;
-        out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
-        out.push_back('=');
-        out.push_back('=');
-    } else if (rem == 2U) {
-        const std::uint32_t triple =
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i])) << 16U) |
-            (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[i + 1U])) << 8U);
-        out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
-        out.push_back(kAlphabet[(triple >> 6U) & 0x3FU]);
-        out.push_back('=');
-    }
-    return out;
+    return yams::crypto::base64Encode(bytes);
 }
 
 Result<PeerRecord> resolveLanQueryPeer(const PersistedSyncState& state,
