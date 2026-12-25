@@ -574,19 +574,11 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     // Hydrate persisted peer Ed25519 public keys from p2p_peers BEFORE local op-store recovery
     // (syncFully -> sweep) so records authored by first-contact or enrolled peers verify cleanly
     // across daemon restarts instead of being quarantined.
-    if (auto preRegistry = p2p::PeerRegistry::open(dataDir / "yams.db", policy.maxPeers)) {
-        if (auto peers = preRegistry.value()->listPeers()) {
-            for (const auto& peer : peers.value()) {
-                if (!peer.publicKeyPem.empty()) {
-                    if (auto enrolled = memorySync_->enrollRuntimePeer(
-                            peer.nodeId, peer.publicKeyPem, memory_sync::SyncRole::Writer);
-                        !enrolled) {
-                        spdlog::warn("[ServiceManager] failed to hydrate P2P writer key for {}: {}",
-                                     peer.nodeId, enrolled.error().message);
-                    }
-                }
-            }
-        }
+    if (auto restored =
+            p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *memorySync_);
+        !restored) {
+        spdlog::warn("[ServiceManager] could not restore P2P peer keys: {}",
+                     restored.error().message);
     }
     auto synchronized = memorySync_->syncFully();
     if (!synchronized) {

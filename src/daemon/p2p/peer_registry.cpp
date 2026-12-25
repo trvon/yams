@@ -2,6 +2,7 @@
 // Copyright 2026 YAMS Contributors
 
 // pi-lens-ignore: fatal error
+#include <yams/daemon/p2p/p2p_transport.h>
 #include <yams/daemon/p2p/peer_registry.h>
 
 // pi-lens-ignore: fatal error
@@ -408,6 +409,14 @@ Result<void> PeerRegistry::updatePeerPublicKey(std::string_view nodeId,
     if (nodeId.empty() || publicKeyPem.empty()) {
         return Error{ErrorCode::InvalidArgument, "peer public key update requires node id and key"};
     }
+    auto pin = computeSpkiPinFromPublicKeyPem(publicKeyPem);
+    if (!pin) {
+        return pin.error();
+    }
+    auto normalized = normalizePeerSpkiPin(pin.value());
+    if (!normalized) {
+        return normalized.error();
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     auto existing = findPinLocked(nodeId);
     if (!existing) {
@@ -416,11 +425,12 @@ Result<void> PeerRegistry::updatePeerPublicKey(std::string_view nodeId,
     if (!existing.value()) {
         return Error{ErrorCode::NotFound, "p2p peer is not pinned"};
     }
-    auto prepared = database_->prepare(R"sql(
-UPDATE p2p_peers
-SET public_key_pem = ?
-WHERE node_id = ?
-)sql");
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+    if (*existing.value() != normalized.value()) {
+        return Error{ErrorCode::Unauthorized, "P2P peer public key does not match its pin"};
+    }
+    auto prepared = database_->prepare(
+        "UPDATE p2p_peers SET public_key_pem = ?1 WHERE node_id = ?2 AND public_key_pem <> ?1");
     if (!prepared) {
         return prepared.error();
     }

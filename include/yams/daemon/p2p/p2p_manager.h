@@ -118,6 +118,12 @@ struct P2pOutboundStats {
     std::uint64_t lastFailureUnixMs{0};
 };
 
+/// Trust persisted writer keys of already pinned peers after verifying each key matches its
+/// pinned SPKI hash. Call before the first sync scan so records do not get quarantined.
+Result<std::size_t> restorePeerWriterKeys(const std::filesystem::path& databasePath,
+                                          std::size_t maxPeers,
+                                          memory_sync::MemorySyncService& service);
+
 class P2pManager {
 public:
     static Result<std::unique_ptr<P2pManager>> create(P2pManagerOptions options,
