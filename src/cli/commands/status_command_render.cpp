@@ -170,9 +170,7 @@ void renderDaemonStatusJson(const yams::daemon::StatusResponse& s,
         nlohmann::json gov = nlohmann::json::object();
         gov["rssBytes"] = s.governorRssBytes;
         gov["budgetBytes"] = s.governorBudgetBytes;
-        const char* levelNames[] = {"normal", "warning", "critical", "emergency"};
-        uint8_t lvl = std::min(s.governorPressureLevel, static_cast<uint8_t>(3));
-        gov["pressureLevel"] = levelNames[lvl];
+        gov["pressureLevel"] = std::string(governorPressureLabel(s.governorPressureLevel, false));
         gov["pressureLevelNum"] = s.governorPressureLevel;
         gov["headroomPct"] = s.governorHeadroomPct;
         j["governor"] = std::move(gov);
@@ -387,7 +385,7 @@ void renderDaemonStatusJson(const yams::daemon::StatusResponse& s,
             stages["backpressure_rejects"] = getCount("post_ingest_backpressure_rejects");
         }
         // Entity extraction metrics (external plugins like Ghidra)
-        stages["entity_inflight"] = getCount("entity_inflight");
+        stages["entity_inflight"] = getCount(yams::daemon::metrics::kEntityInflight.data());
         stages["entity_limit"] = getCount("post_entity_limit");
         stages["entity_queued"] = getCount("entity_queued");
         stages["entity_consumed"] = getCount("entity_consumed");
@@ -403,22 +401,9 @@ void renderDaemonStatusJson(const yams::daemon::StatusResponse& s,
 void renderDaemonStatusText(const yams::daemon::StatusResponse& s,
                             const SyncStatusSummary& syncSummary, std::string_view reportedDataDir,
                             bool verbose, std::ostream& out) {
-    auto getCount = [&](const char* key) -> uint64_t {
-        auto it = s.requestCounts.find(key);
-        return it != s.requestCounts.end() ? it->second : 0ULL;
-    };
-    const auto snapshotAgeMs = getCount("status_snapshot_age_ms");
-    const auto snapshotStale = getCount("status_snapshot_stale") != 0;
-    const auto detailAgeMs = getCount("status_detail_age_ms");
-    const auto detailStale = getCount("status_detail_stale") != 0;
-    const auto detailAvailable = getCount("status_detail_available") != 0;
+    auto getCount = [&](std::string_view key) -> uint64_t { return requestCountOrZero(s, key); };
     const auto searchMetrics = effectiveSearchMetrics(s);
     std::string waitingSummary;
-    (void)snapshotAgeMs;
-    (void)snapshotStale;
-    (void)detailAgeMs;
-    (void)detailStale;
-    (void)detailAvailable;
     using namespace yams::cli::ui;
     out << title_banner("DAEMON STATUS") << "\n\n";
 
@@ -587,15 +572,16 @@ void renderDaemonStatusText(const yams::daemon::StatusResponse& s,
     if (s.governorBudgetBytes > 0) {
         out << "\n" << section_header("Resource Governor") << "\n\n";
         std::vector<Row> governor;
-        const char* levelNames[] = {"Normal", "Warning", "Critical", "Emergency"};
-        uint8_t lvl = std::min(s.governorPressureLevel, static_cast<uint8_t>(3));
+        const uint8_t lvl = std::min(s.governorPressureLevel, static_cast<uint8_t>(3));
         double memFrac =
             static_cast<double>(s.governorRssBytes) / static_cast<double>(s.governorBudgetBytes);
         uint64_t memMb = s.governorRssBytes / (1024ULL * 1024);
         uint64_t budgetMb = s.governorBudgetBytes / (1024ULL * 1024);
         std::string memBar = progress_with_stats(memFrac, 10, {{memMb, budgetMb}}, "MB");
         std::string indicator = (lvl == 0) ? " ✓" : (lvl == 1) ? " ⚠" : " ✗";
-        governor.push_back({"Memory", memBar + indicator + " " + levelNames[lvl], ""});
+        governor.push_back(
+            {"Memory", memBar + indicator + " " + std::string(governorPressureLabel(lvl, true)),
+             ""});
         governor.push_back({"Headroom", std::to_string(s.governorHeadroomPct) + "%", ""});
         if (s.onnxTotalSlots > 0) {
             double onnxFrac =

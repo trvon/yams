@@ -81,10 +81,7 @@ public:
     // cannot alter a not-yet-read knob midway through daemon startup.
     static void refreshCompatibilityEnvironmentSnapshot() {
 #ifndef YAMS_TESTING
-        auto current = yams::config::snapshot_environment_prefix("YAMS_");
-        std::lock_guard lock(compatibilityEnvironmentSnapshotMutex());
-        compatibilityEnvironmentSnapshot() = std::move(current);
-        compatibilityEnvironmentSnapshotInitialized() = true;
+        refreshCompatibilityEnvironmentSnapshotImpl();
 #endif
     }
 
@@ -245,35 +242,18 @@ private:
 
     static void ignoreInvalidEnvParseFailure() noexcept;
 
-    static std::mutex& compatibilityEnvironmentSnapshotMutex();
+    static void refreshCompatibilityEnvironmentSnapshotImpl();
 
-    static std::map<std::string, std::string>& compatibilityEnvironmentSnapshot();
-
-    static bool& compatibilityEnvironmentSnapshotInitialized();
+    static const char* compatibilityEnvironmentProduction(const char* name);
 
     static const char* compatibilityEnvironment(const char* name) {
-        thread_local std::optional<std::string> copiedValue;
 #ifdef YAMS_TESTING
+        thread_local std::optional<std::string> copiedValue;
         copiedValue = yams::config::getenv_optional(name);
-#else
-        std::unique_lock lock(compatibilityEnvironmentSnapshotMutex());
-        if (!compatibilityEnvironmentSnapshotInitialized()) {
-            // Keep one lock order: environment boundary first, compatibility snapshot second.
-            // refreshCompatibilityEnvironmentSnapshot() uses the same order.
-            lock.unlock();
-            auto current = yams::config::snapshot_environment_prefix("YAMS_");
-            lock.lock();
-            if (!compatibilityEnvironmentSnapshotInitialized()) {
-                compatibilityEnvironmentSnapshot() = std::move(current);
-                compatibilityEnvironmentSnapshotInitialized() = true;
-            }
-        }
-        const auto value = compatibilityEnvironmentSnapshot().find(name);
-        copiedValue = value == compatibilityEnvironmentSnapshot().end()
-                          ? std::nullopt
-                          : std::optional<std::string>{value->second};
-#endif
         return copiedValue ? copiedValue->c_str() : nullptr;
+#else
+        return compatibilityEnvironmentProduction(name);
+#endif
     }
 
     static std::optional<bool> parseExplicitBoolEnvNow(const char* name);

@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <yams/common/fs_utils.h>
+#include <yams/config/config_helpers.h>
 #include <yams/config/config_migration.h>
 #include <yams/config/detail/config_parse_utils.h>
 
@@ -118,11 +119,16 @@ Result<ConfigVersion> ConfigMigrator::getConfigVersion(const fs::path& configPat
     const auto& config = configResult.value();
 
     // Look for version section
-    if (config.find("version") != config.end()) {
-        const auto& version = config.at("version");
-        if (version.find("config_version") != version.end()) {
+    if (const auto secIt = config.find("version"); secIt != config.end()) {
+        const auto& version = secIt->second;
+        if (const auto verIt = version.find("config_version"); verIt != version.end()) {
+            const auto parsed = detail::parseSignedIntegral<int>(verIt->second);
+            if (!parsed || *parsed < 1) {
+                return Error{ErrorCode::InvalidData,
+                             "Invalid config_version value: " + verIt->second};
+            }
             ConfigVersion v;
-            v.major = std::stoi(version.at("config_version"));
+            v.major = *parsed;
             return v;
         }
     }
@@ -827,102 +833,96 @@ ConfigMigrator::parseTomlConfig(const fs::path& path) {
 Result<void> ConfigMigrator::writeTomlConfig(
     const fs::path& path, const std::map<std::string, std::map<std::string, std::string>>& config,
     const ConfigVersion& version) {
-    std::ofstream file(path);
-    if (!file) {
-        return Error{ErrorCode::WriteError, "Cannot write to config file: " + path.string()};
-    }
+    std::ostringstream out;
 
     // Write header
-    file << "# YAMS v" << version.toString() << " Configuration\n";
-    file << "# Generated on: ";
-    auto now = std::chrono::system_clock::now();
-    auto time_t = std::chrono::system_clock::to_time_t(now);
-    file << formatLocalTime(time_t, "%Y-%m-%d %H:%M:%S") << "\n\n";
+    out << "# YAMS v" << version.toString() << " Configuration\n";
+    out << "# Generated on: ";
+    const auto now = std::chrono::system_clock::now();
+    const auto time_t = std::chrono::system_clock::to_time_t(now);
+    out << formatLocalTime(time_t, "%Y-%m-%d %H:%M:%S") << "\n\n";
+
+    auto writeSection = [&](const std::string& section,
+                            const std::map<std::string, std::string>& kv) {
+        out << "[" << section << "]\n";
+        for (const auto& [key, value] : kv) {
+            if (value.empty()) {
+                out << "# " << key << " = \"\"\n";
+            } else if (value[0] == '[' || value == "true" || value == "false" ||
+                       detail::parseSignedIntegral<std::int64_t>(value).has_value() ||
+                       detail::parseDouble(value).has_value()) {
+                out << key << " = " << value << "\n";
+            } else {
+                out << key << " = \"" << value << "\"\n";
+            }
+        }
+        out << "\n";
+    };
 
     // Write sections in a logical order
-    std::vector<std::string> sectionOrder = {"version",
-                                             "core",
-                                             "auth",
-                                             "performance",
-                                             "storage",
-                                             "storage.s3",
-                                             "chunking",
-                                             "compression",
-                                             "wal",
-                                             "vector_database",
-                                             "embeddings",
-                                             "embeddings.selection",
-                                             "embeddings.cache",
-                                             "vector_index",
-                                             "search",
-                                             "search.path_tree",
-                                             "search.hybrid",
-                                             "search.topology",
-                                             "indexing",
-                                             "knowledge_graph",
-                                             "file_detection",
-                                             "downloader",
-                                             "downloader.tls",
-                                             "downloader.proxy",
-                                             "mcp_server",
-                                             "daemon",
-                                             "daemon.instrumentation",
-                                             "daemon.models",
-                                             "daemon.resource_pool",
-                                             "daemon.graph_prune",
-                                             "cli.streaming",
-                                             "cli.pool",
-                                             "experimental",
-                                             "classification",
-                                             "repair",
-                                             "migrations"};
+    const std::vector<std::string> sectionOrder = {"version",
+                                                   "core",
+                                                   "auth",
+                                                   "performance",
+                                                   "storage",
+                                                   "storage.s3",
+                                                   "chunking",
+                                                   "compression",
+                                                   "wal",
+                                                   "vector_database",
+                                                   "embeddings",
+                                                   "embeddings.selection",
+                                                   "embeddings.cache",
+                                                   "vector_index",
+                                                   "search",
+                                                   "search.path_tree",
+                                                   "search.hybrid",
+                                                   "search.topology",
+                                                   "indexing",
+                                                   "knowledge_graph",
+                                                   "file_detection",
+                                                   "downloader",
+                                                   "downloader.tls",
+                                                   "downloader.proxy",
+                                                   "mcp_server",
+                                                   "daemon",
+                                                   "daemon.instrumentation",
+                                                   "daemon.models",
+                                                   "daemon.resource_pool",
+                                                   "daemon.graph_prune",
+                                                   "cli.streaming",
+                                                   "cli.pool",
+                                                   "experimental",
+                                                   "classification",
+                                                   "repair",
+                                                   "migrations"};
 
     std::set<std::string> written;
-
     for (const auto& section : sectionOrder) {
-        if (config.find(section) != config.end()) {
-            file << "[" << section << "]\n";
-
-            for (const auto& [key, value] : config.at(section)) {
-                // Handle special formatting for certain values
-                if (value.empty()) {
-                    file << "# " << key << " = \"\"\n";
-                } else if (value[0] == '[' || value == "true" || value == "false" ||
-                           std::ranges::all_of(value, ::isdigit) ||
-                           (value.find('.') != std::string::npos &&
-                            std::ranges::all_of(value,
-                                                [](char c) { return ::isdigit(c) || c == '.'; }))) {
-                    // Array, boolean or numeric value
-                    file << key << " = " << value << "\n";
-                } else {
-                    // String value
-                    file << key << " = \"" << value << "\"\n";
-                }
-            }
-            file << "\n";
+        if (const auto it = config.find(section); it != config.end()) {
+            writeSection(section, it->second);
             written.insert(section);
         }
     }
 
     // Append any remaining sections not covered by the canonical order (e.g., cli.*)
     for (const auto& [section, kv] : config) {
-        if (written.find(section) != written.end())
+        if (written.contains(section)) {
             continue;
-        file << "[" << section << "]\n";
-        for (const auto& [key, value] : kv) {
-            if (value.empty()) {
-                file << "# " << key << " = \"\"\n";
-            } else if (value[0] == '[' || value == "true" || value == "false" ||
-                       std::ranges::all_of(value, ::isdigit) ||
-                       (value.find('.') != std::string::npos &&
-                        std::all_of(value.begin(), value.end(),
-                                    [](char c) { return ::isdigit(c) || c == '.'; }))) {
-                file << key << " = " << value << "\n";
-            } else {
-                file << key << " = \"" << value << "\"\n";
-            }
         }
-        file << "\n";
+        writeSection(section, kv);
+    }
+
+    const std::string rendered = out.str();
+    yams::common::AtomicWriteOptions opts;
+    opts.restrictiveMode = true;
+    opts.preservePermissions = true;
+    opts.fsyncFile = true;
+    auto writeRes = yams::common::atomicWriteFile(path, std::string_view(rendered), opts);
+    invalidate_toml_cache(path);
+    if (!writeRes) {
+        return Error{ErrorCode::WriteError, "Cannot write to config file: " + path.string() + " (" +
+                                                writeRes.error().message + ")"};
     }
 
     return Result<void>();
@@ -1034,15 +1034,8 @@ ConfigMigrator::validateLatestConfigReport(const fs::path& configPath) {
 
     // Validate strict integer ranges (no trailing garbage).
     auto validateRange = [](std::string_view raw, int min, int max) -> bool {
-        raw = detail::trimView(raw);
-        if (raw.empty()) {
-            return false;
-        }
-        int v = 0;
-        const char* begin = raw.data();
-        const char* end = begin + raw.size();
-        auto [ptr, ec] = std::from_chars(begin, end, v);
-        return ec == std::errc{} && ptr == end && v >= min && v <= max;
+        const auto parsed = detail::parseSignedIntegral<int>(raw);
+        return parsed.has_value() && *parsed >= min && *parsed <= max;
     };
 
     // Check compression settings

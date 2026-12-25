@@ -4,6 +4,7 @@
 // PBI-096: Unified content extractor adapter implementation
 
 #include <yams/daemon/resource/external_plugin_host.h>
+#include <yams/crypto/encoding.h>
 #include <yams/daemon/resource/plugin_content_extractor_adapter.h>
 
 #include <nlohmann/json.hpp>
@@ -202,29 +203,7 @@ PluginContentExtractorAdapter::extractExternalTextAndMetadata(const std::vector<
     std::lock_guard<std::mutex> lock(externalMutex_);
 
     try {
-        // Encode bytes as base64 for JSON transport
-        // Use a simple base64 encoding
-        static constexpr char base64_chars[] =
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-        std::string base64;
-        base64.reserve(((bytes.size() + 2) / 3) * 4);
-
-        const uint8_t* data = reinterpret_cast<const uint8_t*>(bytes.data());
-        size_t len = bytes.size();
-
-        for (size_t i = 0; i < len; i += 3) {
-            uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-            if (i + 1 < len)
-                n |= static_cast<uint32_t>(data[i + 1]) << 8;
-            if (i + 2 < len)
-                n |= static_cast<uint32_t>(data[i + 2]);
-
-            base64 += base64_chars[(n >> 18) & 0x3F];
-            base64 += base64_chars[(n >> 12) & 0x3F];
-            base64 += (i + 1 < len) ? base64_chars[(n >> 6) & 0x3F] : '=';
-            base64 += (i + 2 < len) ? base64_chars[n & 0x3F] : '=';
-        }
+        const std::string base64 = yams::crypto::base64Encode(bytes);
 
         // Build RPC params
         json params = {{"source", {{"type", "bytes"}, {"data", base64}}},

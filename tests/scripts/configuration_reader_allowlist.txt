@@ -4,6 +4,7 @@ src/cli/commands/doctor/doctor_context.cpp:parseToml
 src/cli/commands/init_command.cpp:escapeTomlString
 src/config/config_helpers.cpp:findFlatTomlComment
 src/config/config_helpers.cpp:parse_simple_toml
+src/config/config_helpers.cpp:parse_simple_toml_cached
 src/config/config_migration.cpp:parseTomlConfig
 src/config/config_migration.cpp:writeTomlConfig
 src/config/config_resolver_policies.cpp:parseTomlFloat

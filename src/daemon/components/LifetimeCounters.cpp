@@ -103,6 +103,22 @@ void LifetimeCounters::observe(LifetimeCounter counter, std::uint64_t current) {
     lastSeen_[i] = current;
 }
 
+LifetimeCounters::LifetimeReadout LifetimeCounters::observeBatch(const LifetimeTotals& currents,
+                                                                 std::uint8_t presentMask) {
+    std::lock_guard lock(mutex_);
+    for (std::size_t i = 0; i < kLifetimeCounterCount; ++i) {
+        if ((presentMask & static_cast<std::uint8_t>(1U << i)) == 0) {
+            continue;
+        }
+        const auto current = currents[i];
+        const auto growth = current >= lastSeen_[i] ? current - lastSeen_[i] : current;
+        totals_[i] = addSaturating(totals_[i], growth);
+        sinceStart_[i] = addSaturating(sinceStart_[i], growth);
+        lastSeen_[i] = current;
+    }
+    return LifetimeReadout{sinceStart_, totals_, !path_.empty()};
+}
+
 LifetimeTotals LifetimeCounters::totals() const {
     std::lock_guard lock(mutex_);
     return totals_;

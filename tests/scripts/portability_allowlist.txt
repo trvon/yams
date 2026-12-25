@@ -16,7 +16,7 @@ include/yams/compat/unistd.h:15:portability/env-read # reviewed raw environment 
 include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
-include/yams/mcp/tool_registry.h:32:portability/env-read # reviewed raw environment read
+include/yams/mcp/tool_registry.h:33:portability/env-read # reviewed raw environment read
 include/yams/metadata/connection_pool.h:330:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
@@ -64,7 +64,6 @@ src/cli/commands/search_command.cpp:1094:portability/env-read # reviewed raw env
 src/cli/commands/search_command.cpp:1102:portability/env-read # reviewed raw environment read
 src/cli/commands/update_command.cpp:567:portability/env-read # reviewed raw environment read
 src/daemon/components/DaemonMetrics.cpp:229:portability/env-read # reviewed raw environment read
-src/daemon/components/DaemonMetrics.cpp:2293:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1374:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1377:portability/env-read # reviewed raw environment read
 src/metadata/connection_pool.cpp:924:portability/jthread # feature-test guarded std::jthread
@@ -287,7 +286,7 @@ tests/unit/vector/vector_smoke_catch2_test.cpp:40:portability/env-read # reviewe
 tests/unit/vector/vector_sync_adapter_catch2_test.cpp:34:portability/env-read # reviewed raw environment read
 tests/unit/vector/vector_sync_adapter_catch2_test.cpp:40:portability/env-read # reviewed raw environment read
 tools/fuzzing/fuzz_plugin_abi_mount.cpp:18:portability/env-read # reviewed raw environment read
-tools/yams-cli/main.cpp:90:portability/env-read # reviewed raw environment read
+tools/yams-cli/main.cpp:71:portability/env-read # reviewed raw environment read
 plugins/onnx/onnx_colbert_session.cpp:61:portability/env-read # reviewed raw environment read
 plugins/onnx/onnx_colbert_session.cpp:62:portability/env-read # reviewed raw environment read
 plugins/onnx/onnx_colbert_session.cpp:79:portability/env-read # reviewed raw environment read

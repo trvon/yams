@@ -1,9 +1,11 @@
 #pragma once
 
+#include <yams/core/cpp23_features.hpp>
 #include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/LifetimeCounters.h>
 #include <yams/daemon/components/polling_completion.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -231,6 +233,8 @@ struct MetricsSnapshot {
     std::uint64_t casDedupSavedBytes{0};    // bytes avoided via dedup (duplicate chunks)
     std::uint64_t casCompressSavedBytes{0}; // bytes saved via compression (global monitor)
     std::uint64_t metadataPhysicalBytes{0}; // yams.db + WAL/SHM + refs.db
+    std::uint64_t metadataWalBytes{0};      // yams.db-wal size (cached; zero-syscall on status)
+    std::uint64_t vectorWalBytes{0};        // vectors.db-wal size (cached; zero-syscall on status)
     // No disk scan has finished yet, so the physical sizes are unknown rather than zero.
     bool physicalScanPending{false};
     // Totals across daemon restarts; unset until the saved totals are loaded.
@@ -502,6 +506,52 @@ public:
     // Optional: force refresh cache now (used by periodic ticker)
     void refresh();
 
+    struct SnapshotFreshness {
+        std::uint64_t snapshotAgeMs{0};
+        bool snapshotStale{false};
+        std::uint64_t detailAgeMs{0};
+        bool detailStale{true};
+        bool detailAvailable{false};
+        [[nodiscard]] bool needsSyncRefresh(bool detailedRequest) const {
+            return snapshotStale || (detailedRequest && detailStale);
+        }
+    };
+
+    /// Live atomic counter overlay evaluated on status reads without deep-copying MetricsSnapshot.
+    struct LiveCounterOverlay {
+        bool populated{false};
+        std::uint64_t documentsTotal{0};
+        std::uint64_t documentsIndexed{0};
+        std::uint64_t documentsContentExtracted{0};
+        std::uint64_t documentsEmbedded{0};
+        double vectorRowsPerEmbeddedDoc{0.0};
+        std::size_t postIngestQueued{0};
+        std::size_t postIngestInflight{0};
+        std::uint32_t searchActive{0};
+        std::uint32_t searchQueued{0};
+        std::uint64_t searchExecuted{0};
+        std::uint64_t requestsProcessed{0};
+        std::size_t postIngestProcessed{0};
+        std::size_t postIngestFailed{0};
+        std::uint64_t repairBatchesAttempted{0};
+        std::uint64_t repairEmbeddingsGenerated{0};
+        std::uint64_t casDedupSavedBytes{0};
+        std::optional<LifetimeTotals> lifetimeTotals;
+        std::uint64_t lifetimeSeq{0};
+    };
+
+    /// Zero-copy view of the published snapshot paired with freshly computed staleness and live
+    /// atomic counters. Preferred by RequestDispatcher::handleStatusRequest().
+    struct SnapshotView {
+        std::shared_ptr<const MetricsSnapshot> base;
+        SnapshotFreshness freshness;
+        LiveCounterOverlay live;
+    };
+
+    /// Return a zero-copy view of the cached snapshot plus live atomic overlay without cloning
+    /// MetricsSnapshot's maps or strings.
+    [[nodiscard]] std::optional<SnapshotView> getSnapshotView(bool detailed) const;
+
     // Set SocketServer (called after SocketServer is created, which happens after DaemonMetrics)
     void setSocketServer(const SocketServer* socketServer);
 
@@ -513,17 +563,7 @@ private:
         std::chrono::steady_clock::time_point fastAt{};
         // NOLINT(no-bit-fields): false positive — time_point members are not bit-fields.
         std::chrono::steady_clock::time_point detailedAt{};
-    };
-
-    struct SnapshotFreshness {
-        std::uint64_t snapshotAgeMs{0};
-        bool snapshotStale{false};
-        std::uint64_t detailAgeMs{0};
-        bool detailStale{true};
-        bool detailAvailable{false};
-        [[nodiscard]] bool needsSyncRefresh(bool detailedRequest) const {
-            return snapshotStale || (detailedRequest && detailStale);
-        }
+        std::uint64_t generation{0};
     };
 
     boost::asio::awaitable<void> pollingLoop(); // Background polling loop
@@ -562,6 +602,10 @@ private:
     mutable std::shared_ptr<MetricsSnapshot> cachedDetailedSnapshot_{nullptr};
     mutable std::chrono::steady_clock::time_point lastUpdate_{};
     mutable std::chrono::steady_clock::time_point lastDetailedUpdate_{};
+    // Lock-free published snapshot bundle for zero-contention status reads.
+    mutable yams::features::AtomicSharedPtr<const CachedSnapshotState> publishedBundle_;
+    mutable std::atomic<std::uint64_t> bundleGeneration_{0};
+    std::uint64_t instanceId_{0};
     // Physical storage breakdown (updated separately with TTL, reuses cacheMutex_)
     mutable MetricsSnapshot cached_{}; // Only physical storage breakdown fields used
     mutable std::atomic<bool> refreshQueued_{false};
@@ -617,9 +661,25 @@ private:
     // counter together with observing it: a value observed late would look like a restart.
     mutable std::mutex lifetimeObserveMutex_;
     mutable LifetimeCounters lifetime_;
+    // Lock-free seqlock cache for LifetimeCounters readouts: avoids taking lifetimeObserveMutex_
+    // and LifetimeCounters::mutex_ on concurrent reads when raw counters have not changed.
+    mutable std::atomic<std::uint64_t> lifetimeSeq_{0};
+    mutable std::array<std::atomic<std::uint64_t>, kLifetimeCounterCount> lastRawObserved_{};
+    mutable std::atomic<std::uint8_t> lastRawMask_{0};
+    mutable std::array<std::atomic<std::uint64_t>, kLifetimeCounterCount> cachedSinceStart_{};
+    mutable std::array<std::atomic<std::uint64_t>, kLifetimeCounterCount> cachedTotals_{};
+    mutable std::atomic<bool> cachedLifetimeOpen_{false};
+    mutable std::atomic<std::uint64_t> cachedDedupSavedBytes_{0};
+    mutable std::atomic<bool> cachedStoreStatsPopulated_{false};
     std::atomic<bool> lifetimeIoInFlight_{false};
     std::chrono::steady_clock::time_point lastLifetimeIoAt_{}; // polling strand only
     void observeLifetimeCounters() const;
+    [[nodiscard]] std::shared_ptr<const CachedSnapshotState> loadPublishedBundle() const;
+    [[nodiscard]] LifetimeCounters::LifetimeReadout
+    readCumulativeCounts(std::uint64_t& outSeq,
+                         std::optional<std::uint64_t> preloadedSearchQueries = std::nullopt,
+                         bool hasPreloadedSearch = false) const;
+    [[nodiscard]] LiveCounterOverlay collectLiveOverlay(const MetricsSnapshot& base) const;
     void populateCumulativeCounts(MetricsSnapshot& snapshot) const;
     void openOrSaveLifetimeCounters();
     void dispatchLifetimeIo(std::chrono::steady_clock::time_point now);
@@ -658,6 +718,9 @@ private:
     mutable std::uint64_t cachedVectorRows_{0};
     mutable std::uint64_t cachedVectorDbSizeBytes_{0};
     mutable bool hasVectorDbSizeCache_{false};
+    mutable std::uint64_t cachedMetadataWalBytes_{0};
+    mutable std::uint64_t cachedVectorWalBytes_{0};
+    mutable bool hasWalSizeCache_{false};
     uint32_t docCountsTtlMs_{5000}; // 5s TTL for document counts
 
     // TTL cache for SearchTuner state (avoid re-instantiation on every poll - yams-fbtq)

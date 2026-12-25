@@ -1,6 +1,7 @@
 // Copyright 2025 The YAMS Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <yams/crypto/encoding.h>
 #include <yams/daemon/resource/external_entity_provider_adapter.h>
 #include <yams/daemon/resource/external_plugin_host.h>
 
@@ -21,28 +22,7 @@ constexpr size_t BATCH_SIZE_LARGE = 100;  // 20-50MB: slow
 constexpr size_t BATCH_SIZE_HUGE = 50;    // > 50MB: very slow
 
 std::string encodeBase64(const std::vector<std::byte>& bytes) {
-    static constexpr char kBase64Chars[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string base64;
-    base64.reserve(((bytes.size() + 2) / 3) * 4);
-
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(bytes.data());
-    size_t len = bytes.size();
-
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-        if (i + 1 < len)
-            n |= static_cast<uint32_t>(data[i + 1]) << 8;
-        if (i + 2 < len)
-            n |= static_cast<uint32_t>(data[i + 2]);
-
-        base64 += kBase64Chars[(n >> 18) & 0x3F];
-        base64 += kBase64Chars[(n >> 12) & 0x3F];
-        base64 += (i + 1 < len) ? kBase64Chars[(n >> 6) & 0x3F] : '=';
-        base64 += (i + 2 < len) ? kBase64Chars[n & 0x3F] : '=';
-    }
-
-    return base64;
+    return yams::crypto::base64Encode(bytes);
 }
 
 using json = nlohmann::json;

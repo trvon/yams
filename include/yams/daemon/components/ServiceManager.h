@@ -291,6 +291,12 @@ public:
     }
     void onSearchRequestFinished() { searchAdmission_.onFinished(); }
     void onSearchRequestRejected() { searchAdmission_.onRejected(); }
+    [[nodiscard]] std::uint32_t getSearchActiveCount() const noexcept {
+        return searchAdmission_.active();
+    }
+    [[nodiscard]] std::uint32_t getSearchQueuedCount() const noexcept {
+        return searchAdmission_.queued();
+    }
     void onSnapshotPersisted() { metricsPublisher_.onSnapshotPersisted(); }
     std::uint64_t getSnapshotsPersistedCount() const {
         return metricsPublisher_.snapshotsPersistedCount();
