@@ -12,7 +12,7 @@ while [ ! -f /node/ready ]; do
     sleep 0.3
 done
 
-rm -f "${YAMS_DAEMON_SOCKET}"
+rm -f "${YAMS_DAEMON_SOCKET}" /node/run/yams/yams-daemon.pid
 exec yams-daemon --foreground \
     --config "${XDG_CONFIG_HOME}/yams/config.toml" \
     --socket "${YAMS_DAEMON_SOCKET}" \

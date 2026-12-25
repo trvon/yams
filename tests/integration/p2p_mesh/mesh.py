@@ -228,8 +228,10 @@ class Mesh:
     def cmd_up(self, a) -> None:
         if self.state.get("nodes") and not a.force:
             die("mesh state exists; run `mesh.py down` first (or pass --force)")
-        if bool(a.build_dir) == bool(a.deb):
-            die("pass exactly one of --build-dir or --deb")
+        external_image = getattr(a, "image", None)
+        sources = sum(bool(x) for x in (a.build_dir, a.deb, external_image))
+        if sources != 1:
+            die("pass exactly one of --build-dir, --deb, or --image")
         if a.nodes < 2:
             die("--nodes must be >= 2")
         if self.state.get("nodes"):
@@ -243,15 +245,19 @@ class Mesh:
         if a.project:
             self.project = a.project
         log(f"compose project {self.project}")
-        ctx = self.stage_payload(Path(a.build_dir).resolve() if a.build_dir else None,
-                                 Path(a.deb).resolve() if a.deb else None)
-        shutil.copy2(HERE / "Dockerfile", ctx / "Dockerfile")
-        shutil.copy2(HERE / "node.sh", ctx / "node.sh")
-        image = f"{self.project}:{int(time.time())}"
-        base = a.base or ("ubuntu:24.04" if a.deb else "debian:testing-slim")
-        log(f"building image {image} (base {base})")
-        run(["docker", "build", "--build-arg", f"BASE={base}", "-t", image, str(ctx)],
-            capture=False)
+        if external_image:
+            image = external_image
+            log(f"reusing prebuilt image {image}")
+        else:
+            ctx = self.stage_payload(Path(a.build_dir).resolve() if a.build_dir else None,
+                                     Path(a.deb).resolve() if a.deb else None)
+            shutil.copy2(HERE / "Dockerfile", ctx / "Dockerfile")
+            shutil.copy2(HERE / "node.sh", ctx / "node.sh")
+            image = f"{self.project}:{int(time.time())}"
+            base = a.base or ("ubuntu:24.04" if a.deb else "debian:testing-slim")
+            log(f"building image {image} (base {base})")
+            run(["docker", "build", "--build-arg", f"BASE={base}", "-t", image, str(ctx)],
+                capture=False)
 
         nodes = [
             {"name": f"n{i + 1}", "node_id": str(uuid.uuid4()), "key_id": f"n{i + 1}-v1"}
@@ -260,11 +266,14 @@ class Mesh:
         self.state = {
             "project": self.project,
             "image": image,
+            "external_image": bool(external_image),
             "corpus_id": CORPUS_ID,
             "corpus_epoch": 1,
             "nodes": nodes,
             "docs": [],
             "extra_config": a.config or [],
+            "allow_first_contact": bool(getattr(a, "allow_first_contact", False)),
+            "manifest_mode": getattr(a, "manifest_mode", "all") or "all",
             "cpus": a.cpus,
             "memory": a.memory,
         }
@@ -295,8 +304,13 @@ class Mesh:
 
     def bootstrap_node(self, n: dict) -> None:
         """Keys + config for one node: writer key, manifest listing every writer, config.toml."""
-        self.exec(n, "sh", "-c", "mkdir -p /node/keys /node/xdg/config/yams && chmod 700 /node/keys")
-        init = self.yams(n, "init", "--auto", "--no-keygen", "--no-static-table", timeout=120)
+        self.exec(n, "sh", "-c",
+                  "mkdir -p /node/keys /node/workspace /node/xdg/config/yams && chmod 700 /node/keys")
+        init = self.exec(
+            n, "sh", "-c",
+            "cd /node/workspace && yams init --auto --no-keygen --no-static-table",
+            check=False, timeout=120,
+        )
         if init.returncode != 0:
             die(f"yams init failed on {n['name']}: {init.stdout}{init.stderr}")
         self.exec(n, "openssl", "genpkey", "-algorithm", "ED25519", "-out", "/node/keys/writer-private.pem")
@@ -307,9 +321,12 @@ class Mesh:
         self.save()
 
     def finish_bootstrap(self) -> None:
+        manifest_mode = self.state.get("manifest_mode", "all")
+        allow_fc = "true" if self.state.get("allow_first_contact") else "false"
         for n in self.nodes:
             trusted = []
-            for peer in self.nodes:
+            peers_for_manifest = [n] if manifest_mode == "self_only" else self.nodes
+            for peer in peers_for_manifest:
                 path = f"/node/keys/{peer['name']}-public.pem"
                 self.put(n, path, peer["writer_public"], "644")
                 trusted.append(
@@ -337,7 +354,7 @@ class Mesh:
                 f'corpus_epoch = {self.state["corpus_epoch"]}',
                 'corpus_scope = "shared"',
                 'mode = "persistent"',
-                "allow_first_contact = false",
+                f"allow_first_contact = {allow_fc}",
                 "writer_auth_required = true",
                 'writer_auth_manifest = "/node/keys/writers.json"',
             ]
@@ -350,6 +367,8 @@ class Mesh:
                       "cat /node/memory-sync.toml >> /node/xdg/config/yams/config.toml")
 
     def wire_mesh(self, topology: str, connect: str) -> None:
+        if topology == "unwired":
+            return
         nodes = self.nodes
         for n in nodes:
             for peer in nodes:
@@ -586,38 +605,48 @@ class Mesh:
             die("--docs-per-node must be >= 1")
         if not 1 <= a.topics <= len(TOPICS):
             die(f"--topics must be between 1 and {len(TOPICS)}")
+        only_nodes = getattr(a, "only_nodes", None)
+        if only_nodes:
+            wanted = {name.strip() for name in only_nodes.split(",") if name.strip()}
+            target_nodes = [n for n in self.nodes if n["name"] in wanted]
+            if len(target_nodes) != len(wanted):
+                die(f"unknown node in --only-nodes: {only_nodes}")
+        else:
+            target_nodes = self.nodes
         topics = TOPICS[: a.topics]
         added = []
+        seed_batch = int(self.state.get("seed_batch", 0))
+        self.state["seed_batch"] = seed_batch + 1
         # Exactly --docs-per-node documents per node: full rounds over every topic, then a
         # truncated final round.
         rounds = -(-a.docs_per_node // len(topics))
         for r in range(rounds):
             in_round = min(len(topics), a.docs_per_node - r * len(topics))
-            for n in self.nodes:
+            for n in target_nodes:
                 for t, (topic, blurb) in enumerate(topics[:in_round]):
                     # Same topic everywhere (so semantic-neighbour edges cross nodes), but every
-                    # document body is unique to its author node and round.
+                    # document body is unique to its author node, batch, and round.
                     body = (
-                        f"Note {r} on {topic} by {n['name']}: {blurb}. "
+                        f"Note b{seed_batch}-r{r} on {topic} by {n['name']}: {blurb}. "
                         f"This variant was written on {n['name']} (writer {n['node_id']}), "
-                        f"round {r}, topic index {t}. "
-                        + " ".join(f"{topic}-{n['name']}-{r}-{k}" for k in range(a.words))
+                        f"batch {seed_batch}, round {r}, topic index {t}. "
+                        + " ".join(f"{topic}-{n['name']}-b{seed_batch}-r{r}-{k}" for k in range(a.words))
                         + "\n"
                     )
-                    fname = f"/node/seed/{topic}-{n['name']}-{r}.md"
+                    fname = f"/node/seed/{topic}-{n['name']}-b{seed_batch}-r{r}.md"
                     self.exec(n, "mkdir", "-p", "/node/seed")
                     self.put(n, fname, body)
                     proc = self.yams(n, "add", fname, "--tags", f"mesh,{topic}", timeout=120)
                     if proc.returncode != 0:
                         die(f"add on {n['name']} failed: {proc.stdout}{proc.stderr}")
                     h = hashlib.sha256(body.encode()).hexdigest()
-                    added.append({"node": n["name"], "hash": h, "topic": topic, "round": r})
+                    added.append({"node": n["name"], "hash": h, "topic": topic, "round": r, "batch": seed_batch})
                 if a.stagger:
                     time.sleep(a.stagger)
         self.state["docs"] = self.state.get("docs", []) + added
         self.save()
         log(f"seeded {len(added)} documents ({a.docs_per_node} per node over {len(topics)} topics, "
-            f"{len(self.nodes)} nodes)")
+            f"{len(target_nodes)} nodes)")
         if a.settle:
             log(f"waiting {a.settle}s for local post-ingest (embeddings/topology)")
             time.sleep(a.settle)
@@ -838,7 +867,7 @@ class Mesh:
         if self.compose_path.exists():
             self.compose("down", "-v", "--remove-orphans", check=False, capture=False)
         image = self.state.get("image")
-        if image and not a.keep_image:
+        if image and not a.keep_image and not self.state.get("external_image"):
             run(["docker", "rmi", image], check=False)
         if a.purge and self.work.exists():
             shutil.rmtree(self.work / "context", ignore_errors=True)
@@ -858,11 +887,16 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--nodes", type=int, default=3)
     up.add_argument("--build-dir", help="host build dir containing yams-cli and yams-daemon")
     up.add_argument("--deb", help="released .deb to install instead of a build dir")
+    up.add_argument("--image", help="reuse an existing Docker image tag instead of building")
     up.add_argument("--base", help="base image (default debian:testing-slim; ubuntu:24.04 for --deb)")
-    up.add_argument("--topology", choices=["full", "none"], default="full",
-                    help="none: enroll only, no connect")
+    up.add_argument("--topology", choices=["full", "none", "unwired"], default="full",
+                    help="none: enroll only; unwired: neither enroll nor connect")
     up.add_argument("--connect", choices=["once", "both"], default="both",
                     help="connect each pair from one side or from both sides")
+    up.add_argument("--allow-first-contact", action="store_true",
+                    help="enable allow_first_contact = true on all nodes")
+    up.add_argument("--manifest-mode", choices=["all", "self_only"], default="all",
+                    help="all: pre-trust every node in writers.json; self_only: only local key")
     up.add_argument("--config", action="append",
                     help="extra raw line appended to [memory_sync] (repeatable)")
     up.add_argument("--log-level", default="info")
@@ -879,6 +913,7 @@ def build_parser() -> argparse.ArgumentParser:
     seed.add_argument("--words", type=int, default=40, help="unique filler tokens per document")
     seed.add_argument("--stagger", type=float, default=0.0, help="seconds between node rounds")
     seed.add_argument("--settle", type=int, default=0, help="seconds to wait after adding")
+    seed.add_argument("--only-nodes", help="comma-separated subset of nodes to seed (e.g. n1,n2)")
 
     cv = sub.add_parser("converge", help="poll until every hash is readable on every node")
     cv.add_argument("--timeout", type=int, default=300)

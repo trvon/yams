@@ -31,6 +31,10 @@ std::filesystem::path makeTempConfigPath(std::string_view tag) {
     const auto dir = std::filesystem::temp_directory_path() /
                      ("yams_p2p_cli_ux_test_" + std::string(tag) + "_" + std::to_string(now));
     std::filesystem::create_directories(dir);
+#ifndef _WIN32
+    std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace);
+#endif
     return dir / "config.toml";
 }
 
