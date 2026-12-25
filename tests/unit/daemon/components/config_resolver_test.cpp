@@ -52,8 +52,13 @@ struct ConfigResolverFixture {
 
     std::filesystem::path writeToml(const std::string& filename, const std::string& content) {
         auto path = tempDir / filename;
-        std::ofstream out(path);
-        out << content;
+        {
+            std::ofstream out(path, std::ios::trunc);
+            out << content;
+        }
+        // Raw test writes bypass config_helpers writers; invalidate explicitly so rapid
+        // same-size overwrites within a single Windows NTFS mtime tick never hit a stale entry.
+        yams::config::invalidate_toml_cache(path);
         return path;
     }
 };
