@@ -896,6 +896,21 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_config_core', config_core_bench)
+
+  daemon_metrics_status_bench = executable('daemon_metrics_status_bench',
+    files('daemon_metrics_status_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('nlohmann_json'),
+      dependency('spdlog'),
+      dependency('yams_daemon'),
+      dependency('yams_core'),
+    ],
+    cpp_args: ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_daemon_metrics_status', daemon_metrics_status_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif

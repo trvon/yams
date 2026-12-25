@@ -136,9 +136,6 @@
       "-Wunsafe-buffer-usage": 2,
       "-Wunsafe-buffer-usage-in-libc-call": 1
     },
-    "src/cli/commands/daemon_status_render.cpp": {
-      "-Wunsafe-buffer-usage": 4
-    },
     "src/cli/commands/doctor/checks/plugin_check.cpp": {
       "-Wunsafe-buffer-usage": 2
     },
@@ -168,9 +165,6 @@
     },
     "src/cli/commands/search_command.cpp": {
       "-Wunsafe-buffer-usage": 1
-    },
-    "src/cli/commands/status_command_render.cpp": {
-      "-Wunsafe-buffer-usage": 2
     },
     "src/cli/p2p_pair_ux.cpp": {
       "-Wunsafe-buffer-usage": 2

@@ -511,8 +511,7 @@ void renderDaemonStatusBrief(const yams::daemon::StatusResponse& s,
 
     // Memory: show governor if available, else basic RSS
     if (s.governorBudgetBytes > 0) {
-        const char* levelNames[] = {"Normal", "Warning", "Critical", "Emergency"};
-        uint8_t lvl = std::min(s.governorPressureLevel, static_cast<uint8_t>(3));
+        const uint8_t lvl = std::min(s.governorPressureLevel, static_cast<uint8_t>(3));
         Severity pressSev = (lvl == 0)   ? Severity::Good
                             : (lvl == 1) ? Severity::Warn
                                          : Severity::Bad;
@@ -520,7 +519,9 @@ void renderDaemonStatusBrief(const yams::daemon::StatusResponse& s,
         memInfo << std::fixed << std::setprecision(0)
                 << (static_cast<double>(s.governorRssBytes) / (1024 * 1024)) << " / "
                 << (static_cast<double>(s.governorBudgetBytes) / (1024 * 1024)) << " MB";
-        overview.push_back({"Memory", paintStatus(pressSev, levelNames[lvl]), memInfo.str()});
+        overview.push_back({"Memory",
+                            paintStatus(pressSev, std::string(governorPressureLabel(lvl, true))),
+                            memInfo.str()});
     } else {
         Severity memSev = s.memoryUsageMb > 4096 ? Severity::Warn : Severity::Good;
         overview.push_back(
@@ -1011,8 +1012,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
         std::vector<Row> governor;
 
         // Memory pressure level with progress bar
-        const char* levelNames[] = {"Normal", "Warning", "Critical", "Emergency"};
-        uint8_t lvl = std::min(status.governorPressureLevel, static_cast<uint8_t>(3));
+        const uint8_t lvl = std::min(status.governorPressureLevel, static_cast<uint8_t>(3));
         Severity pressSev = (lvl == 0)   ? Severity::Good
                             : (lvl == 1) ? Severity::Warn
                                          : Severity::Bad;
@@ -1028,9 +1028,11 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
                << " " << static_cast<int>(memFraction * 100) << "% (" << memMb << "/" << budgetMb
                << " MB)";
         std::string statusIndicator = (lvl == 0) ? " ✓ " : (lvl == 1) ? " ⚠ " : " ✗ ";
-        governor.push_back({"Memory",
-                            paintStatus(pressSev, memBar.str() + statusIndicator + levelNames[lvl]),
-                            ""});
+        governor.push_back(
+            {"Memory",
+             paintStatus(pressSev, memBar.str() + statusIndicator +
+                                       std::string(governorPressureLabel(lvl, true))),
+             ""});
 
         // Scaling headroom
         Severity headroomSev = (status.governorHeadroomPct >= 50)   ? Severity::Good
@@ -1426,10 +1428,10 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
     const uint64_t dedup = findCount("cas_dedup_saved_bytes");
     const uint64_t comp = findCount("cas_compress_saved_bytes");
     auto humanBytes = [](uint64_t b) {
-        const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+        constexpr std::array<std::string_view, 5> units{"B", "KB", "MB", "GB", "TB"};
         auto val = static_cast<double>(b);
-        int idx = 0;
-        while (val >= 1024.0 && idx < 4) {
+        std::size_t idx = 0;
+        while (val >= 1024.0 && idx + 1 < units.size()) {
             val /= 1024.0;
             ++idx;
         }
@@ -1681,17 +1683,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
                                  lowerKey.find("_gb") != std::string::npos;
 
             if (isBytes && value > 1024) {
-                const char* units[] = {"B", "KB", "MB", "GB", "TB"};
-                auto val = static_cast<double>(value);
-                int idx = 0;
-                while (val >= 1024.0 && idx < 4) {
-                    val /= 1024.0;
-                    ++idx;
-                }
-                std::ostringstream oss;
-                oss << std::fixed << std::setprecision(val < 10 ? 1 : 0) << val << " "
-                    << units[idx];
-                return oss.str();
+                return yams::cli::ui::format_bytes(value);
             }
 
             if (value >= 100000) {
@@ -1700,16 +1692,7 @@ void renderDaemonStatusDetailed(const yams::daemon::StatusResponse& status,
                     << (static_cast<double>(value) / 1000.0) << "k";
                 return oss.str();
             } else if (value >= 10000) {
-                std::string num = std::to_string(value);
-                std::string formatted;
-                int count = 0;
-                for (auto it = num.rbegin(); it != num.rend(); ++it) {
-                    if (count > 0 && count % 3 == 0)
-                        formatted.insert(0, 1, ',');
-                    formatted.insert(0, 1, *it);
-                    ++count;
-                }
-                return formatted;
+                return yams::cli::ui::format_number(value);
             }
 
             return std::to_string(value);
