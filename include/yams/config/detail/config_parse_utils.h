@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -41,8 +42,29 @@ template <typename T> std::optional<T> parseUnsignedIntegral(std::string_view ra
         return std::nullopt;
     }
     T value{};
-    const char* begin = raw.data();
-    const char* end = begin + raw.size();
+    const char* const begin = std::to_address(raw.begin());
+    const char* const end = std::to_address(raw.end());
+    auto [ptr, error] = std::from_chars(begin, end, value);
+    if (error != std::errc{} || ptr != end) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+template <typename T> std::optional<T> parseSignedIntegral(std::string_view raw) {
+    raw = trimView(raw);
+    if (raw.empty()) {
+        return std::nullopt;
+    }
+    if (raw.front() == '+') {
+        raw.remove_prefix(1);
+        if (raw.empty() || raw.front() == '-') {
+            return std::nullopt;
+        }
+    }
+    T value{};
+    const char* const begin = std::to_address(raw.begin());
+    const char* const end = std::to_address(raw.end());
     auto [ptr, error] = std::from_chars(begin, end, value);
     if (error != std::errc{} || ptr != end) {
         return std::nullopt;
@@ -74,8 +96,8 @@ inline std::optional<double> parseDoubleViaStrtod(std::string_view view) {
 // overload the discarded branch below never instantiates it (overload resolution failure would
 // otherwise be diagnosed in a non-template if constexpr branch).
 template <typename T> inline std::optional<double> parseDoubleViaFromChars(std::string_view view) {
-    const char* const begin = view.data();
-    const char* const end = begin + view.size();
+    const char* const begin = std::to_address(view.begin());
+    const char* const end = std::to_address(view.end());
     T parsed{};
     const auto [ptr, error] = std::from_chars(begin, end, parsed, std::chars_format::general);
     if (error != std::errc{} || ptr != end) {
@@ -98,18 +120,35 @@ inline std::optional<double> parseDouble(std::string_view raw) {
     return parseDoubleViaStrtod(view);
 }
 
+inline bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la =
+            (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+        const unsigned char lb =
+            (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline std::optional<bool> parseTomlBool(std::string_view raw) {
-    auto view = trimView(raw);
+    const auto view = trimView(raw);
     if (view.empty()) {
         return std::nullopt;
     }
-    std::string value(view);
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (value == "true" || value == "1" || value == "yes" || value == "on") {
+    if (view == "1" || asciiEqualsIgnoreCase(view, "true") || asciiEqualsIgnoreCase(view, "yes") ||
+        asciiEqualsIgnoreCase(view, "on")) {
         return true;
     }
-    if (value == "false" || value == "0" || value == "no" || value == "off") {
+    if (view == "0" || asciiEqualsIgnoreCase(view, "false") || asciiEqualsIgnoreCase(view, "no") ||
+        asciiEqualsIgnoreCase(view, "off")) {
         return false;
     }
     return std::nullopt;

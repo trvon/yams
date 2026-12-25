@@ -31,24 +31,10 @@ namespace yams::daemon {
 namespace {
 
 using yams::config::detail::parseDouble;
+using yams::config::detail::parseSignedIntegral;
 using yams::config::detail::parseTomlBool;
 using yams::config::detail::parseUnsignedIntegral;
 using yams::config::detail::trimView;
-
-template <typename T> std::optional<T> parseSignedIntegral(std::string_view raw) {
-    raw = trimView(raw);
-    if (raw.empty()) {
-        return std::nullopt;
-    }
-    T value{};
-    const char* begin = raw.data();
-    const char* end = begin + raw.size();
-    auto [ptr, ec] = std::from_chars(begin, end, value);
-    if (ec != std::errc{} || ptr != end) {
-        return std::nullopt;
-    }
-    return value;
-}
 
 std::optional<std::size_t> parseSize(std::string_view raw) {
     return parseUnsignedIntegral<std::size_t>(raw);
@@ -333,7 +319,8 @@ ConfigResolver::EmbeddingSelectionPolicy ConfigResolver::resolveEmbeddingSelecti
     try {
         auto cfgPath = resolveDefaultConfigPath();
         if (!cfgPath.empty()) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             if (auto it = kv.find("embeddings.selection.strategy"); it != kv.end()) {
                 policy.strategy = parseStrategy(it->second);
             }
@@ -393,7 +380,7 @@ ConfigResolver::EmbeddingChunkingPolicy ConfigResolver::resolveEmbeddingChunking
     policy.config.use_token_count = false;
     policy.config.strategy = yams::vector::ChunkingStrategy::PARAGRAPH_BASED;
 
-    auto applyFromKv = [&](const std::map<std::string, std::string>& kv) {
+    auto applyFromKv = [&](const yams::config::FlatTomlMap& kv) {
         if (auto it = kv.find("embeddings.chunking.strategy"); it != kv.end()) {
             if (auto s = parseChunkingStrategy(it->second); s) {
                 policy.strategy = *s;
@@ -462,7 +449,7 @@ ConfigResolver::EmbeddingChunkingPolicy ConfigResolver::resolveEmbeddingChunking
     try {
         auto cfgPath = resolveDefaultConfigPath();
         if (!cfgPath.empty()) {
-            applyFromKv(yams::config::parse_simple_toml(cfgPath));
+            applyFromKv(*yams::config::parse_simple_toml_cached(cfgPath));
         }
     } catch (const std::exception& error) {
         spdlog::debug("Error reading embedding chunking policy: {}", error.what());
@@ -579,16 +566,18 @@ ConfigResolver::resolveEmbeddingConfig(const DaemonConfig& config,
     result.effectiveConfigPath =
         !config.configFilePath.empty() ? config.configFilePath : resolveDefaultConfigPath();
 
-    std::map<std::string, std::string> values;
+    std::shared_ptr<const yams::config::FlatTomlMap> valuesPtr;
     if (!result.effectiveConfigPath.empty()) {
         try {
-            values = yams::config::parse_simple_toml(result.effectiveConfigPath);
+            valuesPtr = yams::config::parse_simple_toml_cached(result.effectiveConfigPath);
         } catch (const std::exception& error) {
             result.warnings.push_back(fmt::format("unable to read embedding config '{}': {}",
                                                   result.effectiveConfigPath.string(),
                                                   error.what()));
         }
     }
+    const yams::config::FlatTomlMap kEmptyValues;
+    const auto& values = valuesPtr ? *valuesPtr : kEmptyValues;
 
     const auto configured = [&](std::string_view key) -> std::optional<std::string> {
         const auto it = values.find(std::string(key));
@@ -913,10 +902,10 @@ ConfigResolver::EmbeddingRuntimePolicy ConfigResolver::resolveEmbeddingRuntimePo
 ConfigResolver::QueryLogPolicy ConfigResolver::resolveQueryLogPolicy() {
     QueryLogPolicy policy;
     try {
-        namespace fs = std::filesystem;
-        const fs::path cfgPath = resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            const auto kv = yams::config::parse_simple_toml(cfgPath);
+        const auto cfgPath = resolveDefaultConfigPath();
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             if (auto it = kv.find("search.query_log.enabled"); it != kv.end()) {
                 policy.enabled = parseBoolValue(it->second).value_or(policy.enabled);
             }
@@ -943,16 +932,15 @@ ConfigResolver::TopologyRoutingPolicy ConfigResolver::resolveTopologyRoutingPoli
     TopologyRoutingPolicy policy;
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath = resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
-            auto parseFloat = [](const std::string& s) -> std::optional<float> {
-                try {
-                    return std::stof(s);
-                } catch (const std::exception&) {
-                    return std::nullopt;
+        const auto cfgPath = resolveDefaultConfigPath();
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
+            auto parseFloat = [](std::string_view s) -> std::optional<float> {
+                if (const auto d = parseDouble(s); d.has_value()) {
+                    return static_cast<float>(*d);
                 }
+                return std::nullopt;
             };
             if (auto it = kv.find("search.topology.mode"); it != kv.end()) {
                 policy.mode = std::string(trimView(it->second));
@@ -1214,12 +1202,10 @@ ConfigResolver::TopologyEnginePolicy ConfigResolver::resolveTopologyEnginePolicy
     TopologyEnginePolicy policy;
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath = resolveDefaultConfigPath();
-        std::map<std::string, std::string> kv;
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            kv = yams::config::parse_simple_toml(cfgPath);
-        }
+        const auto cfgPath = resolveDefaultConfigPath();
+        const auto kvPtr = cfgPath.empty() ? std::make_shared<const yams::config::FlatTomlMap>()
+                                           : yams::config::parse_simple_toml_cached(cfgPath);
+        const auto& kv = *kvPtr;
 
         if (auto it = kv.find("topology.engine"); it != kv.end()) {
             if (!it->second.empty()) {
@@ -1355,11 +1341,12 @@ ConfigResolver::TopologyTunerPolicy ConfigResolver::resolveTopologyTunerPolicy()
     try {
         namespace fs = std::filesystem;
         fs::path cfgPath = resolveDefaultConfigPath();
-        if (cfgPath.empty() || !fs::exists(cfgPath)) {
+        if (cfgPath.empty()) {
             return policy;
         }
 
-        auto kv = yams::config::parse_simple_toml(cfgPath);
+        const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+        const auto& kv = *kvPtr;
 
         if (auto it = kv.find("topology.tuner.enabled"); it != kv.end()) {
             policy.enabled = ConfigResolver::envTruthy(it->second.c_str());
@@ -1405,11 +1392,11 @@ ConfigResolver::resolveRerankerBackendPolicy(const DaemonConfig& config) {
     };
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath =
+        const auto cfgPath =
             !config.configFilePath.empty() ? config.configFilePath : resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             if (auto it = kv.find("search.reranker_backend");
                 it != kv.end() && !it->second.empty()) {
                 policy.backend = normalize(it->second);
@@ -1436,7 +1423,7 @@ ConfigResolver::resolveInstrumentationPolicy(const DaemonConfig& config) {
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return value;
     };
-    auto readBool = [](const std::map<std::string, std::string>& kv,
+    auto readBool = [](const yams::config::FlatTomlMap& kv,
                        const char* key) -> std::optional<bool> {
         auto it = kv.find(key);
         if (it == kv.end()) {
@@ -1444,7 +1431,7 @@ ConfigResolver::resolveInstrumentationPolicy(const DaemonConfig& config) {
         }
         return parseTomlBool(it->second);
     };
-    auto readU64 = [](const std::map<std::string, std::string>& kv,
+    auto readU64 = [](const yams::config::FlatTomlMap& kv,
                       const char* key) -> std::optional<std::uint64_t> {
         auto it = kv.find(key);
         if (it == kv.end()) {
@@ -1462,11 +1449,11 @@ ConfigResolver::resolveInstrumentationPolicy(const DaemonConfig& config) {
     std::optional<bool> suppressVectorIndexBuild;
 
     try {
-        namespace fs = std::filesystem;
-        fs::path cfgPath =
+        const auto cfgPath =
             !config.configFilePath.empty() ? config.configFilePath : resolveDefaultConfigPath();
-        if (!cfgPath.empty() && fs::exists(cfgPath)) {
-            auto kv = yams::config::parse_simple_toml(cfgPath);
+        if (!cfgPath.empty()) {
+            const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+            const auto& kv = *kvPtr;
             if (auto it = kv.find("daemon.instrumentation.profile");
                 it != kv.end() && !it->second.empty()) {
                 policy.profile = normalize(it->second);
@@ -1521,20 +1508,30 @@ TuningConfig ConfigResolver::applyRuntimeTuning(const ConfigSections& sections,
         tuningConfig.tuneAdvisorOverridesResolved = true;
     }
 
+    std::string lookupBuf;
+    lookupBuf.reserve(64);
     const auto findSection = [&](std::string_view name) -> const ConfigSection* {
-        auto it = sections.find(std::string(name));
+        lookupBuf.assign(name);
+        auto it = sections.find(lookupBuf);
         return it == sections.end() ? nullptr : &it->second;
     };
     const auto noteSource = [&](std::string_view sectionName, std::string_view key) {
-        const std::string qualified = std::string(sectionName) + "." + std::string(key);
-        tuningConfig.provenance.insert_or_assign(qualified, "config:" + qualified);
+        std::string qualified;
+        qualified.reserve(sectionName.size() + 1 + key.size());
+        qualified.append(sectionName).push_back('.');
+        qualified.append(key);
+        std::string source;
+        source.reserve(7 + qualified.size());
+        source.append("config:").append(qualified);
+        tuningConfig.provenance.insert_or_assign(std::move(qualified), std::move(source));
     };
-    const auto findValue = [](const ConfigSection* section,
-                              std::string_view key) -> const std::string* {
+    const auto findValue = [&](const ConfigSection* section,
+                               std::string_view key) -> const std::string* {
         if (!section) {
             return nullptr;
         }
-        auto it = section->find(std::string(key));
+        lookupBuf.assign(key);
+        auto it = section->find(lookupBuf);
         return it == section->end() ? nullptr : &it->second;
     };
     const auto parseUnsigned = [&](const ConfigSection* section, std::string_view sectionName,
@@ -2572,7 +2569,8 @@ ConfigResolver::PostIngestCaps ConfigResolver::resolvePostIngestCaps() {
         if (configPath.empty()) {
             return caps;
         }
-        const auto values = yams::config::parse_simple_toml(configPath);
+        const auto valuesPtr = yams::config::parse_simple_toml_cached(configPath);
+        const auto& values = *valuesPtr;
         const auto parseBounded = [](std::string_view raw, std::uint32_t minimum,
                                      std::uint32_t maximum) -> std::optional<std::uint32_t> {
             const auto parsed = parseUnsignedIntegral<std::uint32_t>(raw);
@@ -2621,11 +2619,12 @@ ConfigResolver::WriteCoordinatorTuning ConfigResolver::resolveWriteCoordinatorTu
     try {
         namespace fs = std::filesystem;
         fs::path cfgPath = resolveDefaultConfigPath();
-        if (cfgPath.empty() || !fs::exists(cfgPath)) {
+        if (cfgPath.empty()) {
             return tuning;
         }
 
-        auto kv = yams::config::parse_simple_toml(cfgPath);
+        const auto kvPtr = yams::config::parse_simple_toml_cached(cfgPath);
+        const auto& kv = *kvPtr;
 
         if (auto it = kv.find("tuning.write_coordinator.kg_dedup_enabled"); it != kv.end()) {
             tuning.kgDedupEnabled = parseBoolValue(it->second);
@@ -2656,7 +2655,8 @@ std::string ConfigResolver::resolveRerankerModel(const DaemonConfig& config) {
     try {
         const auto configPath =
             !config.configFilePath.empty() ? config.configFilePath : resolveDefaultConfigPath();
-        const auto values = yams::config::parse_simple_toml(configPath);
+        const auto valuesPtr = yams::config::parse_simple_toml_cached(configPath);
+        const auto& values = *valuesPtr;
         if (const auto it = values.find("search.reranker_model");
             it != values.end() && !it->second.empty()) {
             return it->second;
