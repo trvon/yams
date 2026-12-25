@@ -51,6 +51,32 @@ python3 $M down                                       # containers, network, vol
 python3 $M run --nodes 5 --build-dir build/release --docs-per-node 16 --timeout 600 --label exp-5node
 ```
 
+## Multi-scenario isolated suite (`scenarios.py`)
+
+`scenarios.py` builds the runtime image once and runs any subset (or all) of the P2P lifecycle
+and chaos scenarios, each in its own isolated Docker compose project, bridge network, and `/node`
+volumes, then writes a unified `SUITE_REPORT.md` and `suite_summary.json`:
+
+```bash
+S=tests/integration/p2p_mesh/scenarios.py
+
+python3 $S --list
+python3 $S --build-dir build/release --scenarios all
+python3 $S --build-dir build/release --scenarios baseline,first_contact_restart,forget_revoke
+```
+
+Included scenarios:
+- `baseline`: 3-node operator-pinned mesh convergence + KV `publish`/`read`/`delete` propagation.
+- `first_contact_restart`: 2-node first-contact pairing (`allow_first_contact=true`, `self_only`
+  manifest) + daemon restart non-quarantine check (`056-10` E2E).
+- `forget_revoke`: `yams p2p forget` removes the peer and immediately revokes its SPKI pin on the
+  live TLS listener without restarting the daemon.
+- `partition_heal`: 3-node network partition, concurrent divergence on both sides, heal, and
+  full convergence.
+- `kill_netem_recovery`: `netem` latency/loss + `SIGKILL` on a peer + recovery convergence.
+- `idle_constrained`: 3-node cgroup-constrained (`2 CPU`, `2GiB`) convergence + idle CPU/memory
+  gate.
+
 ## Constrained lane
 
 `--cpus` and `--memory` on `up` or `run` set per-node cgroup limits so the mesh models a small
