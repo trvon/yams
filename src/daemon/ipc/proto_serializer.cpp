@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <variant>
 #include <vector>
+#include <google/protobuf/arena.h>
 #include <google/protobuf/repeated_field.h>
 
 namespace yams {
@@ -39,24 +40,19 @@ static_assert(static_cast<int>(pb::MemorySyncRequest_Operation_Operation_MAX) >=
 
 // (bindings inserted later, after ProtoBinding primary template)
 
-// Map helpers for common structures
-static void to_kv_pairs(const std::map<std::string, std::string>& in,
-                        google::protobuf::RepeatedPtrField<pb::KvPair>* out) {
-    out->Clear();
-    for (const auto& [k, v] : in) {
-        auto* kv = out->Add();
-        kv->set_key(yams::common::sanitizeUtf8(k));
-        kv->set_value(yams::common::sanitizeUtf8(v));
-    }
-}
-
-static std::map<std::string, std::string>
-from_kv_pairs(const google::protobuf::RepeatedPtrField<pb::KvPair>& in) {
-    std::map<std::string, std::string> out;
-    for (const auto& kv : in)
-        out[kv.key()] = kv.value();
-    return out;
-}
+// Fast-path UTF-8 setter: avoids temporary std::string heap allocation when `str` is valid UTF-8
+// (the 99.99% case for IPC paths, hashes, and JSON), and skips empty proto3 defaults.
+#define YAMS_SET_UTF8(pb_obj, field, str)                                                          \
+    do {                                                                                           \
+        const auto& yams_utf8_val_ = (str);                                                        \
+        if (!yams_utf8_val_.empty()) {                                                             \
+            if (yams::common::isValidUtf8(yams_utf8_val_)) {                                       \
+                (pb_obj)->set_##field(yams_utf8_val_);                                             \
+            } else {                                                                               \
+                (pb_obj)->set_##field(yams::common::sanitizeUtf8(yams_utf8_val_));                 \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
 
 namespace {
 
@@ -90,13 +86,44 @@ int size_to_proto_reserve(std::size_t value) noexcept {
 
 } // namespace
 
+// Map helpers for common structures
+static void to_kv_pairs(const std::map<std::string, std::string>& in,
+                        google::protobuf::RepeatedPtrField<pb::KvPair>* out) {
+    out->Clear();
+    if (in.empty()) {
+        return;
+    }
+    out->Reserve(size_to_proto_reserve(in.size()));
+    for (const auto& [k, v] : in) {
+        auto* kv = out->Add();
+        YAMS_SET_UTF8(kv, key, k);
+        YAMS_SET_UTF8(kv, value, v);
+    }
+}
+
+static std::map<std::string, std::string>
+from_kv_pairs(const google::protobuf::RepeatedPtrField<pb::KvPair>& in) {
+    std::map<std::string, std::string> out;
+    for (const auto& kv : in)
+        out[kv.key()] = kv.value();
+    return out;
+}
+
 // Repeated string helpers (common in many messages)
 static void set_string_list(const std::vector<std::string>& in,
                             google::protobuf::RepeatedPtrField<std::string>* out) {
     out->Clear();
+    if (in.empty()) {
+        return;
+    }
     out->Reserve(size_to_proto_reserve(in.size()));
-    for (const auto& s : in)
-        *out->Add() = yams::common::sanitizeUtf8(s);
+    for (const auto& s : in) {
+        if (yams::common::isValidUtf8(s)) {
+            *out->Add() = s;
+        } else {
+            *out->Add() = yams::common::sanitizeUtf8(s);
+        }
+    }
 }
 
 static std::vector<std::string>
@@ -155,14 +182,14 @@ template <> struct ProtoBinding<ErrorResponse> {
     static void set(Envelope& env, const ErrorResponse& er) {
         auto* pe = env.mutable_error();
         pe->set_code(static_cast<uint32_t>(er.code));
-        pe->set_message(yams::common::sanitizeUtf8(er.message));
+        YAMS_SET_UTF8(pe, message, er.message);
         if (er.retry.has_value()) {
             auto* retry = pe->mutable_retry();
             retry->set_retry_after_ms(er.retry->retryAfterMs);
-            retry->set_reason(yams::common::sanitizeUtf8(er.retry->reason));
+            YAMS_SET_UTF8(retry, reason, er.retry->reason);
         }
         if (er.detailsJson.has_value() && !er.detailsJson->empty()) {
-            pe->set_details_json(yams::common::sanitizeUtf8(*er.detailsJson));
+            YAMS_SET_UTF8(pe, details_json, *er.detailsJson);
         }
     }
     static ErrorResponse get(const Envelope& env) {
@@ -185,7 +212,7 @@ template <> struct ProtoBinding<MemorySyncRequest> {
     static void set(Envelope& env, const MemorySyncRequest& request) {
         auto* out = env.mutable_memory_sync_request();
         out->set_operation(static_cast<pb::MemorySyncRequest_Operation>(request.operation));
-        out->set_key(yams::common::sanitizeUtf8(request.key));
+        YAMS_SET_UTF8(out, key, request.key);
         out->set_value(request.value);
     }
     static MemorySyncRequest get(const Envelope& env) {
@@ -208,18 +235,17 @@ template <> struct ProtoBinding<MemorySyncResponse> {
         out->set_successful_cycles(response.successfulCycles);
         out->set_failed_cycles(response.failedCycles);
         out->set_last_success_age_ms(response.lastSuccessAgeMs);
-        out->set_backend(yams::common::sanitizeUtf8(response.backend));
-        out->set_node_id(yams::common::sanitizeUtf8(response.nodeId));
-        out->set_corpus_id(yams::common::sanitizeUtf8(response.corpusId));
+        YAMS_SET_UTF8(out, backend, response.backend);
+        YAMS_SET_UTF8(out, node_id, response.nodeId);
+        YAMS_SET_UTF8(out, corpus_id, response.corpusId);
         out->set_corpus_epoch(response.corpusEpoch);
-        out->set_mode(yams::common::sanitizeUtf8(response.mode));
-        out->set_trust_mode(yams::common::sanitizeUtf8(response.trustMode));
+        YAMS_SET_UTF8(out, mode, response.mode);
+        YAMS_SET_UTF8(out, trust_mode, response.trustMode);
         out->set_peer_count(response.peerCount);
         out->set_inbound_sessions(response.inboundSessions);
         out->set_inbound_failures(response.inboundFailures);
-        out->set_last_inbound_failure_stage(
-            yams::common::sanitizeUtf8(response.lastInboundFailureStage));
-        out->set_last_inbound_failure(yams::common::sanitizeUtf8(response.lastInboundFailure));
+        YAMS_SET_UTF8(out, last_inbound_failure_stage, response.lastInboundFailureStage);
+        YAMS_SET_UTF8(out, last_inbound_failure, response.lastInboundFailure);
         out->set_last_inbound_failure_age_ms(response.lastInboundFailureAgeMs);
         out->set_apply_cycles(response.applyCycles);
         out->set_apply_failed_cycles(response.applyFailedCycles);
@@ -232,18 +258,17 @@ template <> struct ProtoBinding<MemorySyncResponse> {
         out->set_apply_failures_metadata(response.applyFailuresMetadata);
         out->set_apply_failures_vector(response.applyFailuresVector);
         out->set_apply_failures_topology(response.applyFailuresTopology);
-        out->set_last_apply_failure_stage(
-            yams::common::sanitizeUtf8(response.lastApplyFailureStage));
-        out->set_last_apply_failure(yams::common::sanitizeUtf8(response.lastApplyFailure));
+        YAMS_SET_UTF8(out, last_apply_failure_stage, response.lastApplyFailureStage);
+        YAMS_SET_UTF8(out, last_apply_failure, response.lastApplyFailure);
         out->set_last_apply_failure_age_ms(response.lastApplyFailureAgeMs);
         out->set_publish_skipped_cycles(response.publishSkippedCycles);
         out->set_publish_failed_cycles(response.publishFailedCycles);
         out->set_quarantined_writers(response.quarantinedWriters);
         out->set_outbound_sessions(response.outboundSessions);
         out->set_outbound_failures(response.outboundFailures);
-        out->set_last_outbound_failure(yams::common::sanitizeUtf8(response.lastOutboundFailure));
+        YAMS_SET_UTF8(out, last_outbound_failure, response.lastOutboundFailure);
         out->set_last_outbound_failure_age_ms(response.lastOutboundFailureAgeMs);
-        out->set_last_sync_error(yams::common::sanitizeUtf8(response.lastSyncError));
+        YAMS_SET_UTF8(out, last_sync_error, response.lastSyncError);
         out->set_last_sync_error_age_ms(response.lastSyncErrorAgeMs);
     }
     static MemorySyncResponse get(const Envelope& env) {
@@ -302,9 +327,9 @@ template <> struct ProtoBinding<GetResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGetResponse;
     static void set(Envelope& env, const GetResponse& r) {
         auto* o = env.mutable_get_response();
-        o->set_hash(yams::common::sanitizeUtf8(r.hash));
-        o->set_name(yams::common::sanitizeUtf8(r.name));
-        o->set_path(yams::common::sanitizeUtf8(r.path));
+        YAMS_SET_UTF8(o, hash, r.hash);
+        YAMS_SET_UTF8(o, name, r.name);
+        YAMS_SET_UTF8(o, path, r.path);
         o->set_compressed(r.compressed);
         if (r.compressionAlgorithm)
             o->set_compression_algorithm(*r.compressionAlgorithm);
@@ -332,10 +357,10 @@ template <> struct ProtoBinding<GetResponse> {
         if (r.hasContent)
             o->set_content(r.content);
         to_kv_pairs(r.metadata, o->mutable_metadata());
-        o->set_file_name(yams::common::sanitizeUtf8(r.fileName));
+        YAMS_SET_UTF8(o, file_name, r.fileName);
         o->set_size(r.size);
-        o->set_mime_type(yams::common::sanitizeUtf8(r.mimeType));
-        o->set_file_type(yams::common::sanitizeUtf8(r.fileType));
+        YAMS_SET_UTF8(o, mime_type, r.mimeType);
+        YAMS_SET_UTF8(o, file_type, r.fileType);
         o->set_created(r.created);
         o->set_modified(r.modified);
         o->set_indexed(r.indexed);
@@ -344,10 +369,10 @@ template <> struct ProtoBinding<GetResponse> {
         o->set_graph_enabled(r.graphEnabled);
         for (const auto& rel : r.related) {
             auto* e = o->add_related();
-            e->set_hash(yams::common::sanitizeUtf8(rel.hash));
-            e->set_path(yams::common::sanitizeUtf8(rel.path));
-            e->set_name(yams::common::sanitizeUtf8(rel.name));
-            e->set_relationship(yams::common::sanitizeUtf8(rel.relationship));
+            YAMS_SET_UTF8(e, hash, rel.hash);
+            YAMS_SET_UTF8(e, path, rel.path);
+            YAMS_SET_UTF8(e, name, rel.name);
+            YAMS_SET_UTF8(e, relationship, rel.relationship);
             e->set_distance(rel.distance);
             e->set_relevance_score(rel.relevanceScore);
         }
@@ -412,13 +437,13 @@ template <> struct ProtoBinding<SearchRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kSearchRequest;
     static void set(Envelope& env, const SearchRequest& r) {
         auto* o = env.mutable_search_request();
-        o->set_query(yams::common::sanitizeUtf8(r.query));
+        YAMS_SET_UTF8(o, query, r.query);
         o->set_limit(static_cast<uint32_t>(r.limit));
         o->set_fuzzy(r.fuzzy);
         o->set_literal_text(r.literalText);
         o->set_similarity(r.similarity);
         o->set_timeout_ms(static_cast<int64_t>(r.timeout.count()));
-        o->set_search_type(yams::common::sanitizeUtf8(r.searchType));
+        YAMS_SET_UTF8(o, search_type, r.searchType);
         o->set_paths_only(r.pathsOnly);
         o->set_show_hash(r.showHash);
         o->set_verbose(r.verbose);
@@ -427,34 +452,34 @@ template <> struct ProtoBinding<SearchRequest> {
         o->set_after_context(r.afterContext);
         o->set_before_context(r.beforeContext);
         o->set_context(r.context);
-        o->set_hash_query(yams::common::sanitizeUtf8(r.hashQuery));
-        o->set_path_pattern(yams::common::sanitizeUtf8(r.pathPattern));
+        YAMS_SET_UTF8(o, hash_query, r.hashQuery);
+        YAMS_SET_UTF8(o, path_pattern, r.pathPattern);
         set_string_list(r.pathPatterns, o->mutable_path_patterns());
-        o->set_scope_path_prefix(yams::common::sanitizeUtf8(r.scopePathPrefix));
+        YAMS_SET_UTF8(o, scope_path_prefix, r.scopePathPrefix);
         set_string_list(r.tags, o->mutable_tags());
         o->set_match_all_tags(r.matchAllTags);
-        o->set_extension(yams::common::sanitizeUtf8(r.extension));
-        o->set_mime_type(yams::common::sanitizeUtf8(r.mimeType));
-        o->set_file_type(yams::common::sanitizeUtf8(r.fileType));
+        YAMS_SET_UTF8(o, extension, r.extension);
+        YAMS_SET_UTF8(o, mime_type, r.mimeType);
+        YAMS_SET_UTF8(o, file_type, r.fileType);
         o->set_text_only(r.textOnly);
         o->set_binary_only(r.binaryOnly);
-        o->set_created_after(yams::common::sanitizeUtf8(r.createdAfter));
-        o->set_created_before(yams::common::sanitizeUtf8(r.createdBefore));
-        o->set_modified_after(yams::common::sanitizeUtf8(r.modifiedAfter));
-        o->set_modified_before(yams::common::sanitizeUtf8(r.modifiedBefore));
-        o->set_indexed_after(yams::common::sanitizeUtf8(r.indexedAfter));
-        o->set_indexed_before(yams::common::sanitizeUtf8(r.indexedBefore));
+        YAMS_SET_UTF8(o, created_after, r.createdAfter);
+        YAMS_SET_UTF8(o, created_before, r.createdBefore);
+        YAMS_SET_UTF8(o, modified_after, r.modifiedAfter);
+        YAMS_SET_UTF8(o, modified_before, r.modifiedBefore);
+        YAMS_SET_UTF8(o, indexed_after, r.indexedAfter);
+        YAMS_SET_UTF8(o, indexed_before, r.indexedBefore);
         o->set_vector_stage_timeout_ms(r.vectorStageTimeoutMs);
         o->set_keyword_stage_timeout_ms(r.keywordStageTimeoutMs);
         o->set_snippet_hydration_timeout_ms(r.snippetHydrationTimeoutMs);
         if (r.useSession && !r.sessionName.empty()) {
-            o->set_session_id(yams::common::sanitizeUtf8(r.sessionName));
+            YAMS_SET_UTF8(o, session_id, r.sessionName);
         }
         if (!r.instanceId.empty()) {
-            o->set_instance_id(yams::common::sanitizeUtf8(r.instanceId));
+            YAMS_SET_UTF8(o, instance_id, r.instanceId);
         }
         if (!r.collection.empty()) {
-            o->set_collection(yams::common::sanitizeUtf8(r.collection));
+            YAMS_SET_UTF8(o, collection, r.collection);
         }
     }
     static SearchRequest get(const Envelope& env) {
@@ -509,25 +534,25 @@ template <> struct ProtoBinding<GetRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGetRequest;
     static void set(Envelope& env, const GetRequest& r) {
         auto* o = env.mutable_get_request();
-        o->set_hash(yams::common::sanitizeUtf8(r.hash));
+        YAMS_SET_UTF8(o, hash, r.hash);
         o->set_accept_compressed(r.acceptCompressed);
-        o->set_name(yams::common::sanitizeUtf8(r.name));
+        YAMS_SET_UTF8(o, name, r.name);
         o->set_by_name(r.byName);
-        o->set_file_type(yams::common::sanitizeUtf8(r.fileType));
-        o->set_mime_type(yams::common::sanitizeUtf8(r.mimeType));
-        o->set_extension(yams::common::sanitizeUtf8(r.extension));
+        YAMS_SET_UTF8(o, file_type, r.fileType);
+        YAMS_SET_UTF8(o, mime_type, r.mimeType);
+        YAMS_SET_UTF8(o, extension, r.extension);
         o->set_binary_only(r.binaryOnly);
         o->set_text_only(r.textOnly);
-        o->set_created_after(yams::common::sanitizeUtf8(r.createdAfter));
-        o->set_created_before(yams::common::sanitizeUtf8(r.createdBefore));
-        o->set_modified_after(yams::common::sanitizeUtf8(r.modifiedAfter));
-        o->set_modified_before(yams::common::sanitizeUtf8(r.modifiedBefore));
-        o->set_indexed_after(yams::common::sanitizeUtf8(r.indexedAfter));
-        o->set_indexed_before(yams::common::sanitizeUtf8(r.indexedBefore));
+        YAMS_SET_UTF8(o, created_after, r.createdAfter);
+        YAMS_SET_UTF8(o, created_before, r.createdBefore);
+        YAMS_SET_UTF8(o, modified_after, r.modifiedAfter);
+        YAMS_SET_UTF8(o, modified_before, r.modifiedBefore);
+        YAMS_SET_UTF8(o, indexed_after, r.indexedAfter);
+        YAMS_SET_UTF8(o, indexed_before, r.indexedBefore);
         o->set_latest(r.latest);
         o->set_oldest(r.oldest);
         o->set_version(r.version);
-        o->set_output_path(yams::common::sanitizeUtf8(r.outputPath));
+        YAMS_SET_UTF8(o, output_path, r.outputPath);
         o->set_metadata_only(r.metadataOnly);
         o->set_include_content(r.includeContent);
         o->set_max_bytes(r.maxBytes);
@@ -699,8 +724,8 @@ template <> struct ProtoBinding<ListRequest> {
         o->set_offset(r.offset);
         o->set_recent_count(r.recentCount);
         o->set_recent(r.recent);
-        o->set_format(yams::common::sanitizeUtf8(r.format));
-        o->set_sort_by(yams::common::sanitizeUtf8(r.sortBy));
+        YAMS_SET_UTF8(o, format, r.format);
+        YAMS_SET_UTF8(o, sort_by, r.sortBy);
         o->set_reverse(r.reverse);
         o->set_verbose(r.verbose);
         o->set_show_snippets(r.showSnippets);
@@ -709,36 +734,36 @@ template <> struct ProtoBinding<ListRequest> {
         o->set_group_by_session(r.groupBySession);
         o->set_snippet_length(r.snippetLength);
         o->set_no_snippets(r.noSnippets);
-        o->set_file_type(yams::common::sanitizeUtf8(r.fileType));
-        o->set_mime_type(yams::common::sanitizeUtf8(r.mimeType));
-        o->set_extensions(yams::common::sanitizeUtf8(r.extensions));
+        YAMS_SET_UTF8(o, file_type, r.fileType);
+        YAMS_SET_UTF8(o, mime_type, r.mimeType);
+        YAMS_SET_UTF8(o, extensions, r.extensions);
         o->set_binary_only(r.binaryOnly);
         o->set_text_only(r.textOnly);
-        o->set_created_after(yams::common::sanitizeUtf8(r.createdAfter));
-        o->set_created_before(yams::common::sanitizeUtf8(r.createdBefore));
-        o->set_modified_after(yams::common::sanitizeUtf8(r.modifiedAfter));
-        o->set_modified_before(yams::common::sanitizeUtf8(r.modifiedBefore));
-        o->set_indexed_after(yams::common::sanitizeUtf8(r.indexedAfter));
-        o->set_indexed_before(yams::common::sanitizeUtf8(r.indexedBefore));
+        YAMS_SET_UTF8(o, created_after, r.createdAfter);
+        YAMS_SET_UTF8(o, created_before, r.createdBefore);
+        YAMS_SET_UTF8(o, modified_after, r.modifiedAfter);
+        YAMS_SET_UTF8(o, modified_before, r.modifiedBefore);
+        YAMS_SET_UTF8(o, indexed_after, r.indexedAfter);
+        YAMS_SET_UTF8(o, indexed_before, r.indexedBefore);
         o->set_show_changes(r.showChanges);
-        o->set_since_time(yams::common::sanitizeUtf8(r.sinceTime));
+        YAMS_SET_UTF8(o, since_time, r.sinceTime);
         o->set_show_diff_tags(r.showDiffTags);
         o->set_show_deleted(r.showDeleted);
-        o->set_change_window(yams::common::sanitizeUtf8(r.changeWindow));
+        YAMS_SET_UTF8(o, change_window, r.changeWindow);
         set_string_list(r.tags, o->mutable_tags());
-        o->set_filter_tags(yams::common::sanitizeUtf8(r.filterTags));
+        YAMS_SET_UTF8(o, filter_tags, r.filterTags);
         o->set_match_all_tags(r.matchAllTags);
-        o->set_name_pattern(yams::common::sanitizeUtf8(r.namePattern));
+        YAMS_SET_UTF8(o, name_pattern, r.namePattern);
         o->set_paths_only(r.pathsOnly);
         // Metadata key-value filters
         to_kv_pairs(r.metadataFilters, o->mutable_metadata_filters());
         o->set_match_all_metadata(r.matchAllMetadata);
         o->set_latest_per_name(r.latestPerName);
         if (!r.collection.empty()) {
-            o->set_collection(yams::common::sanitizeUtf8(r.collection));
+            YAMS_SET_UTF8(o, collection, r.collection);
         }
         if (!r.ifNoneMatch.empty()) {
-            o->set_if_none_match(yams::common::sanitizeUtf8(r.ifNoneMatch));
+            YAMS_SET_UTF8(o, if_none_match, r.ifNoneMatch);
         }
         if (r.waitTimeoutMs > 0) {
             o->set_wait_timeout_ms(r.waitTimeoutMs);
@@ -747,10 +772,10 @@ template <> struct ProtoBinding<ListRequest> {
             o->set_after_seq(r.afterSeq);
         }
         if (!r.sessionId.empty()) {
-            o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
+            YAMS_SET_UTF8(o, session_id, r.sessionId);
         }
         if (!r.instanceId.empty()) {
-            o->set_instance_id(yams::common::sanitizeUtf8(r.instanceId));
+            YAMS_SET_UTF8(o, instance_id, r.instanceId);
         }
     }
     static ListRequest get(const Envelope& env) {
@@ -948,26 +973,26 @@ template <> struct ProtoBinding<AddDocumentRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kAddDocumentRequest;
     static void set(Envelope& env, const AddDocumentRequest& r) {
         auto* o = env.mutable_add_document_request();
-        o->set_path(yams::common::sanitizeUtf8(r.path));
-        o->set_content(yams::common::sanitizeUtf8(r.content));
-        o->set_name(yams::common::sanitizeUtf8(r.name));
+        YAMS_SET_UTF8(o, path, r.path);
+        YAMS_SET_UTF8(o, content, r.content);
+        YAMS_SET_UTF8(o, name, r.name);
         set_string_list(r.tags, o->mutable_tags());
         to_kv_pairs(r.metadata, o->mutable_metadata());
         o->set_recursive(r.recursive);
         o->set_include_hidden(r.includeHidden);
         set_string_list(r.includePatterns, o->mutable_include_patterns());
         set_string_list(r.excludePatterns, o->mutable_exclude_patterns());
-        o->set_collection(yams::common::sanitizeUtf8(r.collection));
-        o->set_snapshot_id(yams::common::sanitizeUtf8(r.snapshotId));
-        o->set_snapshot_label(yams::common::sanitizeUtf8(r.snapshotLabel));
-        o->set_mime_type(yams::common::sanitizeUtf8(r.mimeType));
+        YAMS_SET_UTF8(o, collection, r.collection);
+        YAMS_SET_UTF8(o, snapshot_id, r.snapshotId);
+        YAMS_SET_UTF8(o, snapshot_label, r.snapshotLabel);
+        YAMS_SET_UTF8(o, mime_type, r.mimeType);
         o->set_disable_auto_mime(r.disableAutoMime);
         o->set_no_embeddings(r.noEmbeddings);
         o->set_wait_for_processing(r.waitForProcessing);
         o->set_wait_timeout_seconds(r.waitTimeoutSeconds);
         o->set_ttl_seconds(r.ttlSeconds);
         if (!r.expectHash.empty()) {
-            o->set_expect_hash(yams::common::sanitizeUtf8(r.expectHash));
+            YAMS_SET_UTF8(o, expect_hash, r.expectHash);
         }
         if (r.immutable) {
             o->set_immutable(true);
@@ -977,14 +1002,14 @@ template <> struct ProtoBinding<AddDocumentRequest> {
             o->set_max_active_leases(r.maxActiveLeases);
         }
         if (!r.leasePrefix.empty()) {
-            o->set_lease_prefix(yams::common::sanitizeUtf8(r.leasePrefix));
+            YAMS_SET_UTF8(o, lease_prefix, r.leasePrefix);
         }
         to_kv_pairs(r.leaseMetadataFilters, o->mutable_lease_metadata_filters());
         if (!r.sessionId.empty()) {
-            o->set_session_id(yams::common::sanitizeUtf8(r.sessionId));
+            YAMS_SET_UTF8(o, session_id, r.sessionId);
         }
         if (!r.instanceId.empty()) {
-            o->set_instance_id(yams::common::sanitizeUtf8(r.instanceId));
+            YAMS_SET_UTF8(o, instance_id, r.instanceId);
         }
     }
     static AddDocumentRequest get(const Envelope& env) {
@@ -1024,8 +1049,8 @@ template <> struct ProtoBinding<GrepRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGrepRequest;
     static void set(Envelope& env, const GrepRequest& r) {
         auto* o = env.mutable_grep_request();
-        o->set_pattern(yams::common::sanitizeUtf8(r.pattern));
-        o->set_path(yams::common::sanitizeUtf8(r.path));
+        YAMS_SET_UTF8(o, pattern, r.pattern);
+        YAMS_SET_UTF8(o, path, r.path);
         set_string_list(r.paths, o->mutable_paths());
         o->set_case_insensitive(r.caseInsensitive);
         o->set_invert_match(r.invertMatch);
@@ -1046,19 +1071,19 @@ template <> struct ProtoBinding<GrepRequest> {
         o->set_semantic_limit(static_cast<uint64_t>(r.semanticLimit));
         set_string_list(r.filterTags, o->mutable_filter_tags());
         o->set_match_all_tags(r.matchAllTags);
-        o->set_color_mode(yams::common::sanitizeUtf8(r.colorMode));
+        YAMS_SET_UTF8(o, color_mode, r.colorMode);
         o->set_before_context(r.beforeContext);
         o->set_after_context(r.afterContext);
         o->set_show_diff(r.showDiff);
-        o->set_scope_path_prefix(yams::common::sanitizeUtf8(r.scopePathPrefix));
+        YAMS_SET_UTF8(o, scope_path_prefix, r.scopePathPrefix);
         if (r.resultLimit) {
             o->set_result_limit(static_cast<uint64_t>(*r.resultLimit));
         }
         if (r.useSession && !r.sessionName.empty()) {
-            o->set_session_id(yams::common::sanitizeUtf8(r.sessionName));
+            YAMS_SET_UTF8(o, session_id, r.sessionName);
         }
         if (!r.instanceId.empty()) {
-            o->set_instance_id(yams::common::sanitizeUtf8(r.instanceId));
+            YAMS_SET_UTF8(o, instance_id, r.instanceId);
         }
     }
     static GrepRequest get(const Envelope& env) {
@@ -1107,9 +1132,9 @@ template <> struct ProtoBinding<UpdateDocumentRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kUpdateDocumentRequest;
     static void set(Envelope& env, const UpdateDocumentRequest& r) {
         auto* o = env.mutable_update_document_request();
-        o->set_hash(yams::common::sanitizeUtf8(r.hash));
-        o->set_name(yams::common::sanitizeUtf8(r.name));
-        o->set_new_content(yams::common::sanitizeUtf8(r.newContent));
+        YAMS_SET_UTF8(o, hash, r.hash);
+        YAMS_SET_UTF8(o, name, r.name);
+        YAMS_SET_UTF8(o, new_content, r.newContent);
         set_string_list(r.addTags, o->mutable_add_tags());
         set_string_list(r.removeTags, o->mutable_remove_tags());
         to_kv_pairs(r.metadata, o->mutable_metadata());
@@ -1118,8 +1143,8 @@ template <> struct ProtoBinding<UpdateDocumentRequest> {
         o->set_verbose(r.verbose);
         for (const auto& [key, value] : r.expectMetadata) {
             auto* kv = o->add_expect_metadata();
-            kv->set_key(yams::common::sanitizeUtf8(key));
-            kv->set_value(yams::common::sanitizeUtf8(value));
+            YAMS_SET_UTF8(kv, key, key);
+            YAMS_SET_UTF8(kv, value, value);
         }
     }
     static UpdateDocumentRequest get(const Envelope& env) {
@@ -1146,9 +1171,9 @@ template <> struct ProtoBinding<DownloadRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kDownloadRequest;
     static void set(Envelope& env, const DownloadRequest& r) {
         auto* o = env.mutable_download_request();
-        o->set_url(yams::common::sanitizeUtf8(r.url));
-        o->set_output_path(yams::common::sanitizeUtf8(r.outputPath));
-        o->set_checksum(yams::common::sanitizeUtf8(r.checksum));
+        YAMS_SET_UTF8(o, url, r.url);
+        YAMS_SET_UTF8(o, output_path, r.outputPath);
+        YAMS_SET_UTF8(o, checksum, r.checksum);
         set_string_list(r.tags, o->mutable_tags());
         to_kv_pairs(r.metadata, o->mutable_metadata());
         o->set_quiet(r.quiet);
@@ -1170,7 +1195,7 @@ template <> struct ProtoBinding<DownloadStatusRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kDownloadStatusRequest;
     static void set(Envelope& env, const DownloadStatusRequest& r) {
         auto* o = env.mutable_download_status_request();
-        o->set_job_id(yams::common::sanitizeUtf8(r.jobId));
+        YAMS_SET_UTF8(o, job_id, r.jobId);
     }
     static DownloadStatusRequest get(const Envelope& env) {
         const auto& i = env.download_status_request();
@@ -1184,7 +1209,7 @@ template <> struct ProtoBinding<CancelDownloadJobRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kCancelDownloadJobRequest;
     static void set(Envelope& env, const CancelDownloadJobRequest& r) {
         auto* o = env.mutable_cancel_download_job_request();
-        o->set_job_id(yams::common::sanitizeUtf8(r.jobId));
+        YAMS_SET_UTF8(o, job_id, r.jobId);
     }
     static CancelDownloadJobRequest get(const Envelope& env) {
         const auto& i = env.cancel_download_job_request();
@@ -1382,15 +1407,16 @@ template <> struct ProtoBinding<SearchResponse> {
         auto* o = env.mutable_search_response();
         o->set_total_count(static_cast<uint64_t>(r.totalCount));
         o->set_elapsed_ms(static_cast<int64_t>(r.elapsed.count()));
-        o->set_trace_id(yams::common::sanitizeUtf8(r.traceId));
-        o->set_query_info(yams::common::sanitizeUtf8(r.queryInfo));
+        YAMS_SET_UTF8(o, trace_id, r.traceId);
+        YAMS_SET_UTF8(o, query_info, r.queryInfo);
         to_kv_pairs(r.searchStats, o->mutable_search_stats());
+        o->mutable_results()->Reserve(size_to_proto_reserve(r.results.size()));
         for (const auto& s : r.results) {
             auto* pr = o->add_results();
-            pr->set_id(yams::common::sanitizeUtf8(s.id));
-            pr->set_path(yams::common::sanitizeUtf8(s.path));
-            pr->set_title(yams::common::sanitizeUtf8(s.title));
-            pr->set_snippet(yams::common::sanitizeUtf8(s.snippet));
+            YAMS_SET_UTF8(pr, id, s.id);
+            YAMS_SET_UTF8(pr, path, s.path);
+            YAMS_SET_UTF8(pr, title, s.title);
+            YAMS_SET_UTF8(pr, snippet, s.snippet);
             pr->set_score(s.score);
             to_kv_pairs(s.metadata, pr->mutable_metadata());
         }
@@ -1478,8 +1504,9 @@ template <> struct ProtoBinding<ListResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kListResponse;
     static void set(Envelope& env, const ListResponse& r) {
         auto* o = env.mutable_list_response();
-        o->set_query_info(yams::common::sanitizeUtf8(r.queryInfo));
+        YAMS_SET_UTF8(o, query_info, r.queryInfo);
         to_kv_pairs(r.listStats, o->mutable_list_stats());
+        o->mutable_items()->Reserve(size_to_proto_reserve(r.items.size()));
         for (const auto& e : r.items) {
             auto* le = o->add_items();
             le->set_hash(e.hash);
@@ -1509,7 +1536,7 @@ template <> struct ProtoBinding<ListResponse> {
             o->set_change_seq(r.changeSeq);
         }
         if (!r.etag.empty()) {
-            o->set_etag(yams::common::sanitizeUtf8(r.etag));
+            YAMS_SET_UTF8(o, etag, r.etag);
         }
         if (r.unchanged) {
             o->set_unchanged(true);
@@ -2102,6 +2129,7 @@ template <> struct ProtoBinding<GrepResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGrepResponse;
     static void set(Envelope& env, const GrepResponse& r) {
         auto* o = env.mutable_grep_response();
+        o->mutable_matches()->Reserve(size_to_proto_reserve(r.matches.size()));
         for (const auto& match : r.matches) {
             auto* m = o->add_matches();
             m->set_file(match.file);
@@ -2245,7 +2273,7 @@ template <> struct ProtoBinding<UpdateDocumentResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kUpdateDocumentResponse;
     static void set(Envelope& env, const UpdateDocumentResponse& r) {
         auto* o = env.mutable_update_document_response();
-        o->set_hash(yams::common::sanitizeUtf8(r.hash));
+        YAMS_SET_UTF8(o, hash, r.hash);
         o->set_updated(r.contentUpdated || r.metadataUpdated || r.tagsUpdated);
         o->set_content_updated(r.contentUpdated);
         o->set_metadata_updated(r.metadataUpdated);
@@ -2336,16 +2364,16 @@ template <> struct ProtoBinding<DownloadResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kDownloadResponse;
     static void set(Envelope& env, const DownloadResponse& r) {
         auto* o = env.mutable_download_response();
-        o->set_url(yams::common::sanitizeUtf8(r.url));
-        o->set_path(yams::common::sanitizeUtf8(r.localPath));
-        o->set_hash(yams::common::sanitizeUtf8(r.hash));
-        o->set_job_id(yams::common::sanitizeUtf8(r.jobId));
-        o->set_state(yams::common::sanitizeUtf8(r.state));
+        YAMS_SET_UTF8(o, url, r.url);
+        YAMS_SET_UTF8(o, path, r.localPath);
+        YAMS_SET_UTF8(o, hash, r.hash);
+        YAMS_SET_UTF8(o, job_id, r.jobId);
+        YAMS_SET_UTF8(o, state, r.state);
         o->set_created_at_ms(r.createdAtMs);
         o->set_updated_at_ms(r.updatedAtMs);
         o->set_size(static_cast<uint64_t>(r.size));
         o->set_success(r.success);
-        o->set_error(yams::common::sanitizeUtf8(r.error));
+        YAMS_SET_UTF8(o, error, r.error);
     }
     static DownloadResponse get(const Envelope& env) {
         const auto& i = env.download_response();
@@ -2370,16 +2398,16 @@ template <> struct ProtoBinding<ListDownloadJobsResponse> {
         auto* o = env.mutable_list_download_jobs_response();
         for (const auto& job : r.jobs) {
             auto* item = o->add_jobs();
-            item->set_url(yams::common::sanitizeUtf8(job.url));
-            item->set_path(yams::common::sanitizeUtf8(job.localPath));
-            item->set_hash(yams::common::sanitizeUtf8(job.hash));
-            item->set_job_id(yams::common::sanitizeUtf8(job.jobId));
-            item->set_state(yams::common::sanitizeUtf8(job.state));
+            YAMS_SET_UTF8(item, url, job.url);
+            YAMS_SET_UTF8(item, path, job.localPath);
+            YAMS_SET_UTF8(item, hash, job.hash);
+            YAMS_SET_UTF8(item, job_id, job.jobId);
+            YAMS_SET_UTF8(item, state, job.state);
             item->set_created_at_ms(job.createdAtMs);
             item->set_updated_at_ms(job.updatedAtMs);
             item->set_size(static_cast<uint64_t>(job.size));
             item->set_success(job.success);
-            item->set_error(yams::common::sanitizeUtf8(job.error));
+            YAMS_SET_UTF8(item, error, job.error);
         }
     }
     static ListDownloadJobsResponse get(const Envelope& env) {
@@ -2821,19 +2849,19 @@ template <> struct ProtoBinding<GraphLinkRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphLinkRequest;
     static void set(Envelope& env, const GraphLinkRequest& r) {
         auto* o = env.mutable_graph_link_request();
-        o->set_src(yams::common::sanitizeUtf8(r.src));
-        o->set_dst(yams::common::sanitizeUtf8(r.dst));
-        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        YAMS_SET_UTF8(o, src, r.src);
+        YAMS_SET_UTF8(o, dst, r.dst);
+        YAMS_SET_UTF8(o, relation, r.relation);
         o->set_weight(r.weight);
-        o->set_ns(yams::common::sanitizeUtf8(r.ns));
-        o->set_note(yams::common::sanitizeUtf8(r.note));
+        YAMS_SET_UTF8(o, ns, r.ns);
+        YAMS_SET_UTF8(o, note, r.note);
         o->mutable_properties()->Reserve(static_cast<int>(r.properties.size()));
         for (const auto& [key, value] : r.properties) {
             auto* kv = o->add_properties();
-            kv->set_key(yams::common::sanitizeUtf8(key));
-            kv->set_value(yams::common::sanitizeUtf8(value));
+            YAMS_SET_UTF8(kv, key, key);
+            YAMS_SET_UTF8(kv, value, value);
         }
-        o->set_cwd(yams::common::sanitizeUtf8(r.cwd));
+        YAMS_SET_UTF8(o, cwd, r.cwd);
     }
     static GraphLinkRequest get(const Envelope& env) {
         const auto& i = env.graph_link_request();
@@ -2857,11 +2885,11 @@ template <> struct ProtoBinding<GraphLinkResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphLinkResponse;
     static void set(Envelope& env, const GraphLinkResponse& r) {
         auto* o = env.mutable_graph_link_response();
-        o->set_src_node_key(yams::common::sanitizeUtf8(r.srcNodeKey));
-        o->set_dst_node_key(yams::common::sanitizeUtf8(r.dstNodeKey));
-        o->set_relation(yams::common::sanitizeUtf8(r.relation));
+        YAMS_SET_UTF8(o, src_node_key, r.srcNodeKey);
+        YAMS_SET_UTF8(o, dst_node_key, r.dstNodeKey);
+        YAMS_SET_UTF8(o, relation, r.relation);
         o->set_weight(r.weight);
-        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        YAMS_SET_UTF8(o, ns, r.ns);
         o->set_success(r.success);
         o->set_inserted(r.inserted);
         o->set_updated(r.updated);
@@ -2871,24 +2899,24 @@ template <> struct ProtoBinding<GraphLinkResponse> {
         o->set_nodes_skipped(r.nodesSkipped);
         for (const auto& c : r.nsConflicts) {
             auto* wire = o->add_ns_conflicts();
-            wire->set_kind(yams::common::sanitizeUtf8(c.kind));
-            wire->set_node_key(yams::common::sanitizeUtf8(c.nodeKey));
-            wire->set_src_node_key(yams::common::sanitizeUtf8(c.srcNodeKey));
-            wire->set_dst_node_key(yams::common::sanitizeUtf8(c.dstNodeKey));
-            wire->set_relation(yams::common::sanitizeUtf8(c.relation));
-            wire->set_existing_ns(yams::common::sanitizeUtf8(c.existingNs));
-            wire->set_requested_ns(yams::common::sanitizeUtf8(c.requestedNs));
-            wire->set_reason(yams::common::sanitizeUtf8(c.reason));
+            YAMS_SET_UTF8(wire, kind, c.kind);
+            YAMS_SET_UTF8(wire, node_key, c.nodeKey);
+            YAMS_SET_UTF8(wire, src_node_key, c.srcNodeKey);
+            YAMS_SET_UTF8(wire, dst_node_key, c.dstNodeKey);
+            YAMS_SET_UTF8(wire, relation, c.relation);
+            YAMS_SET_UTF8(wire, existing_ns, c.existingNs);
+            YAMS_SET_UTF8(wire, requested_ns, c.requestedNs);
+            YAMS_SET_UTF8(wire, reason, c.reason);
         }
         for (const auto& edge : r.unresolvedEdges) {
             auto* wire = o->add_unresolved_edges();
-            wire->set_src_node_key(yams::common::sanitizeUtf8(edge.srcNodeKey));
-            wire->set_dst_node_key(yams::common::sanitizeUtf8(edge.dstNodeKey));
-            wire->set_relation(yams::common::sanitizeUtf8(edge.relation));
+            YAMS_SET_UTF8(wire, src_node_key, edge.srcNodeKey);
+            YAMS_SET_UTF8(wire, dst_node_key, edge.dstNodeKey);
+            YAMS_SET_UTF8(wire, relation, edge.relation);
             wire->set_src_missing(edge.srcMissing);
             wire->set_dst_missing(edge.dstMissing);
         }
-        o->set_properties_json(yams::common::sanitizeUtf8(r.propertiesJson));
+        YAMS_SET_UTF8(o, properties_json, r.propertiesJson);
     }
     static GraphLinkResponse get(const Envelope& env) {
         const auto& i = env.graph_link_response();
@@ -2926,12 +2954,12 @@ template <> struct ProtoBinding<GraphUnlinkRequest> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphUnlinkRequest;
     static void set(Envelope& env, const GraphUnlinkRequest& r) {
         auto* o = env.mutable_graph_unlink_request();
-        o->set_src(yams::common::sanitizeUtf8(r.src));
-        o->set_dst(yams::common::sanitizeUtf8(r.dst));
-        o->set_relation(yams::common::sanitizeUtf8(r.relation));
-        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        YAMS_SET_UTF8(o, src, r.src);
+        YAMS_SET_UTF8(o, dst, r.dst);
+        YAMS_SET_UTF8(o, relation, r.relation);
+        YAMS_SET_UTF8(o, ns, r.ns);
         o->set_dry_run(r.dryRun);
-        o->set_cwd(yams::common::sanitizeUtf8(r.cwd));
+        YAMS_SET_UTF8(o, cwd, r.cwd);
     }
     static GraphUnlinkRequest get(const Envelope& env) {
         const auto& i = env.graph_unlink_request();
@@ -2950,14 +2978,14 @@ template <> struct ProtoBinding<GraphUnlinkResponse> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kGraphUnlinkResponse;
     static void set(Envelope& env, const GraphUnlinkResponse& r) {
         auto* o = env.mutable_graph_unlink_response();
-        o->set_src_node_key(yams::common::sanitizeUtf8(r.srcNodeKey));
-        o->set_dst_node_key(yams::common::sanitizeUtf8(r.dstNodeKey));
-        o->set_relation(yams::common::sanitizeUtf8(r.relation));
-        o->set_ns(yams::common::sanitizeUtf8(r.ns));
+        YAMS_SET_UTF8(o, src_node_key, r.srcNodeKey);
+        YAMS_SET_UTF8(o, dst_node_key, r.dstNodeKey);
+        YAMS_SET_UTF8(o, relation, r.relation);
+        YAMS_SET_UTF8(o, ns, r.ns);
         o->set_matched(r.matched);
         o->set_removed(r.removed);
         o->set_refused(r.refused);
-        o->set_refuse_reason(yams::common::sanitizeUtf8(r.refuseReason));
+        YAMS_SET_UTF8(o, refuse_reason, r.refuseReason);
         o->set_dry_run(r.dryRun);
     }
     static GraphUnlinkResponse get(const Envelope& env) {
@@ -3771,14 +3799,14 @@ template <> struct ProtoBinding<RepairEvent> {
     static constexpr Envelope::PayloadCase case_v = Envelope::kRepairEvent;
     static void set(Envelope& env, const RepairEvent& r) {
         auto* o = env.mutable_repair_event();
-        o->set_phase(yams::common::sanitizeUtf8(r.phase));
-        o->set_operation(yams::common::sanitizeUtf8(r.operation));
+        YAMS_SET_UTF8(o, phase, r.phase);
+        YAMS_SET_UTF8(o, operation, r.operation);
         o->set_processed(r.processed);
         o->set_total(r.total);
         o->set_succeeded(r.succeeded);
         o->set_failed(r.failed);
         o->set_skipped(r.skipped);
-        o->set_message(yams::common::sanitizeUtf8(r.message));
+        YAMS_SET_UTF8(o, message, r.message);
     }
     static RepairEvent get(const Envelope& env) {
         const auto& i = env.repair_event();
@@ -3807,12 +3835,12 @@ template <> struct ProtoBinding<RepairResponse> {
         set_string_list(r.errors, o->mutable_errors());
         for (const auto& op : r.operationResults) {
             auto* op_pb = o->add_operation_results();
-            op_pb->set_operation(yams::common::sanitizeUtf8(op.operation));
+            YAMS_SET_UTF8(op_pb, operation, op.operation);
             op_pb->set_processed(op.processed);
             op_pb->set_succeeded(op.succeeded);
             op_pb->set_failed(op.failed);
             op_pb->set_skipped(op.skipped);
-            op_pb->set_message(yams::common::sanitizeUtf8(op.message));
+            YAMS_SET_UTF8(op_pb, message, op.message);
         }
     }
     static RepairResponse get(const Envelope& env) {
@@ -3859,8 +3887,45 @@ static Result<void> encode_variant_into(Envelope& env, const Variant& v) {
 
 namespace {
 
-Result<Envelope> build_envelope(const Message& msg) {
-    Envelope env;
+// Thread-local initial buffer backing temporary protobuf Arenas in encode_payload_into() and
+// decode_payload(). Using TLS avoids 16 KiB stack frames and avoids per-call zero-initialization
+// under -ftrivial-auto-var-init=zero, while Arena handles overflow allocations and O(1) teardown.
+constexpr std::size_t kProtoArenaInitialBytes = 16384;
+
+struct ScopedProtoArena {
+    alignas(8) static thread_local std::array<char, kProtoArenaInitialBytes> tlBuffer;
+    static thread_local bool tlInUse;
+
+    bool ownsTl{false};
+    std::optional<google::protobuf::Arena> arena;
+
+    ScopedProtoArena() {
+        if (!tlInUse) {
+            tlInUse = true;
+            ownsTl = true;
+            arena.emplace(tlBuffer.data(), tlBuffer.size());
+        } else {
+            arena.emplace();
+        }
+    }
+
+    ~ScopedProtoArena() {
+        arena.reset();
+        if (ownsTl) {
+            tlInUse = false;
+        }
+    }
+
+    ScopedProtoArena(const ScopedProtoArena&) = delete;
+    ScopedProtoArena& operator=(const ScopedProtoArena&) = delete;
+
+    google::protobuf::Arena* get() noexcept { return &*arena; }
+};
+
+alignas(8) thread_local std::array<char, kProtoArenaInitialBytes> ScopedProtoArena::tlBuffer{};
+thread_local bool ScopedProtoArena::tlInUse{false};
+
+Result<void> populate_envelope(Envelope& env, const Message& msg) {
     env.set_version(PROTOCOL_VERSION);
     env.set_request_id(msg.requestId);
     if (msg.sessionId)
@@ -3868,50 +3933,95 @@ Result<Envelope> build_envelope(const Message& msg) {
     if (msg.clientVersion)
         env.set_client_version(*msg.clientVersion);
     env.set_expects_streaming_response(msg.expectsStreamingResponse);
-    spdlog::debug("encode_payload: payload={} expects_streaming_response={} request_id={}",
-                  (std::holds_alternative<Request>(msg.payload)
-                       ? static_cast<int>(getMessageType(std::get<Request>(msg.payload)))
-                       : static_cast<int>(getMessageType(std::get<Response>(msg.payload)))),
-                  msg.expectsStreamingResponse, msg.requestId);
+    const bool debugLog = spdlog::should_log(spdlog::level::debug);
+    if (debugLog) {
+        spdlog::debug("encode_payload: payload={} expects_streaming_response={} request_id={}",
+                      (std::holds_alternative<Request>(msg.payload)
+                           ? static_cast<int>(getMessageType(std::get<Request>(msg.payload)))
+                           : static_cast<int>(getMessageType(std::get<Response>(msg.payload)))),
+                      msg.expectsStreamingResponse, msg.requestId);
+    }
 
     if (std::holds_alternative<Request>(msg.payload)) {
         const auto& req = std::get<Request>(msg.payload);
-        // Best-effort debug: log message type before encoding
-        spdlog::debug("encode_payload: request type={} request_id={}",
-                      static_cast<int>(getMessageType(req)), msg.requestId);
-        auto r = encode_variant_into(env, req);
-        if (!r)
-            return r.error();
-    } else {
-        const auto& res = std::get<Response>(msg.payload);
+        if (debugLog) {
+            spdlog::debug("encode_payload: request type={} request_id={}",
+                          static_cast<int>(getMessageType(req)), msg.requestId);
+        }
+        return encode_variant_into(env, req);
+    }
+    const auto& res = std::get<Response>(msg.payload);
+    if (debugLog) {
         spdlog::debug("encode_payload: response type={} request_id={}",
                       static_cast<int>(getMessageType(res)), msg.requestId);
-        auto r = encode_variant_into(env, res);
-        if (!r)
-            return r.error();
     }
-
-    return env;
+    return encode_variant_into(env, res);
 }
+
+template <typename... Ts> consteval std::size_t max_payload_case_for(std::variant<Ts...>*) {
+    std::size_t maxVal = 0;
+    auto update = [&]<typename T>() {
+        if constexpr (HasProtoBinding<T>) {
+            const auto v = static_cast<std::size_t>(ProtoBinding<T>::case_v);
+            if (v > maxVal) {
+                maxVal = v;
+            }
+        }
+    };
+    (update.template operator()<Ts>(), ...);
+    return maxVal;
+}
+
+constexpr std::size_t kMaxPayloadCase =
+    std::max(max_payload_case_for(static_cast<Request*>(nullptr)),
+             max_payload_case_for(static_cast<Response*>(nullptr)));
+
+using DecodeEntryFn = void (*)(const Envelope&, std::variant<Request, Response>&);
+
+template <typename Variant, typename... Ts>
+consteval void fill_decode_table(std::array<DecodeEntryFn, kMaxPayloadCase + 1>& table,
+                                 std::variant<Ts...>*) {
+    auto add = [&]<typename T>() {
+        if constexpr (HasProtoBinding<T>) {
+            const auto idx = static_cast<std::size_t>(ProtoBinding<T>::case_v);
+            table[idx] = [](const Envelope& env, std::variant<Request, Response>& out) {
+                out = Variant{std::in_place_type<T>, ProtoBinding<T>::get(env)};
+            };
+        }
+    };
+    (add.template operator()<Ts>(), ...);
+}
+
+consteval std::array<DecodeEntryFn, kMaxPayloadCase + 1> build_decode_table() {
+    std::array<DecodeEntryFn, kMaxPayloadCase + 1> table{};
+    fill_decode_table<Request>(table, static_cast<Request*>(nullptr));
+    fill_decode_table<Response>(table, static_cast<Response*>(nullptr));
+    return table;
+}
+
+constexpr auto kDecodeTable = build_decode_table();
 
 } // namespace
 
 Result<void> ProtoSerializer::encode_payload_into(const Message& msg,
                                                   std::vector<uint8_t>& buffer) {
     YAMS_ZONE_SCOPED_N("ipc::proto::encode");
-    auto env_result = build_envelope(msg);
-    if (!env_result)
-        return env_result.error();
+    ScopedProtoArena arena;
+    auto* env = google::protobuf::Arena::Create<Envelope>(arena.get());
 
-    Envelope env = std::move(env_result.value());
-    const auto size = env.ByteSizeLong();
+    if (auto populated = populate_envelope(*env, msg); !populated) {
+        return populated.error();
+    }
+
+    const auto size = env->ByteSizeLong();
     if (size > MAX_MESSAGE_SIZE) {
         return Error{ErrorCode::InvalidData, "Serialized payload exceeds MAX_MESSAGE_SIZE"};
     }
 
     const auto base = buffer.size();
     buffer.resize(base + static_cast<std::size_t>(size));
-    if (!env.SerializeToArray(buffer.data() + base, static_cast<int>(size))) {
+    auto dest = std::span<uint8_t>(buffer).subspan(base);
+    if (!env->SerializeToArray(dest.data(), static_cast<int>(size))) {
         buffer.resize(base);
         return Error{ErrorCode::SerializationError, "Failed to serialize protobuf Envelope"};
     }
@@ -3928,58 +4038,38 @@ Result<std::vector<uint8_t>> ProtoSerializer::encode_payload(const Message& msg)
     return out;
 }
 
-namespace {
-
-template <typename Variant, typename... Ts>
-bool decode_variant_alternatives(Envelope::PayloadCase payloadCase, const Envelope& env,
-                                 std::variant<Request, Response>& out, std::variant<Ts...>*) {
-    auto try_alt = [&]<typename T>() -> bool {
-        if constexpr (HasProtoBinding<T>) {
-            if (payloadCase == ProtoBinding<T>::case_v) {
-                out = Variant{std::in_place_type<T>, ProtoBinding<T>::get(env)};
-                return true;
-            }
-        }
-        return false;
-    };
-    return (try_alt.template operator()<Ts>() || ...);
-}
-
-} // namespace
-
 Result<Message> ProtoSerializer::decode_payload(std::span<const uint8_t> bytes) {
     YAMS_ZONE_SCOPED_N("ipc::proto::decode");
     if (bytes.size() > MAX_MESSAGE_SIZE) {
         return Error{ErrorCode::InvalidData, "Payload exceeds MAX_MESSAGE_SIZE"};
     }
-    Envelope env;
-    if (!env.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
+    ScopedProtoArena arena;
+    auto* env = google::protobuf::Arena::Create<Envelope>(arena.get());
+    if (!env->ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
         return Error{ErrorCode::SerializationError, "Failed to parse protobuf Envelope"};
     }
-    // Debug visibility into the incoming payload
-    spdlog::debug(
-        "decode_payload: payload_case={} request_id={} size={}B expects_streaming_response={}",
-        static_cast<int>(env.payload_case()), env.request_id(), bytes.size(),
-        env.expects_streaming_response());
+    if (spdlog::should_log(spdlog::level::debug)) {
+        spdlog::debug(
+            "decode_payload: payload_case={} request_id={} size={}B expects_streaming_response={}",
+            static_cast<int>(env->payload_case()), env->request_id(), bytes.size(),
+            env->expects_streaming_response());
+    }
 
     Message m;
-    m.version = env.version();
+    m.version = env->version();
     m.timestamp = std::chrono::steady_clock::now();
-    m.requestId = env.request_id();
-    if (!env.session_id().empty())
-        m.sessionId = env.session_id();
-    if (!env.client_version().empty())
-        m.clientVersion = env.client_version();
-    m.expectsStreamingResponse = env.expects_streaming_response();
+    m.requestId = env->request_id();
+    if (!env->session_id().empty())
+        m.sessionId = env->session_id();
+    if (!env->client_version().empty())
+        m.clientVersion = env->client_version();
+    m.expectsStreamingResponse = env->expects_streaming_response();
 
-    const auto payloadCase = env.payload_case();
-    if (payloadCase == Envelope::PAYLOAD_NOT_SET ||
-        (!decode_variant_alternatives<Request>(payloadCase, env, m.payload,
-                                               static_cast<Request*>(nullptr)) &&
-         !decode_variant_alternatives<Response>(payloadCase, env, m.payload,
-                                                static_cast<Response*>(nullptr)))) {
+    const auto caseIdx = static_cast<std::size_t>(env->payload_case());
+    if (caseIdx == 0 || caseIdx >= kDecodeTable.size() || kDecodeTable[caseIdx] == nullptr) {
         return Error{ErrorCode::InvalidData, "Unsupported or empty Envelope payload"};
     }
+    kDecodeTable[caseIdx](*env, m.payload);
 
     return m;
 }

@@ -1,410 +1,984 @@
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <yams/mcp/tool_registry.h>
 
 namespace yams::mcp {
 
 namespace {
-void addRetrievalReference(json& item, const std::string& hash) {
-    item["hash"] = hash.empty() ? json(nullptr) : json(hash);
-    item["hydration"] = nullptr;
-    if (hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char c) {
-            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-        })) {
-        item["hydration"] = {{"method", "get"},
-                             {"hash", hash},
-                             {"include_content", true},
-                             {"scope", "current_corpus"}};
+
+class JsonObj {
+public:
+    JsonObj() : obj_(json::object()), map_(obj_.get_ref<json::object_t&>()) {}
+
+    template <typename V> JsonObj& set(std::string_view key, V&& value) {
+        map_.emplace(key, std::forward<V>(value));
+        return *this;
+    }
+
+    JsonObj& setIfNotEmpty(std::string_view key, const std::string& value) {
+        if (!value.empty()) {
+            map_.emplace(key, value);
+        }
+        return *this;
+    }
+
+    template <typename Container>
+    JsonObj& setIfNonEmptyContainer(std::string_view key, const Container& container) {
+        if (!container.empty()) {
+            map_.emplace(key, container);
+        }
+        return *this;
+    }
+
+    template <typename T> JsonObj& setIfPresent(std::string_view key, const std::optional<T>& opt) {
+        if (opt.has_value()) {
+            map_.emplace(key, *opt);
+        }
+        return *this;
+    }
+
+    JsonObj& setIfTrue(std::string_view key, bool value) {
+        if (value) {
+            map_.emplace(key, true);
+        }
+        return *this;
+    }
+
+    template <typename T> JsonObj& setIfPositive(std::string_view key, T value) {
+        if (value > 0) {
+            map_.emplace(key, value);
+        }
+        return *this;
+    }
+
+    json finish() noexcept { return std::move(obj_); }
+
+private:
+    json obj_;
+    json::object_t& map_;
+};
+
+json makeReservedArray(std::size_t n) {
+    json arr = json::array();
+    arr.get_ref<json::array_t&>().reserve(n);
+    return arr;
+}
+
+template <typename T> void readFieldValue(const json& j, std::string_view key, T& dst) {
+    if constexpr (std::is_same_v<T, std::vector<std::string>>) {
+        detail::readStringArray(j, key, dst);
+    } else if constexpr (std::is_same_v<T, json>) {
+        if (const auto it = j.find(key); it != j.end()) {
+            dst = *it;
+        }
+    } else if constexpr (std::is_same_v<T, std::vector<json>>) {
+        if (const auto it = j.find(key); it != j.end() && it->is_array()) {
+            dst = it->get<std::vector<json>>();
+        }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
+            dst = it->is_string() ? it->get_ref<const std::string&>() : it->get<std::string>();
+        }
+    } else {
+        if (const auto it = j.find(key); it != j.end() && !it->is_null()) {
+            dst = it->get<T>();
+        }
     }
 }
 
-// Tolerant numeric parsing: accept number, numeric-like string; ignore empty string
-static int parse_int_tolerant(const json& j, const char* key, int def) {
-    if (!j.contains(key) || j[key].is_null())
-        return def;
-    if (j[key].is_number_integer())
-        return j[key].get<int>();
-    if (j[key].is_string()) {
-        auto s = j[key].get<std::string>();
-        if (s.empty())
-            return def;
-        try {
-            return std::stoi(s);
-        } catch (...) {
-            return def;
-        }
-    }
-    return def;
+template <typename Struct, typename Member> struct Field {
+    std::string_view key;
+    Member Struct::* ptr;
+};
+
+template <typename Struct, typename Member>
+constexpr Field<Struct, Member> field(std::string_view key, Member Struct::* ptr) noexcept {
+    return {key, ptr};
 }
-static size_t parse_size_tolerant(const json& j, const char* key, size_t def) {
-    if (!j.contains(key) || j[key].is_null())
-        return def;
-    if (j[key].is_number_unsigned())
-        return j[key].get<size_t>();
-    if (j[key].is_number_integer())
-        return static_cast<size_t>(j[key].get<long long>());
-    if (j[key].is_string()) {
-        auto s = j[key].get<std::string>();
-        if (s.empty())
-            return def;
-        try {
-            return static_cast<size_t>(std::stoll(s));
-        } catch (...) {
-            return def;
-        }
-    }
-    return def;
+
+template <typename Struct, typename Tuple>
+void readTuple(const json& j, Struct& s, const Tuple& fields) {
+    std::apply([&](const auto&... f) { (readFieldValue(j, f.key, s.*(f.ptr)), ...); }, fields);
 }
-static double parse_double_tolerant(const json& j, const char* key, double def) {
-    if (!j.contains(key) || j[key].is_null())
-        return def;
-    if (j[key].is_number_float())
-        return j[key].get<double>();
-    if (j[key].is_number_integer())
-        return static_cast<double>(j[key].get<long long>());
-    if (j[key].is_string()) {
-        auto s = j[key].get<std::string>();
-        if (s.empty())
-            return def;
-        try {
-            return std::stod(s);
-        } catch (...) {
-            return def;
-        }
-    }
-    return def;
-}
-static std::string normalize_query(std::string q) {
-    for (char& c : q) {
-        if (c == '\n' || c == '\r')
-            c = ' ';
-    }
-    // collapse runs of spaces (simple pass)
-    std::string out;
-    out.reserve(q.size());
-    bool prev_space = false;
-    for (char c : q) {
-        bool is_space = (c == ' ' || c == '\t');
-        if (is_space) {
-            if (!prev_space)
-                out.push_back(' ');
-        } else {
-            out.push_back(c);
-        }
-        prev_space = is_space;
-    }
-    // trim
-    while (!out.empty() && (out.front() == ' ' || out.front() == '\t'))
-        out.erase(out.begin());
-    while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
-        out.pop_back();
+
+template <typename Struct, typename Tuple>
+JsonObj writeTupleObj(const Struct& s, const Tuple& fields) {
+    JsonObj out;
+    std::apply([&](const auto&... f) { (out.set(f.key, s.*(f.ptr)), ...); }, fields);
     return out;
 }
+
+#define YAMS_MCP_FLAT_CODEC(Type, Fields)                                                          \
+    Type Type::fromJson(const json& j) {                                                           \
+        Type out;                                                                                  \
+        readTuple(j, out, Fields);                                                                 \
+        return out;                                                                                \
+    }                                                                                              \
+    json Type::toJson() const {                                                                    \
+        return writeTupleObj(*this, Fields).finish();                                              \
+    }
+
+void readStringMap(const json& j, std::string_view key, std::map<std::string, std::string>& out) {
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_object()) {
+        return;
+    }
+    for (auto mit = it->begin(); mit != it->end(); ++mit) {
+        if (mit.value().is_string()) {
+            out.emplace(mit.key(), mit.value().get_ref<const std::string&>());
+        }
+    }
+}
+
+void readJsonArrayField(const json& j, std::string_view key, json& dst) {
+    if (const auto it = j.find(key); it != j.end() && it->is_array()) {
+        dst = *it;
+    }
+}
+
+void readJsonArrayField(const json& j, std::string_view key, std::vector<json>& dst) {
+    if (const auto it = j.find(key); it != j.end() && it->is_array()) {
+        dst = it->get<std::vector<json>>();
+    }
+}
+
+void readJsonObjectField(const json& j, std::string_view key, json& dst) {
+    if (const auto it = j.find(key); it != j.end() && it->is_object()) {
+        dst = *it;
+    }
+}
+
+bool isHexHash64(std::string_view hash) noexcept {
+    if (hash.size() != 64) {
+        return false;
+    }
+    return std::all_of(hash.begin(), hash.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    });
+}
+
+void addRetrievalReference(JsonObj& item, const std::string& hash) {
+    if (hash.empty()) {
+        item.set("hash", nullptr);
+    } else {
+        item.set("hash", hash);
+    }
+    if (isHexHash64(hash)) {
+        JsonObj hydration;
+        hydration.set("method", "get")
+            .set("hash", hash)
+            .set("include_content", true)
+            .set("scope", "current_corpus");
+        item.set("hydration", hydration.finish());
+    } else {
+        item.set("hydration", nullptr);
+    }
+}
+
+std::string_view trimLeadingAsciiSpace(std::string_view s) noexcept {
+    std::size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' ||
+                            s[i] == '\f' || s[i] == '\v')) {
+        ++i;
+    }
+    return s.substr(i);
+}
+
+std::optional<long long> parseLeadingDecimalInt(std::string_view raw) noexcept {
+    const std::string_view s = trimLeadingAsciiSpace(raw);
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    std::size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (s[i] == '+') {
+        ++i;
+    }
+    if (i >= s.size() || s[i] < '0' || s[i] > '9') {
+        return std::nullopt;
+    }
+    constexpr unsigned long long kMaxNeg =
+        static_cast<unsigned long long>(std::numeric_limits<long long>::max()) + 1ULL;
+    const unsigned long long limit =
+        neg ? kMaxNeg : static_cast<unsigned long long>(std::numeric_limits<long long>::max());
+    unsigned long long acc = 0;
+    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+        const unsigned long long digit = static_cast<unsigned long long>(s[i] - '0');
+        if (acc > (limit - digit) / 10ULL) {
+            return std::nullopt;
+        }
+        acc = acc * 10ULL + digit;
+    }
+    if (neg) {
+        if (acc == kMaxNeg) {
+            return std::numeric_limits<long long>::min();
+        }
+        return -static_cast<long long>(acc);
+    }
+    return static_cast<long long>(acc);
+}
+
+std::optional<double> parseLeadingDecimalDouble(std::string_view raw) noexcept {
+    const std::string_view s = trimLeadingAsciiSpace(raw);
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    std::size_t i = 0;
+    bool neg = false;
+    if (s[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (s[i] == '+') {
+        ++i;
+    }
+    double val = 0.0;
+    bool hasDigits = false;
+    for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+        val = val * 10.0 + static_cast<double>(s[i] - '0');
+        hasDigits = true;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        double scale = 0.1;
+        for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+            val += static_cast<double>(s[i] - '0') * scale;
+            scale *= 0.1;
+            hasDigits = true;
+        }
+    }
+    if (!hasDigits) {
+        return std::nullopt;
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        std::size_t j = i + 1;
+        bool expNeg = false;
+        if (j < s.size() && (s[j] == '-' || s[j] == '+')) {
+            expNeg = (s[j] == '-');
+            ++j;
+        }
+        if (j < s.size() && s[j] >= '0' && s[j] <= '9') {
+            int expVal = 0;
+            for (; j < s.size() && s[j] >= '0' && s[j] <= '9'; ++j) {
+                if (expVal < 1000) {
+                    expVal = expVal * 10 + (s[j] - '0');
+                }
+            }
+            if (val != 0.0) {
+                val *= std::pow(10.0, expNeg ? -expVal : expVal);
+            }
+        }
+    }
+    if (!std::isfinite(val)) {
+        return std::nullopt;
+    }
+    return neg ? -val : val;
+}
+
+int parseIntTolerant(const json& j, std::string_view key, int def) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) {
+        return def;
+    }
+    if (it->is_number_integer()) {
+        return it->get<int>();
+    }
+    if (it->is_string()) {
+        if (const auto parsed = parseLeadingDecimalInt(it->get_ref<const std::string&>());
+            parsed.has_value() && *parsed >= std::numeric_limits<int>::min() &&
+            *parsed <= std::numeric_limits<int>::max()) {
+            return static_cast<int>(*parsed);
+        }
+    }
+    return def;
+}
+
+std::size_t parseSizeTolerant(const json& j, std::string_view key, std::size_t def) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) {
+        return def;
+    }
+    if (it->is_number_unsigned()) {
+        return it->get<std::size_t>();
+    }
+    if (it->is_number_integer()) {
+        return static_cast<std::size_t>(it->get<long long>());
+    }
+    if (it->is_string()) {
+        if (const auto parsed = parseLeadingDecimalInt(it->get_ref<const std::string&>());
+            parsed.has_value()) {
+            return static_cast<std::size_t>(*parsed);
+        }
+    }
+    return def;
+}
+
+double parseDoubleTolerant(const json& j, std::string_view key, double def) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) {
+        return def;
+    }
+    if (it->is_number_float()) {
+        return it->get<double>();
+    }
+    if (it->is_number_integer()) {
+        return static_cast<double>(it->get<long long>());
+    }
+    if (it->is_string()) {
+        if (const auto parsed = parseLeadingDecimalDouble(it->get_ref<const std::string&>());
+            parsed.has_value()) {
+            return *parsed;
+        }
+    }
+    return def;
+}
+
+std::string normalizeQuery(std::string_view q) {
+    std::string out;
+    out.reserve(q.size());
+    bool seenNonSpace = false;
+    bool prevSpace = false;
+    for (char c : q) {
+        const bool isSpace = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+        if (isSpace) {
+            if (seenNonSpace && !prevSpace) {
+                out.push_back(' ');
+            }
+            prevSpace = true;
+        } else {
+            out.push_back(c);
+            seenNonSpace = true;
+            prevSpace = false;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+    }
+    return out;
+}
+
+// Single-source-of-truth field descriptor tables for flat DTOs.
+constexpr auto kSearchReqCommon = std::tuple{
+    field("fuzzy", &MCPSearchRequest::fuzzy),
+    field("hash", &MCPSearchRequest::hash),
+    field("type", &MCPSearchRequest::type),
+    field("verbose", &MCPSearchRequest::verbose),
+    field("paths_only", &MCPSearchRequest::pathsOnly),
+    field("line_numbers", &MCPSearchRequest::lineNumbers),
+    field("color", &MCPSearchRequest::colorMode),
+    field("include_patterns", &MCPSearchRequest::includePatterns),
+    field("tags", &MCPSearchRequest::tags),
+    field("match_all_tags", &MCPSearchRequest::matchAllTags),
+    field("include_diff", &MCPSearchRequest::includeDiff),
+    field("cwd", &MCPSearchRequest::cwd),
+};
+
+constexpr auto kGrepReqCommon = std::tuple{
+    field("pattern", &MCPGrepRequest::pattern),
+    field("subpath", &MCPGrepRequest::subpath),
+    field("paths", &MCPGrepRequest::paths),
+    field("include_patterns", &MCPGrepRequest::includePatterns),
+    field("ignore_case", &MCPGrepRequest::ignoreCase),
+    field("word", &MCPGrepRequest::word),
+    field("invert", &MCPGrepRequest::invert),
+    field("line_numbers", &MCPGrepRequest::lineNumbers),
+    field("with_filename", &MCPGrepRequest::withFilename),
+    field("count", &MCPGrepRequest::count),
+    field("files_with_matches", &MCPGrepRequest::filesWithMatches),
+    field("fast_first", &MCPGrepRequest::fastFirst),
+    field("files_without_match", &MCPGrepRequest::filesWithoutMatch),
+    field("color", &MCPGrepRequest::color),
+    field("use_session", &MCPGrepRequest::useSession),
+};
+
+constexpr auto kDownloadReqCommon = std::tuple{
+    field("url", &MCPDownloadRequest::url),
+    field("headers", &MCPDownloadRequest::headers),
+    field("checksum", &MCPDownloadRequest::checksum),
+    field("concurrency", &MCPDownloadRequest::concurrency),
+    field("chunk_size_bytes", &MCPDownloadRequest::chunkSizeBytes),
+    field("timeout_ms", &MCPDownloadRequest::timeoutMs),
+    field("resume", &MCPDownloadRequest::resume),
+    field("proxy", &MCPDownloadRequest::proxy),
+    field("follow_redirects", &MCPDownloadRequest::followRedirects),
+    field("store_only", &MCPDownloadRequest::storeOnly),
+    field("export_path", &MCPDownloadRequest::exportPath),
+    field("overwrite", &MCPDownloadRequest::overwrite),
+    field("post_index", &MCPDownloadRequest::postIndex),
+    field("collection", &MCPDownloadRequest::collection),
+    field("snapshot_id", &MCPDownloadRequest::snapshotId),
+    field("snapshot_label", &MCPDownloadRequest::snapshotLabel),
+    field("tags", &MCPDownloadRequest::tags),
+};
+
+constexpr auto kDownloadRespBase = std::tuple{
+    field("url", &MCPDownloadResponse::url),
+    field("hash", &MCPDownloadResponse::hash),
+    field("stored_path", &MCPDownloadResponse::storedPath),
+    field("size_bytes", &MCPDownloadResponse::sizeBytes),
+    field("success", &MCPDownloadResponse::success),
+    field("indexed", &MCPDownloadResponse::indexed),
+};
+
+constexpr auto kDownloadJobReqFields = std::tuple{field("job_id", &MCPDownloadJobRequest::jobId)};
+
+constexpr auto kDownloadJobRespFields = std::tuple{
+    field("job_id", &MCPDownloadJobResponse::jobId),
+    field("state", &MCPDownloadJobResponse::state),
+    field("success", &MCPDownloadJobResponse::success),
+    field("url", &MCPDownloadJobResponse::url),
+    field("hash", &MCPDownloadJobResponse::hash),
+    field("stored_path", &MCPDownloadJobResponse::storedPath),
+    field("size_bytes", &MCPDownloadJobResponse::sizeBytes),
+    field("created_at_ms", &MCPDownloadJobResponse::createdAtMs),
+    field("updated_at_ms", &MCPDownloadJobResponse::updatedAtMs),
+    field("error", &MCPDownloadJobResponse::error),
+};
+
+constexpr auto kDownloadJobsReqFields = std::tuple{
+    field("action", &MCPDownloadJobsRequest::action),
+    field("job_id", &MCPDownloadJobsRequest::jobId),
+};
+
+constexpr auto kStoreDocReqCommon = std::tuple{
+    field("path", &MCPStoreDocumentRequest::path),
+    field("content", &MCPStoreDocumentRequest::content),
+    field("name", &MCPStoreDocumentRequest::name),
+    field("mime_type", &MCPStoreDocumentRequest::mimeType),
+    field("collection", &MCPStoreDocumentRequest::collection),
+    field("snapshot_id", &MCPStoreDocumentRequest::snapshotId),
+    field("snapshot_label", &MCPStoreDocumentRequest::snapshotLabel),
+    field("recursive", &MCPStoreDocumentRequest::recursive),
+    field("include", &MCPStoreDocumentRequest::includePatterns),
+    field("exclude", &MCPStoreDocumentRequest::excludePatterns),
+    field("disable_auto_mime", &MCPStoreDocumentRequest::disableAutoMime),
+    field("no_embeddings", &MCPStoreDocumentRequest::noEmbeddings),
+    field("tags", &MCPStoreDocumentRequest::tags),
+    field("metadata", &MCPStoreDocumentRequest::metadata),
+    field("if_not_exists", &MCPStoreDocumentRequest::ifNotExists),
+};
+
+constexpr auto kStoreDocRespFields = std::tuple{
+    field("hash", &MCPStoreDocumentResponse::hash),
+    field("bytes_stored", &MCPStoreDocumentResponse::bytesStored),
+    field("bytes_deduped", &MCPStoreDocumentResponse::bytesDeduped),
+};
+
+constexpr auto kRetrieveDocReqCommon = std::tuple{
+    field("hash", &MCPRetrieveDocumentRequest::hash),
+    field("name", &MCPRetrieveDocumentRequest::name),
+    field("output_path", &MCPRetrieveDocumentRequest::outputPath),
+    field("graph", &MCPRetrieveDocumentRequest::graph),
+    field("depth", &MCPRetrieveDocumentRequest::depth),
+    field("include_content", &MCPRetrieveDocumentRequest::includeContent),
+    field("use_session", &MCPRetrieveDocumentRequest::useSession),
+    field("session", &MCPRetrieveDocumentRequest::sessionName),
+};
+
+constexpr auto kRetrieveDocRespBase = std::tuple{
+    field("hash", &MCPRetrieveDocumentResponse::hash),
+    field("path", &MCPRetrieveDocumentResponse::path),
+    field("name", &MCPRetrieveDocumentResponse::name),
+    field("size", &MCPRetrieveDocumentResponse::size),
+    field("mime_type", &MCPRetrieveDocumentResponse::mimeType),
+    field("compressed", &MCPRetrieveDocumentResponse::compressed),
+    field("graph_enabled", &MCPRetrieveDocumentResponse::graphEnabled),
+};
+
+constexpr auto kListDocsReqCommon = std::tuple{
+    field("pattern", &MCPListDocumentsRequest::pattern),
+    field("name", &MCPListDocumentsRequest::name),
+    field("tags", &MCPListDocumentsRequest::tags),
+    field("match_all_tags", &MCPListDocumentsRequest::matchAllTags),
+    field("type", &MCPListDocumentsRequest::type),
+    field("mime", &MCPListDocumentsRequest::mime),
+    field("extension", &MCPListDocumentsRequest::extension),
+    field("binary", &MCPListDocumentsRequest::binary),
+    field("text", &MCPListDocumentsRequest::text),
+    field("recent", &MCPListDocumentsRequest::recent),
+    field("limit", &MCPListDocumentsRequest::limit),
+    field("offset", &MCPListDocumentsRequest::offset),
+    field("sort_by", &MCPListDocumentsRequest::sortBy),
+    field("sort_order", &MCPListDocumentsRequest::sortOrder),
+    field("paths_only", &MCPListDocumentsRequest::pathsOnly),
+    field("include_diff", &MCPListDocumentsRequest::includeDiff),
+    field("include_metadata", &MCPListDocumentsRequest::includeMetadata),
+    field("use_session", &MCPListDocumentsRequest::useSession),
+    field("session", &MCPListDocumentsRequest::sessionName),
+    field("collection", &MCPListDocumentsRequest::collection),
+    field("changes", &MCPListDocumentsRequest::changes),
+    field("change_window", &MCPListDocumentsRequest::changeWindow),
+    field("since", &MCPListDocumentsRequest::since),
+};
+
+constexpr auto kSessionPinRespFields =
+    std::tuple{field("updated", &MCPSessionPinResponse::updated)};
+constexpr auto kSessionUnpinReqFields = std::tuple{field("path", &MCPSessionUnpinRequest::path)};
+constexpr auto kSessionUnpinRespFields =
+    std::tuple{field("updated", &MCPSessionUnpinResponse::updated)};
+
+constexpr auto kFileHistoryEntryFields = std::tuple{
+    field("version", &MCPFileHistoryResponse::VersionEntry::version),
+    field("hash", &MCPFileHistoryResponse::VersionEntry::hash),
+    field("snapshot_id", &MCPFileHistoryResponse::VersionEntry::snapshotId),
+    field("size", &MCPFileHistoryResponse::VersionEntry::size),
+    field("indexed", &MCPFileHistoryResponse::VersionEntry::indexed),
+};
+
+constexpr auto kDiffReqBase = std::tuple{
+    field("hash_a", &MCPDiffRequest::hashA),
+    field("hash_b", &MCPDiffRequest::hashB),
+    field("context_lines", &MCPDiffRequest::contextLines),
+    field("max_bytes", &MCPDiffRequest::maxBytes),
+};
+
+constexpr auto kDiffRespBase = std::tuple{
+    field("mode", &MCPDiffResponse::mode),
+    field("identical", &MCPDiffResponse::identical),
+    field("binary", &MCPDiffResponse::binary),
+    field("additions", &MCPDiffResponse::additions),
+    field("deletions", &MCPDiffResponse::deletions),
+    field("truncated", &MCPDiffResponse::truncated),
+    field("unified", &MCPDiffResponse::unified),
+    field("hunks", &MCPDiffResponse::hunks),
+};
+
+constexpr auto kStatsReqFields = std::tuple{
+    field("file_types", &MCPStatsRequest::fileTypes),
+    field("verbose", &MCPStatsRequest::verbose),
+};
+
+constexpr auto kStatsRespBase = std::tuple{
+    field("total_objects", &MCPStatsResponse::totalObjects),
+    field("total_bytes", &MCPStatsResponse::totalBytes),
+    field("unique_hashes", &MCPStatsResponse::uniqueHashes),
+    field("deduplication_savings", &MCPStatsResponse::deduplicationSavings),
+};
+
+constexpr auto kAddDirReqFields = std::tuple{
+    field("directory_path", &MCPAddDirectoryRequest::directoryPath),
+    field("collection", &MCPAddDirectoryRequest::collection),
+    field("include_patterns", &MCPAddDirectoryRequest::includePatterns),
+    field("exclude_patterns", &MCPAddDirectoryRequest::excludePatterns),
+    field("metadata", &MCPAddDirectoryRequest::metadata),
+    field("recursive", &MCPAddDirectoryRequest::recursive),
+    field("follow_symlinks", &MCPAddDirectoryRequest::followSymlinks),
+    field("snapshot_id", &MCPAddDirectoryRequest::snapshotId),
+    field("snapshot_label", &MCPAddDirectoryRequest::snapshotLabel),
+    field("tags", &MCPAddDirectoryRequest::tags),
+};
+
+constexpr auto kAddDirRespFields = std::tuple{
+    field("directory_path", &MCPAddDirectoryResponse::directoryPath),
+    field("collection", &MCPAddDirectoryResponse::collection),
+    field("files_processed", &MCPAddDirectoryResponse::filesProcessed),
+    field("files_indexed", &MCPAddDirectoryResponse::filesIndexed),
+    field("files_skipped", &MCPAddDirectoryResponse::filesSkipped),
+    field("files_failed", &MCPAddDirectoryResponse::filesFailed),
+    field("results", &MCPAddDirectoryResponse::results),
+};
+
+constexpr auto kGetByNameReqFields = std::tuple{
+    field("name", &MCPGetByNameRequest::name),
+    field("path", &MCPGetByNameRequest::path),
+    field("subpath", &MCPGetByNameRequest::subpath),
+    field("raw_content", &MCPGetByNameRequest::rawContent),
+    field("extract_text", &MCPGetByNameRequest::extractText),
+    field("latest", &MCPGetByNameRequest::latest),
+    field("oldest", &MCPGetByNameRequest::oldest),
+};
+
+constexpr auto kGetByNameRespFields = std::tuple{
+    field("hash", &MCPGetByNameResponse::hash),
+    field("name", &MCPGetByNameResponse::name),
+    field("path", &MCPGetByNameResponse::path),
+    field("size", &MCPGetByNameResponse::size),
+    field("mime_type", &MCPGetByNameResponse::mimeType),
+    field("content", &MCPGetByNameResponse::content),
+};
+
+constexpr auto kDeleteByNameReqFields = std::tuple{
+    field("name", &MCPDeleteByNameRequest::name),
+    field("names", &MCPDeleteByNameRequest::names),
+    field("pattern", &MCPDeleteByNameRequest::pattern),
+    field("dry_run", &MCPDeleteByNameRequest::dryRun),
+};
+
+constexpr auto kDeleteByNameRespFields = std::tuple{
+    field("deleted", &MCPDeleteByNameResponse::deleted),
+    field("count", &MCPDeleteByNameResponse::count),
+    field("dry_run", &MCPDeleteByNameResponse::dryRun),
+};
+
+constexpr auto kCatDocReqFields = std::tuple{
+    field("hash", &MCPCatDocumentRequest::hash),
+    field("name", &MCPCatDocumentRequest::name),
+    field("raw_content", &MCPCatDocumentRequest::rawContent),
+    field("extract_text", &MCPCatDocumentRequest::extractText),
+    field("latest", &MCPCatDocumentRequest::latest),
+    field("oldest", &MCPCatDocumentRequest::oldest),
+};
+
+constexpr auto kCatDocRespFields = std::tuple{
+    field("content", &MCPCatDocumentResponse::content),
+    field("hash", &MCPCatDocumentResponse::hash),
+    field("name", &MCPCatDocumentResponse::name),
+    field("size", &MCPCatDocumentResponse::size),
+};
+
+constexpr auto kUpdateMetaReqCommon = std::tuple{
+    field("hash", &MCPUpdateMetadataRequest::hash),
+    field("name", &MCPUpdateMetadataRequest::name),
+    field("path", &MCPUpdateMetadataRequest::path),
+    field("names", &MCPUpdateMetadataRequest::names),
+    field("pattern", &MCPUpdateMetadataRequest::pattern),
+    field("latest", &MCPUpdateMetadataRequest::latest),
+    field("oldest", &MCPUpdateMetadataRequest::oldest),
+    field("metadata", &MCPUpdateMetadataRequest::metadata),
+    field("tags", &MCPUpdateMetadataRequest::tags),
+    field("remove_tags", &MCPUpdateMetadataRequest::removeTags),
+    field("dry_run", &MCPUpdateMetadataRequest::dryRun),
+};
+
+constexpr auto kUpdateMetaRespBase = std::tuple{
+    field("success", &MCPUpdateMetadataResponse::success),
+    field("message", &MCPUpdateMetadataResponse::message),
+    field("matched", &MCPUpdateMetadataResponse::matched),
+    field("updated", &MCPUpdateMetadataResponse::updated),
+};
+
+constexpr auto kRestoreColReqFields = std::tuple{
+    field("collection", &MCPRestoreCollectionRequest::collection),
+    field("output_directory", &MCPRestoreCollectionRequest::outputDirectory),
+    field("layout_template", &MCPRestoreCollectionRequest::layoutTemplate),
+    field("include_patterns", &MCPRestoreCollectionRequest::includePatterns),
+    field("exclude_patterns", &MCPRestoreCollectionRequest::excludePatterns),
+    field("overwrite", &MCPRestoreCollectionRequest::overwrite),
+    field("create_dirs", &MCPRestoreCollectionRequest::createDirs),
+    field("dry_run", &MCPRestoreCollectionRequest::dryRun),
+};
+
+constexpr auto kRestoreColRespFields = std::tuple{
+    field("files_restored", &MCPRestoreCollectionResponse::filesRestored),
+    field("restored_paths", &MCPRestoreCollectionResponse::restoredPaths),
+    field("dry_run", &MCPRestoreCollectionResponse::dryRun),
+};
+
+constexpr auto kRestoreSnapReqFields = std::tuple{
+    field("snapshot_id", &MCPRestoreSnapshotRequest::snapshotId),
+    field("snapshot_label", &MCPRestoreSnapshotRequest::snapshotLabel),
+    field("output_directory", &MCPRestoreSnapshotRequest::outputDirectory),
+    field("layout_template", &MCPRestoreSnapshotRequest::layoutTemplate),
+    field("include_patterns", &MCPRestoreSnapshotRequest::includePatterns),
+    field("exclude_patterns", &MCPRestoreSnapshotRequest::excludePatterns),
+    field("overwrite", &MCPRestoreSnapshotRequest::overwrite),
+    field("create_dirs", &MCPRestoreSnapshotRequest::createDirs),
+    field("dry_run", &MCPRestoreSnapshotRequest::dryRun),
+};
+
+constexpr auto kRestoreSnapRespFields = std::tuple{
+    field("files_restored", &MCPRestoreSnapshotResponse::filesRestored),
+    field("restored_paths", &MCPRestoreSnapshotResponse::restoredPaths),
+    field("dry_run", &MCPRestoreSnapshotResponse::dryRun),
+};
+
+constexpr auto kRestoreReqFields = std::tuple{
+    field("collection", &MCPRestoreRequest::collection),
+    field("snapshot_id", &MCPRestoreRequest::snapshotId),
+    field("snapshot_label", &MCPRestoreRequest::snapshotLabel),
+    field("output_directory", &MCPRestoreRequest::outputDirectory),
+    field("layout_template", &MCPRestoreRequest::layoutTemplate),
+    field("include_patterns", &MCPRestoreRequest::includePatterns),
+    field("exclude_patterns", &MCPRestoreRequest::excludePatterns),
+    field("overwrite", &MCPRestoreRequest::overwrite),
+    field("create_dirs", &MCPRestoreRequest::createDirs),
+    field("dry_run", &MCPRestoreRequest::dryRun),
+};
+
+constexpr auto kRestoreRespFields = std::tuple{
+    field("files_restored", &MCPRestoreResponse::filesRestored),
+    field("restored_paths", &MCPRestoreResponse::restoredPaths),
+    field("dry_run", &MCPRestoreResponse::dryRun),
+};
+
+constexpr auto kListSnapsReqFields = std::tuple{
+    field("collection", &MCPListSnapshotsRequest::collection),
+    field("with_labels", &MCPListSnapshotsRequest::withLabels),
+};
+
+constexpr auto kListSnapsRespFields =
+    std::tuple{field("snapshots", &MCPListSnapshotsResponse::snapshots)};
+
+constexpr auto kSuggestCtxReqCommon = std::tuple{
+    field("use_session", &MCPSuggestContextRequest::useSession),
+    field("session", &MCPSuggestContextRequest::sessionName),
+    field("global_search", &MCPSuggestContextRequest::globalSearch),
+};
+
+constexpr auto kDedupeMemberFields = std::tuple{
+    field("document_id", &MCPSemanticDedupeResponse::Member::documentId),
+    field("role", &MCPSemanticDedupeResponse::Member::role),
+    field("decision", &MCPSemanticDedupeResponse::Member::decision),
+    field("reason", &MCPSemanticDedupeResponse::Member::reason),
+    field("similarity_to_canonical", &MCPSemanticDedupeResponse::Member::similarityToCanonical),
+    field("title_overlap", &MCPSemanticDedupeResponse::Member::titleOverlap),
+    field("path_overlap", &MCPSemanticDedupeResponse::Member::pathOverlap),
+    field("pair_score", &MCPSemanticDedupeResponse::Member::pairScore),
+};
+
+constexpr auto kDedupeGroupBase = std::tuple{
+    field("group_key", &MCPSemanticDedupeResponse::Group::groupKey),
+    field("algorithm_version", &MCPSemanticDedupeResponse::Group::algorithmVersion),
+    field("status", &MCPSemanticDedupeResponse::Group::status),
+    field("review_state", &MCPSemanticDedupeResponse::Group::reviewState),
+    field("canonical_document_id", &MCPSemanticDedupeResponse::Group::canonicalDocumentId),
+    field("member_count", &MCPSemanticDedupeResponse::Group::memberCount),
+    field("max_pair_score", &MCPSemanticDedupeResponse::Group::maxPairScore),
+    field("threshold", &MCPSemanticDedupeResponse::Group::threshold),
+    field("evidence_json", &MCPSemanticDedupeResponse::Group::evidenceJson),
+};
+
+constexpr auto kGraphAliasFields = std::tuple{
+    field("node_key", &MCPKgIngestAliasInput::nodeKey),
+    field("alias", &MCPKgIngestAliasInput::alias),
+    field("source", &MCPKgIngestAliasInput::source),
+    field("confidence", &MCPKgIngestAliasInput::confidence),
+};
+
 } // namespace
 
-// MCPSearchRequest implementation
+// Flat DTO codecs (single descriptor table per struct).
+YAMS_MCP_FLAT_CODEC(MCPDownloadJobRequest, kDownloadJobReqFields)
+YAMS_MCP_FLAT_CODEC(MCPDownloadJobResponse, kDownloadJobRespFields)
+YAMS_MCP_FLAT_CODEC(MCPStoreDocumentResponse, kStoreDocRespFields)
+YAMS_MCP_FLAT_CODEC(MCPSessionPinResponse, kSessionPinRespFields)
+YAMS_MCP_FLAT_CODEC(MCPSessionUnpinRequest, kSessionUnpinReqFields)
+YAMS_MCP_FLAT_CODEC(MCPSessionUnpinResponse, kSessionUnpinRespFields)
+YAMS_MCP_FLAT_CODEC(MCPStatsRequest, kStatsReqFields)
+YAMS_MCP_FLAT_CODEC(MCPAddDirectoryRequest, kAddDirReqFields)
+YAMS_MCP_FLAT_CODEC(MCPAddDirectoryResponse, kAddDirRespFields)
+YAMS_MCP_FLAT_CODEC(MCPGetByNameRequest, kGetByNameReqFields)
+YAMS_MCP_FLAT_CODEC(MCPGetByNameResponse, kGetByNameRespFields)
+YAMS_MCP_FLAT_CODEC(MCPDeleteByNameRequest, kDeleteByNameReqFields)
+YAMS_MCP_FLAT_CODEC(MCPDeleteByNameResponse, kDeleteByNameRespFields)
+YAMS_MCP_FLAT_CODEC(MCPCatDocumentRequest, kCatDocReqFields)
+YAMS_MCP_FLAT_CODEC(MCPCatDocumentResponse, kCatDocRespFields)
+YAMS_MCP_FLAT_CODEC(MCPRestoreCollectionRequest, kRestoreColReqFields)
+YAMS_MCP_FLAT_CODEC(MCPRestoreCollectionResponse, kRestoreColRespFields)
+YAMS_MCP_FLAT_CODEC(MCPRestoreSnapshotRequest, kRestoreSnapReqFields)
+YAMS_MCP_FLAT_CODEC(MCPRestoreSnapshotResponse, kRestoreSnapRespFields)
+YAMS_MCP_FLAT_CODEC(MCPRestoreRequest, kRestoreReqFields)
+YAMS_MCP_FLAT_CODEC(MCPRestoreResponse, kRestoreRespFields)
+YAMS_MCP_FLAT_CODEC(MCPListSnapshotsRequest, kListSnapsReqFields)
+YAMS_MCP_FLAT_CODEC(MCPListSnapshotsResponse, kListSnapsRespFields)
+
+// MCPSearchRequest
 MCPSearchRequest MCPSearchRequest::fromJson(const json& j) {
     MCPSearchRequest req;
-    req.query = normalize_query(j.value("query", std::string{}));
-    req.limit = parse_size_tolerant(j, "limit", 10);
-    req.fuzzy = detail::jsonValueOr(j, "fuzzy", false);
-    req.similarity = static_cast<float>(parse_double_tolerant(j, "similarity", 0.7));
-    req.hash = j.value("hash", std::string{});
-    req.type = j.value("type", std::string{"hybrid"});
-    req.verbose = detail::jsonValueOr(j, "verbose", false);
-    req.pathsOnly = detail::jsonValueOr(j, "paths_only", false);
-    req.lineNumbers = detail::jsonValueOr(j, "line_numbers", false);
-
-    const int context = parse_int_tolerant(j, "context", 0);
-    req.beforeContext = (context > 0) ? context : parse_int_tolerant(j, "before_context", 0);
-    req.afterContext = (context > 0) ? context : parse_int_tolerant(j, "after_context", 0);
+    if (const auto it = j.find("query"); it != j.end() && it->is_string()) {
+        req.query = normalizeQuery(it->get_ref<const std::string&>());
+    }
+    req.limit = parseSizeTolerant(j, "limit", 10);
+    req.similarity = static_cast<float>(parseDoubleTolerant(j, "similarity", 0.7));
+    const int context = parseIntTolerant(j, "context", 0);
+    req.beforeContext = (context > 0) ? context : parseIntTolerant(j, "before_context", 0);
+    req.afterContext = (context > 0) ? context : parseIntTolerant(j, "after_context", 0);
     req.context = context;
 
-    req.colorMode = j.value("color", std::string{"never"});
-    req.pathPattern = j.value("path_pattern", j.value("path", std::string{}));
-
-    detail::readStringArray(j, "include_patterns", req.includePatterns);
-    detail::readStringArray(j, "tags", req.tags);
-    req.matchAllTags = detail::jsonValueOr(j, "match_all_tags", false);
-    req.includeDiff = detail::jsonValueOr(j, "include_diff", false);
-    req.useSession = detail::jsonValueOr(j, "use_session", false);
-    req.sessionName = j.value("session", std::string{});
-    req.cwd = j.value("cwd", std::string{});
-
+    readTuple(j, req, kSearchReqCommon);
+    readFieldValue(j, "use_session", req.useSession);
+    readFieldValue(j, "session", req.sessionName);
+    if (const auto it = j.find("path_pattern"); it != j.end() && !it->is_null()) {
+        req.pathPattern = it->get<std::string>();
+    } else if (const auto pit = j.find("path"); pit != j.end() && !pit->is_null()) {
+        req.pathPattern = pit->get<std::string>();
+    }
     return req;
 }
 
 json MCPSearchRequest::toJson() const {
-    return json{{"query", query},
-                {"limit", limit},
-                {"fuzzy", fuzzy},
-                {"similarity", similarity},
-                {"hash", hash},
-                {"type", type},
-                {"verbose", verbose},
-                {"paths_only", pathsOnly},
-                {"line_numbers", lineNumbers},
-                {"before_context", beforeContext},
-                {"after_context", afterContext},
-                {"context", context},
-                {"color", colorMode},
-                {"path_pattern", pathPattern},
-                {"include_patterns", includePatterns},
-                {"tags", tags},
-                {"match_all_tags", matchAllTags},
-                {"include_diff", includeDiff},
-                {"cwd", cwd}};
+    return writeTupleObj(*this, kSearchReqCommon)
+        .set("query", query)
+        .set("limit", limit)
+        .set("similarity", similarity)
+        .set("before_context", beforeContext)
+        .set("after_context", afterContext)
+        .set("context", context)
+        .set("path_pattern", pathPattern)
+        .finish();
 }
 
-// MCPSearchResponse implementation
+// MCPSearchResponse
 MCPSearchResponse MCPSearchResponse::fromJson(const json& j) {
     MCPSearchResponse resp;
-    resp.total = j.value("total", size_t{0});
-    resp.type = j.value("type", std::string{});
-    resp.executionTimeMs = j.value("execution_time_ms", uint64_t{0});
-    resp.traceId = j.value("trace_id", std::string{});
-    resp.queryInfo = j.value("query_info", std::string{});
-    if (j.contains("search_stats") && j["search_stats"].is_object()) {
-        for (auto it = j["search_stats"].begin(); it != j["search_stats"].end(); ++it) {
-            if (it.value().is_string()) {
-                resp.searchStats[it.key()] = it.value().get<std::string>();
-            }
-        }
-    }
+    readFieldValue(j, "total", resp.total);
+    readFieldValue(j, "type", resp.type);
+    readFieldValue(j, "execution_time_ms", resp.executionTimeMs);
+    readFieldValue(j, "trace_id", resp.traceId);
+    readFieldValue(j, "query_info", resp.queryInfo);
+    readFieldValue(j, "paths", resp.paths);
+    readStringMap(j, "search_stats", resp.searchStats);
     resp.pathsOnly = j.contains("paths");
 
-    detail::readStringArray(j, "paths", resp.paths);
-
-    if (j.contains("results") && j["results"].is_array()) {
-        for (const auto& result : j["results"]) {
-            MCPSearchResponse::Result r;
-            r.id = result.value("id", std::string{});
-            if (auto hash = result.find("hash"); hash != result.end() && hash->is_string())
-                r.hash = hash->get<std::string>();
-            r.title = result.value("title", std::string{});
-            r.path = result.value("path", std::string{});
-            r.score = result.value("score", 0.0f);
-            r.snippet = result.value("snippet", std::string{});
-            if (auto it = result.find("line_start"); it != result.end() && !it->is_null()) {
-                r.lineStart = it->get<uint64_t>();
+    if (const auto it = j.find("results"); it != j.end() && it->is_array()) {
+        resp.results.reserve(it->size());
+        for (const auto& result : *it) {
+            Result r;
+            readFieldValue(result, "id", r.id);
+            readFieldValue(result, "title", r.title);
+            readFieldValue(result, "path", r.path);
+            readFieldValue(result, "score", r.score);
+            readFieldValue(result, "snippet", r.snippet);
+            readFieldValue(result, "snippet_truncated", r.snippetTruncated);
+            if (const auto h = result.find("hash"); h != result.end() && h->is_string())
+                r.hash = h->get_ref<const std::string&>();
+            if (const auto ls = result.find("line_start"); ls != result.end() && !ls->is_null())
+                r.lineStart = ls->get<uint64_t>();
+            if (const auto le = result.find("line_end"); le != result.end() && !le->is_null())
+                r.lineEnd = le->get<uint64_t>();
+            if (const auto cs = result.find("char_start"); cs != result.end() && !cs->is_null())
+                r.charStart = cs->get<uint64_t>();
+            if (const auto ce = result.find("char_end"); ce != result.end() && !ce->is_null())
+                r.charEnd = ce->get<uint64_t>();
+            if (const auto df = result.find("diff"); df != result.end() && !df->is_null())
+                r.diff = *df;
+            if (const auto lf = result.find("local_input_file");
+                lf != result.end() && lf->is_string())
+                r.localInputFile = lf->get_ref<const std::string&>();
+            if (const auto sb = result.find("score_breakdown"); sb != result.end()) {
+                const auto& b = *sb;
+                if (const auto v = b.find("vector_score"); v != b.end())
+                    r.vectorScore = v->get<float>();
+                if (const auto v = b.find("keyword_score"); v != b.end())
+                    r.keywordScore = v->get<float>();
+                if (const auto v = b.find("kg_entity_score"); v != b.end())
+                    r.kgEntityScore = v->get<float>();
+                if (const auto v = b.find("structural_score"); v != b.end())
+                    r.structuralScore = v->get<float>();
             }
-            if (auto it = result.find("line_end"); it != result.end() && !it->is_null()) {
-                r.lineEnd = it->get<uint64_t>();
-            }
-            if (auto it = result.find("char_start"); it != result.end() && !it->is_null()) {
-                r.charStart = it->get<uint64_t>();
-            }
-            if (auto it = result.find("char_end"); it != result.end() && !it->is_null()) {
-                r.charEnd = it->get<uint64_t>();
-            }
-            r.snippetTruncated = result.value("snippet_truncated", false);
-
-            if (result.contains("diff") && !result["diff"].is_null()) {
-                r.diff = result["diff"];
-            }
-            if (result.contains("local_input_file") && result["local_input_file"].is_string()) {
-                r.localInputFile = result["local_input_file"].get<std::string>();
-            }
-
-            if (result.contains("score_breakdown")) {
-                const auto& breakdown = result["score_breakdown"];
-                if (breakdown.contains("vector_score")) {
-                    r.vectorScore = breakdown["vector_score"].get<float>();
-                }
-                if (breakdown.contains("keyword_score")) {
-                    r.keywordScore = breakdown["keyword_score"].get<float>();
-                }
-                if (breakdown.contains("kg_entity_score")) {
-                    r.kgEntityScore = breakdown["kg_entity_score"].get<float>();
-                }
-                if (breakdown.contains("structural_score")) {
-                    r.structuralScore = breakdown["structural_score"].get<float>();
-                }
-            }
-
             resp.results.push_back(std::move(r));
         }
     }
-
     return resp;
 }
 
 json MCPSearchResponse::toJson() const {
-    json j;
-    j["total"] = total;
-    j["type"] = type;
-    j["execution_time_ms"] = executionTimeMs;
-    if (!traceId.empty())
-        j["trace_id"] = traceId;
-    if (!queryInfo.empty())
-        j["query_info"] = queryInfo;
-    if (!searchStats.empty())
-        j["search_stats"] = searchStats;
-
-    if (pathsOnly || !paths.empty()) {
-        j["paths"] = paths;
+    JsonObj j;
+    j.set("total", total)
+        .set("type", type)
+        .set("execution_time_ms", executionTimeMs)
+        .setIfNotEmpty("trace_id", traceId)
+        .setIfNotEmpty("query_info", queryInfo)
+        .setIfNonEmptyContainer("search_stats", searchStats);
+    const bool pathsMode = pathsOnly || !paths.empty();
+    if (pathsMode) {
+        j.set("paths", paths);
     }
 
-    json results_array = json::array();
+    json resultsArray = makeReservedArray(results.size());
+    auto& arr = resultsArray.get_ref<json::array_t&>();
     for (const auto& result : results) {
-        json r;
-        r["id"] = result.id;
+        JsonObj r;
+        r.set("id", result.id);
         addRetrievalReference(r, result.hash);
-        if (!result.title.empty())
-            r["title"] = result.title;
-        if (!result.path.empty())
-            r["path"] = result.path;
-        if (pathsOnly || !paths.empty()) {
-            results_array.push_back(std::move(r));
+        r.setIfNotEmpty("title", result.title).setIfNotEmpty("path", result.path);
+        if (pathsMode) {
+            arr.push_back(r.finish());
             continue;
         }
-        r["score"] = result.score;
-        if (!result.snippet.empty())
-            r["snippet"] = result.snippet;
-        if (result.lineStart)
-            r["line_start"] = *result.lineStart;
-        if (result.lineEnd)
-            r["line_end"] = *result.lineEnd;
-        if (result.charStart)
-            r["char_start"] = *result.charStart;
-        if (result.charEnd)
-            r["char_end"] = *result.charEnd;
-        if (result.snippetTruncated)
-            r["snippet_truncated"] = true;
-        if (result.diff)
-            r["diff"] = *result.diff;
-        if (result.localInputFile)
-            r["local_input_file"] = *result.localInputFile;
-
+        r.set("score", result.score)
+            .setIfNotEmpty("snippet", result.snippet)
+            .setIfPresent("line_start", result.lineStart)
+            .setIfPresent("line_end", result.lineEnd)
+            .setIfPresent("char_start", result.charStart)
+            .setIfPresent("char_end", result.charEnd)
+            .setIfTrue("snippet_truncated", result.snippetTruncated)
+            .setIfPresent("diff", result.diff)
+            .setIfPresent("local_input_file", result.localInputFile);
         if (result.vectorScore || result.keywordScore || result.kgEntityScore ||
             result.structuralScore) {
-            json breakdown;
-            if (result.vectorScore)
-                breakdown["vector_score"] = *result.vectorScore;
-            if (result.keywordScore)
-                breakdown["keyword_score"] = *result.keywordScore;
-            if (result.kgEntityScore)
-                breakdown["kg_entity_score"] = *result.kgEntityScore;
-            if (result.structuralScore)
-                breakdown["structural_score"] = *result.structuralScore;
-            r["score_breakdown"] = std::move(breakdown);
+            JsonObj breakdown;
+            breakdown.setIfPresent("vector_score", result.vectorScore)
+                .setIfPresent("keyword_score", result.keywordScore)
+                .setIfPresent("kg_entity_score", result.kgEntityScore)
+                .setIfPresent("structural_score", result.structuralScore);
+            r.set("score_breakdown", breakdown.finish());
         }
-
-        results_array.push_back(std::move(r));
+        arr.push_back(r.finish());
     }
-    j["results"] = std::move(results_array);
-
-    return j;
+    return j.set("results", std::move(resultsArray)).finish();
 }
 
-// MCPGrepRequest implementation
+// MCPGrepRequest
 MCPGrepRequest MCPGrepRequest::fromJson(const json& j) {
     MCPGrepRequest req;
-    req.pattern = j.value("pattern", std::string{});
-
-    // Optional name/subpath helpers for path scoping
-    req.name = j.value("name", std::string{});
-    req.subpath = j.value("subpath", true);
-
-    detail::readStringArray(j, "paths", req.paths);
-    detail::readStringArray(j, "include_patterns", req.includePatterns);
-
-    req.ignoreCase = j.value("ignore_case", false);
-    req.word = j.value("word", false);
-    req.invert = j.value("invert", false);
-    req.lineNumbers = j.value("line_numbers", false);
-    req.withFilename = j.value("with_filename", true);
-    req.count = j.value("count", false);
-    req.filesWithMatches = j.value("files_with_matches", false);
-    req.fastFirst = j.value("fast_first", false);
-    req.filesWithoutMatch = j.value("files_without_match", false);
-    req.afterContext = parse_int_tolerant(j, "after_context", 0);
-    req.beforeContext = parse_int_tolerant(j, "before_context", 0);
-    req.context = parse_int_tolerant(j, "context", 0);
-    req.color = j.value("color", std::string{"auto"});
-    req.useSession = j.value("use_session", false);
-    req.sessionName = j.value("session", std::string{});
-    req.cwd = j.value("cwd", std::string{});
-
-    detail::readStringArray(j, "tags", req.tags);
-    req.matchAllTags = j.value("match_all_tags", false);
-
+    readTuple(j, req, kGrepReqCommon);
+    readFieldValue(j, "name", req.name);
+    readFieldValue(j, "session", req.sessionName);
+    readFieldValue(j, "cwd", req.cwd);
+    readFieldValue(j, "tags", req.tags);
+    readFieldValue(j, "match_all_tags", req.matchAllTags);
+    req.afterContext = parseIntTolerant(j, "after_context", 0);
+    req.beforeContext = parseIntTolerant(j, "before_context", 0);
+    req.context = parseIntTolerant(j, "context", 0);
     if (j.contains("max_count")) {
-        int mc = parse_int_tolerant(j, "max_count", -1);
-        if (mc >= 0)
+        if (const int mc = parseIntTolerant(j, "max_count", -1); mc >= 0) {
             req.maxCount = mc;
+        }
     }
-
     return req;
 }
 
 json MCPGrepRequest::toJson() const {
-    json j;
-    j["pattern"] = pattern;
-    if (!name.empty())
-        j["name"] = name;
-    j["subpath"] = subpath;
-    j["paths"] = paths;
-    j["include_patterns"] = includePatterns;
-    j["ignore_case"] = ignoreCase;
-    j["word"] = word;
-    j["invert"] = invert;
-    j["line_numbers"] = lineNumbers;
-    j["with_filename"] = withFilename;
-    j["count"] = count;
-    j["files_with_matches"] = filesWithMatches;
-    j["fast_first"] = fastFirst;
-    j["files_without_match"] = filesWithoutMatch;
-    j["after_context"] = afterContext;
-    j["before_context"] = beforeContext;
-    j["context"] = context;
-    j["color"] = color;
-    if (maxCount)
-        j["max_count"] = *maxCount;
-    if (!tags.empty())
-        j["tags"] = tags;
-    if (matchAllTags)
-        j["match_all_tags"] = matchAllTags;
-    j["use_session"] = useSession;
-    if (!sessionName.empty())
-        j["session"] = sessionName;
-    if (!cwd.empty())
-        j["cwd"] = cwd;
-    return j;
+    return writeTupleObj(*this, kGrepReqCommon)
+        .setIfNotEmpty("name", name)
+        .set("after_context", afterContext)
+        .set("before_context", beforeContext)
+        .set("context", context)
+        .setIfPresent("max_count", maxCount)
+        .setIfNonEmptyContainer("tags", tags)
+        .setIfTrue("match_all_tags", matchAllTags)
+        .setIfNotEmpty("session", sessionName)
+        .setIfNotEmpty("cwd", cwd)
+        .finish();
 }
 
-// MCPGrepResponse implementation
+// MCPGrepResponse
 MCPGrepResponse MCPGrepResponse::fromJson(const json& j) {
     MCPGrepResponse resp;
-    resp.output = j.value("output", std::string{});
-    resp.matchCount = j.value("match_count", size_t{0});
-    resp.fileCount = j.value("file_count", size_t{0});
-    resp.regexMatches = j.value("regex_matches", size_t{0});
-    resp.semanticMatches = j.value("semantic_matches", size_t{0});
-    resp.executionTimeMs = j.value("execution_time_ms", int64_t{0});
-    resp.queryInfo = j.value("query_info", std::string{});
-    if (j.contains("search_stats") && j["search_stats"].is_object()) {
-        for (auto it = j["search_stats"].begin(); it != j["search_stats"].end(); ++it) {
-            if (it.value().is_string()) {
-                resp.searchStats[it.key()] = it.value().get<std::string>();
+    readFieldValue(j, "output", resp.output);
+    readFieldValue(j, "match_count", resp.matchCount);
+    readFieldValue(j, "file_count", resp.fileCount);
+    readFieldValue(j, "regex_matches", resp.regexMatches);
+    readFieldValue(j, "semantic_matches", resp.semanticMatches);
+    readFieldValue(j, "execution_time_ms", resp.executionTimeMs);
+    readFieldValue(j, "query_info", resp.queryInfo);
+    readFieldValue(j, "output_truncated", resp.outputTruncated);
+    readFieldValue(j, "output_max_bytes", resp.outputMaxBytes);
+    readStringMap(j, "search_stats", resp.searchStats);
+
+    if (const auto it = j.find("matches"); it != j.end() && it->is_array()) {
+        resp.matches.reserve(it->size());
+        for (const auto& m : *it) {
+            Match gm;
+            readFieldValue(m, "file", gm.file);
+            readFieldValue(m, "line_number", gm.lineNumber);
+            readFieldValue(m, "line_text", gm.lineText);
+            readFieldValue(m, "context_before", gm.contextBefore);
+            readFieldValue(m, "context_after", gm.contextAfter);
+            readFieldValue(m, "match_type", gm.matchType);
+            readFieldValue(m, "confidence", gm.confidence);
+            readFieldValue(m, "match_id", gm.matchId);
+            readFieldValue(m, "file_matches", gm.fileMatches);
+            if (const auto h = m.find("hash"); h != m.end() && h->is_string()) {
+                gm.hash = h->get_ref<const std::string&>();
             }
-        }
-    }
-    resp.outputTruncated = j.value("output_truncated", false);
-    resp.outputMaxBytes = j.value("output_max_bytes", size_t{0});
-    if (j.contains("matches") && j["matches"].is_array()) {
-        for (const auto& m : j["matches"]) {
-            MCPGrepResponse::Match gm;
-            gm.file = m.value("file", std::string{});
-            if (m.contains("hash") && m["hash"].is_string())
-                gm.hash = m["hash"].get<std::string>();
-            gm.lineNumber = m.value("line_number", size_t{0});
-            gm.lineText = m.value("line_text", std::string{});
-            detail::readStringArray(m, "context_before", gm.contextBefore);
-            detail::readStringArray(m, "context_after", gm.contextAfter);
-            gm.matchType = m.value("match_type", std::string{"regex"});
-            gm.confidence = m.value("confidence", 1.0);
-            gm.matchId = m.value("match_id", std::string{});
-            gm.fileMatches = m.value("file_matches", size_t{0});
             resp.matches.push_back(std::move(gm));
         }
     }
@@ -412,209 +986,101 @@ MCPGrepResponse MCPGrepResponse::fromJson(const json& j) {
 }
 
 json MCPGrepResponse::toJson() const {
-    json j{{"output", output},
-           {"match_count", matchCount},
-           {"file_count", fileCount},
-           {"regex_matches", regexMatches},
-           {"semantic_matches", semanticMatches},
-           {"execution_time_ms", executionTimeMs}};
-    if (!queryInfo.empty())
-        j["query_info"] = queryInfo;
-    if (!searchStats.empty())
-        j["search_stats"] = searchStats;
-    if (outputTruncated)
-        j["output_truncated"] = true;
-    if (outputMaxBytes > 0)
-        j["output_max_bytes"] = outputMaxBytes;
+    JsonObj j;
+    j.set("output", output)
+        .set("match_count", matchCount)
+        .set("file_count", fileCount)
+        .set("regex_matches", regexMatches)
+        .set("semantic_matches", semanticMatches)
+        .set("execution_time_ms", executionTimeMs)
+        .setIfNotEmpty("query_info", queryInfo)
+        .setIfNonEmptyContainer("search_stats", searchStats)
+        .setIfTrue("output_truncated", outputTruncated)
+        .setIfPositive("output_max_bytes", outputMaxBytes);
+
     if (!matches.empty()) {
-        json arr = json::array();
+        json arrJson = makeReservedArray(matches.size());
+        auto& arr = arrJson.get_ref<json::array_t&>();
         for (const auto& m : matches) {
-            json jm{{"file", m.file},
-                    {"line_number", m.lineNumber},
-                    {"line_text", m.lineText},
-                    {"context_before", m.contextBefore},
-                    {"context_after", m.contextAfter},
-                    {"match_type", m.matchType},
-                    {"confidence", m.confidence}};
-            if (!m.matchId.empty())
-                jm["match_id"] = m.matchId;
-            if (m.fileMatches > 0)
-                jm["file_matches"] = m.fileMatches;
+            JsonObj jm;
+            jm.set("file", m.file)
+                .set("line_number", m.lineNumber)
+                .set("line_text", m.lineText)
+                .set("context_before", m.contextBefore)
+                .set("context_after", m.contextAfter)
+                .set("match_type", m.matchType)
+                .set("confidence", m.confidence)
+                .setIfNotEmpty("match_id", m.matchId)
+                .setIfPositive("file_matches", m.fileMatches);
             addRetrievalReference(jm, m.hash);
-            arr.push_back(std::move(jm));
+            arr.push_back(jm.finish());
         }
-        j["matches"] = std::move(arr);
+        j.set("matches", std::move(arrJson));
     }
-    return j;
+    return j.finish();
 }
 
-// MCPDownloadRequest implementation
+// MCPDownloadRequest
 MCPDownloadRequest MCPDownloadRequest::fromJson(const json& j) {
     MCPDownloadRequest req;
-    req.url = j.value("url", std::string{});
-
-    detail::readStringArray(j, "headers", req.headers);
-
-    req.checksum = j.value("checksum", std::string{});
-    req.concurrency = j.value("concurrency", 4);
-    req.chunkSizeBytes = static_cast<size_t>(j.value("chunk_size_bytes", 8'388'608));
-    req.timeoutMs = j.value("timeout_ms", 60'000);
-    req.resume = j.value("resume", true);
-    req.proxy = j.value("proxy", std::string{});
-    req.followRedirects = j.value("follow_redirects", true);
-    req.storeOnly = j.value("store_only", true);
-    req.exportPath = j.value("export_path", std::string{});
-    req.overwrite = j.value("overwrite", std::string{"never"});
-
-    // Post-index fields
-    // Default to true so that the returned hash is ingest-ready for retrieval
-    req.postIndex = j.value("post_index", true);
-
-    detail::readStringArray(j, "tags", req.tags);
-
-    if (j.contains("metadata") && j["metadata"].is_object()) {
-        for (auto it = j["metadata"].begin(); it != j["metadata"].end(); ++it) {
-            const std::string key = it.key();
-            if (it.value().is_string()) {
-                req.metadata[key] = it.value().get<std::string>();
-            } else if (it.value().is_number_unsigned()) {
-                req.metadata[key] = std::to_string(it.value().get<unsigned long long>());
-            } else if (it.value().is_number_integer()) {
-                req.metadata[key] = std::to_string(it.value().get<long long>());
-            } else if (it.value().is_number_float()) {
-                req.metadata[key] = std::to_string(it.value().get<double>());
-            } else if (it.value().is_boolean()) {
-                req.metadata[key] = it.value().get<bool>() ? "true" : "false";
+    readTuple(j, req, kDownloadReqCommon);
+    if (const auto it = j.find("metadata"); it != j.end() && it->is_object()) {
+        for (auto mit = it->begin(); mit != it->end(); ++mit) {
+            const auto& v = mit.value();
+            if (v.is_string()) {
+                req.metadata.emplace(mit.key(), v.get_ref<const std::string&>());
+            } else if (v.is_number_unsigned()) {
+                req.metadata.emplace(mit.key(), std::to_string(v.get<unsigned long long>()));
+            } else if (v.is_number_integer()) {
+                req.metadata.emplace(mit.key(), std::to_string(v.get<long long>()));
+            } else if (v.is_number_float()) {
+                req.metadata.emplace(mit.key(), std::to_string(v.get<double>()));
+            } else if (v.is_boolean()) {
+                req.metadata.emplace(mit.key(), v.get<bool>() ? "true" : "false");
             } else {
-                // Fallback: dump JSON value to string
-                req.metadata[key] = it.value().dump();
+                req.metadata.emplace(mit.key(), v.dump());
             }
         }
     }
-
-    req.collection = j.value("collection", std::string{});
-    req.snapshotId = j.value("snapshot_id", std::string{});
-    req.snapshotLabel = j.value("snapshot_label", std::string{});
-
     return req;
 }
 
 json MCPDownloadRequest::toJson() const {
-    json j{{"url", url},
-           {"headers", headers},
-           {"checksum", checksum},
-           {"concurrency", concurrency},
-           {"chunk_size_bytes", chunkSizeBytes},
-           {"timeout_ms", timeoutMs},
-           {"resume", resume},
-           {"proxy", proxy},
-           {"follow_redirects", followRedirects},
-           {"store_only", storeOnly},
-           {"export_path", exportPath},
-           {"overwrite", overwrite},
-           {"post_index", postIndex},
-           {"collection", collection},
-           {"snapshot_id", snapshotId},
-           {"snapshot_label", snapshotLabel}};
-    // tags
-    j["tags"] = tags;
-    // metadata
-    j["metadata"] = json::object();
+    JsonObj meta;
     for (const auto& [k, v] : metadata) {
-        j["metadata"][k] = v;
+        meta.set(k, v);
     }
-    return j;
+    return writeTupleObj(*this, kDownloadReqCommon).set("metadata", meta.finish()).finish();
 }
 
-// MCPDownloadResponse implementation
+// MCPDownloadResponse
 MCPDownloadResponse MCPDownloadResponse::fromJson(const json& j) {
     MCPDownloadResponse resp;
-    resp.url = j.value("url", std::string{});
-    resp.hash = j.value("hash", std::string{});
-    resp.storedPath = j.value("stored_path", std::string{});
-    resp.sizeBytes = j.value("size_bytes", uint64_t{0});
-    resp.success = j.value("success", false);
-    resp.indexed = j.value("indexed", false);
-    if (j.contains("http_status")) {
-        resp.httpStatus = j["http_status"].get<int>();
-    }
-    if (j.contains("etag")) {
-        resp.etag = j["etag"].get<std::string>();
-    }
-    if (j.contains("last_modified")) {
-        resp.lastModified = j["last_modified"].get<std::string>();
-    }
-    if (j.contains("checksum_ok")) {
-        resp.checksumOk = j["checksum_ok"].get<bool>();
-    }
-    if (j.contains("content_type")) {
-        resp.contentType = j["content_type"].get<std::string>();
-    }
-    if (j.contains("suggested_name")) {
-        resp.suggestedName = j["suggested_name"].get<std::string>();
-    }
+    readTuple(j, resp, kDownloadRespBase);
+    if (const auto it = j.find("http_status"); it != j.end())
+        resp.httpStatus = it->get<int>();
+    if (const auto it = j.find("etag"); it != j.end())
+        resp.etag = it->get<std::string>();
+    if (const auto it = j.find("last_modified"); it != j.end())
+        resp.lastModified = it->get<std::string>();
+    if (const auto it = j.find("checksum_ok"); it != j.end())
+        resp.checksumOk = it->get<bool>();
+    if (const auto it = j.find("content_type"); it != j.end())
+        resp.contentType = it->get<std::string>();
+    if (const auto it = j.find("suggested_name"); it != j.end())
+        resp.suggestedName = it->get<std::string>();
     return resp;
 }
 
 json MCPDownloadResponse::toJson() const {
-    json j{{"url", url},
-           {"hash", hash},
-           {"stored_path", storedPath},
-           {"size_bytes", sizeBytes},
-           {"success", success},
-           {"indexed", indexed}};
-    if (httpStatus)
-        j["http_status"] = *httpStatus;
-    if (etag)
-        j["etag"] = *etag;
-    if (lastModified)
-        j["last_modified"] = *lastModified;
-    if (checksumOk)
-        j["checksum_ok"] = *checksumOk;
-    if (contentType)
-        j["content_type"] = *contentType;
-    if (suggestedName)
-        j["suggested_name"] = *suggestedName;
-    return j;
-}
-
-MCPDownloadJobRequest MCPDownloadJobRequest::fromJson(const json& j) {
-    MCPDownloadJobRequest req;
-    req.jobId = j.value("job_id", std::string{});
-    return req;
-}
-
-json MCPDownloadJobRequest::toJson() const {
-    return json{{"job_id", jobId}};
-}
-
-MCPDownloadJobResponse MCPDownloadJobResponse::fromJson(const json& j) {
-    MCPDownloadJobResponse resp;
-    resp.jobId = j.value("job_id", std::string{});
-    resp.state = j.value("state", std::string{});
-    resp.success = j.value("success", false);
-    resp.url = j.value("url", std::string{});
-    resp.hash = j.value("hash", std::string{});
-    resp.storedPath = j.value("stored_path", std::string{});
-    resp.sizeBytes = j.value("size_bytes", uint64_t{0});
-    resp.createdAtMs = j.value("created_at_ms", uint64_t{0});
-    resp.updatedAtMs = j.value("updated_at_ms", uint64_t{0});
-    resp.error = j.value("error", std::string{});
-    return resp;
-}
-
-json MCPDownloadJobResponse::toJson() const {
-    json j{{"job_id", jobId},
-           {"state", state},
-           {"success", success},
-           {"url", url},
-           {"hash", hash},
-           {"stored_path", storedPath},
-           {"size_bytes", sizeBytes},
-           {"created_at_ms", createdAtMs},
-           {"updated_at_ms", updatedAtMs},
-           {"error", error}};
-    return j;
+    return writeTupleObj(*this, kDownloadRespBase)
+        .setIfPresent("http_status", httpStatus)
+        .setIfPresent("etag", etag)
+        .setIfPresent("last_modified", lastModified)
+        .setIfPresent("checksum_ok", checksumOk)
+        .setIfPresent("content_type", contentType)
+        .setIfPresent("suggested_name", suggestedName)
+        .finish();
 }
 
 MCPListDownloadJobsRequest MCPListDownloadJobsRequest::fromJson(const json& j) {
@@ -628,9 +1094,9 @@ json MCPListDownloadJobsRequest::toJson() const {
 
 MCPListDownloadJobsResponse MCPListDownloadJobsResponse::fromJson(const json& j) {
     MCPListDownloadJobsResponse resp;
-    if (j.contains("jobs") && j["jobs"].is_array()) {
-        resp.jobs.reserve(j["jobs"].size());
-        for (const auto& item : j["jobs"]) {
+    if (const auto it = j.find("jobs"); it != j.end() && it->is_array()) {
+        resp.jobs.reserve(it->size());
+        for (const auto& item : *it) {
             if (item.is_object()) {
                 resp.jobs.push_back(MCPDownloadJobResponse::fromJson(item));
             }
@@ -640,35 +1106,34 @@ MCPListDownloadJobsResponse MCPListDownloadJobsResponse::fromJson(const json& j)
 }
 
 json MCPListDownloadJobsResponse::toJson() const {
-    json j;
-    j["jobs"] = json::array();
+    json arrJson = makeReservedArray(jobs.size());
+    auto& arr = arrJson.get_ref<json::array_t&>();
     for (const auto& job : jobs) {
-        j["jobs"].push_back(job.toJson());
+        arr.push_back(job.toJson());
     }
-    return j;
+    return JsonObj{}.set("jobs", std::move(arrJson)).finish();
 }
 
-// MCPDownloadJobsRequest — unified (replaces download_status/list_jobs/cancel)
 MCPDownloadJobsRequest MCPDownloadJobsRequest::fromJson(const json& j) {
     MCPDownloadJobsRequest req;
-    req.action = j.value("action", std::string{"status"});
-    req.jobId = j.value("job_id", std::string{});
+    req.action = "status";
+    readTuple(j, req, kDownloadJobsReqFields);
     return req;
 }
 
 json MCPDownloadJobsRequest::toJson() const {
-    return json{{"action", action}, {"job_id", jobId}};
+    return writeTupleObj(*this, kDownloadJobsReqFields).finish();
 }
 
 MCPDownloadJobsResponse MCPDownloadJobsResponse::fromJson(const json& j) {
     MCPDownloadJobsResponse resp;
-    resp.action = j.value("action", std::string{});
-    if (j.contains("job") && j["job"].is_object()) {
-        resp.job = MCPDownloadJobResponse::fromJson(j["job"]);
+    readFieldValue(j, "action", resp.action);
+    if (const auto it = j.find("job"); it != j.end() && it->is_object()) {
+        resp.job = MCPDownloadJobResponse::fromJson(*it);
     }
-    if (j.contains("jobs") && j["jobs"].is_array()) {
-        resp.jobs.reserve(j["jobs"].size());
-        for (const auto& item : j["jobs"]) {
+    if (const auto it = j.find("jobs"); it != j.end() && it->is_array()) {
+        resp.jobs.reserve(it->size());
+        for (const auto& item : *it) {
             if (item.is_object()) {
                 resp.jobs.push_back(MCPDownloadJobResponse::fromJson(item));
             }
@@ -678,21 +1143,23 @@ MCPDownloadJobsResponse MCPDownloadJobsResponse::fromJson(const json& j) {
 }
 
 json MCPDownloadJobsResponse::toJson() const {
-    json j;
-    j["action"] = action;
+    JsonObj j;
+    j.set("action", action);
     if (!job.jobId.empty()) {
-        j["job"] = job.toJson();
+        j.set("job", job.toJson());
     }
     if (!jobs.empty()) {
-        j["jobs"] = json::array();
+        json arrJson = makeReservedArray(jobs.size());
+        auto& arr = arrJson.get_ref<json::array_t&>();
         for (const auto& item : jobs) {
-            j["jobs"].push_back(item.toJson());
+            arr.push_back(item.toJson());
         }
+        j.set("jobs", std::move(arrJson));
     }
-    return j;
+    return j.finish();
 }
 
-// MCPStoreDocumentRequest implementation
+// MCPStoreDocumentRequest
 MCPStoreDocumentRequest MCPStoreDocumentRequest::fromJson(const json& j) {
     MCPStoreDocumentRequest req;
     auto normalized = detail::normalizeAddParams(j);
@@ -700,239 +1167,118 @@ MCPStoreDocumentRequest MCPStoreDocumentRequest::fromJson(const json& j) {
     if (!req.inputError.empty()) {
         return req;
     }
-
     const auto& params = normalized.params;
-    req.path = params.value("path", std::string{});
-    req.content = params.value("content", std::string{});
-    req.name = params.value("name", std::string{});
-    req.mimeType = params.value("mime_type", std::string{});
-    req.collection = params.value("collection", std::string{});
-    req.snapshotId = params.value("snapshot_id", std::string{});
-    req.snapshotLabel = params.value("snapshot_label", std::string{});
-    req.recursive = params.value("recursive", false);
-    detail::readStringArray(params, "include", req.includePatterns);
-    detail::readStringArray(params, "exclude", req.excludePatterns);
-    req.disableAutoMime = params.value("disable_auto_mime", false);
-    req.noEmbeddings = params.value("no_embeddings", false);
-
-    detail::readStringArray(params, "tags", req.tags);
-
-    if (params.contains("metadata")) {
-        req.metadata = params["metadata"];
-    }
+    readTuple(params, req, kStoreDocReqCommon);
     if (const auto it = params.find("expect_hash"); it != params.end() && it->is_string()) {
-        auto val = it->get<std::string>();
-        if (!val.empty()) {
-            req.expectHash = std::move(val);
+        if (const auto& val = it->get_ref<const std::string&>(); !val.empty()) {
+            req.expectHash = val;
         }
     }
-    req.ifNotExists = detail::jsonValueOr(params, "if_not_exists", false);
-
     return req;
 }
 
 json MCPStoreDocumentRequest::toJson() const {
-    json j = {{"path", path},
-              {"content", content},
-              {"name", name},
-              {"mime_type", mimeType},
-              {"collection", collection},
-              {"snapshot_id", snapshotId},
-              {"snapshot_label", snapshotLabel},
-              {"recursive", recursive},
-              {"include", includePatterns},
-              {"exclude", excludePatterns},
-              {"disable_auto_mime", disableAutoMime},
-              {"no_embeddings", noEmbeddings},
-              {"tags", tags},
-              {"metadata", metadata},
-              {"if_not_exists", ifNotExists}};
+    auto j = writeTupleObj(*this, kStoreDocReqCommon);
     if (expectHash.has_value() && !expectHash->empty()) {
-        j["expect_hash"] = *expectHash;
+        j.set("expect_hash", *expectHash);
     }
-    return j;
+    return j.finish();
 }
 
-// MCPStoreDocumentResponse implementation
-MCPStoreDocumentResponse MCPStoreDocumentResponse::fromJson(const json& j) {
-    MCPStoreDocumentResponse resp;
-    resp.hash = j.value("hash", std::string{});
-    resp.bytesStored = j.value("bytes_stored", uint64_t{0});
-    resp.bytesDeduped = j.value("bytes_deduped", uint64_t{0});
-    return resp;
-}
-
-json MCPStoreDocumentResponse::toJson() const {
-    return json{{"hash", hash}, {"bytes_stored", bytesStored}, {"bytes_deduped", bytesDeduped}};
-}
-
-// MCPRetrieveDocumentRequest implementation
+// MCPRetrieveDocumentRequest
 MCPRetrieveDocumentRequest MCPRetrieveDocumentRequest::fromJson(const json& j) {
     MCPRetrieveDocumentRequest req;
-    req.hash = j.value("hash", std::string{});
-    req.name = j.value("name", std::string{});
-    req.outputPath = j.value("output_path", std::string{});
-    req.graph = j.value("graph", false);
-    req.depth = j.value("depth", 1);
-    req.includeContent = j.value("include_content", true);
-    req.useSession = j.value("use_session", false);
-    req.sessionName = j.value("session", std::string{});
-    if (j.contains("version") && !j["version"].is_null()) {
-        if (j["version"].is_number_unsigned()) {
-            const auto u = j["version"].get<uint64_t>();
+    req.includeContent = true;
+    readTuple(j, req, kRetrieveDocReqCommon);
+    if (const auto it = j.find("version"); it != j.end() && !it->is_null()) {
+        if (it->is_number_unsigned()) {
+            const auto u = it->get<uint64_t>();
             req.version = u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
                               ? static_cast<int64_t>(u)
                               : std::numeric_limits<int64_t>::max();
-        } else if (j["version"].is_number_integer()) {
-            req.version = j["version"].get<int64_t>();
+        } else if (it->is_number_integer()) {
+            req.version = it->get<int64_t>();
         }
     }
     return req;
 }
 
 json MCPRetrieveDocumentRequest::toJson() const {
-    json j = {{"hash", hash},
-              {"name", name},
-              {"output_path", outputPath},
-              {"graph", graph},
-              {"depth", depth},
-              {"include_content", includeContent},
-              {"use_session", useSession},
-              {"session", sessionName}};
-    if (version.has_value()) {
-        j["version"] = *version;
-    }
-    return j;
+    return writeTupleObj(*this, kRetrieveDocReqCommon).setIfPresent("version", version).finish();
 }
 
-// MCPRetrieveDocumentResponse implementation
+// MCPRetrieveDocumentResponse
 MCPRetrieveDocumentResponse MCPRetrieveDocumentResponse::fromJson(const json& j) {
     MCPRetrieveDocumentResponse resp;
-    resp.hash = j.value("hash", std::string{});
-    resp.path = j.value("path", std::string{});
-    resp.name = j.value("name", std::string{});
-    resp.size = j.value("size", uint64_t{0});
-    resp.mimeType = j.value("mime_type", std::string{});
-    resp.compressed = j.value("compressed", false);
-    if (auto it = j.find("compression_algorithm"); it != j.end() && !it->is_null()) {
+    readTuple(j, resp, kRetrieveDocRespBase);
+    readFieldValue(j, "content_truncated", resp.contentTruncated);
+    readFieldValue(j, "content_bytes", resp.contentBytes);
+    readFieldValue(j, "content_max_bytes", resp.contentMaxBytes);
+    if (const auto it = j.find("compression_algorithm"); it != j.end() && !it->is_null())
         resp.compressionAlgorithm = static_cast<uint8_t>(it->get<uint32_t>());
-    }
-    if (auto it = j.find("compression_level"); it != j.end() && !it->is_null()) {
+    if (const auto it = j.find("compression_level"); it != j.end() && !it->is_null())
         resp.compressionLevel = static_cast<uint8_t>(it->get<uint32_t>());
-    }
-    if (auto it = j.find("uncompressed_size"); it != j.end() && !it->is_null()) {
+    if (const auto it = j.find("uncompressed_size"); it != j.end() && !it->is_null())
         resp.uncompressedSize = it->get<uint64_t>();
-    }
-    if (auto it = j.find("compressed_crc32"); it != j.end() && !it->is_null()) {
+    if (const auto it = j.find("compressed_crc32"); it != j.end() && !it->is_null())
         resp.compressedCrc32 = it->get<uint32_t>();
-    }
-    if (auto it = j.find("uncompressed_crc32"); it != j.end() && !it->is_null()) {
+    if (const auto it = j.find("uncompressed_crc32"); it != j.end() && !it->is_null())
         resp.uncompressedCrc32 = it->get<uint32_t>();
-    }
-    if (auto it = j.find("compression_header"); it != j.end() && !it->is_null()) {
+    if (const auto it = j.find("compression_header"); it != j.end() && !it->is_null())
         resp.compressionHeader = it->get<std::string>();
-    }
-    if (j.contains("content")) {
-        resp.content = j["content"].get<std::string>();
-    }
-    resp.contentTruncated = j.value("content_truncated", false);
-    resp.contentBytes = j.value("content_bytes", uint64_t{0});
-    resp.contentMaxBytes = j.value("content_max_bytes", uint64_t{0});
-    if (j.contains("metadata") && j["metadata"].is_object()) {
-        for (auto it = j["metadata"].begin(); it != j["metadata"].end(); ++it) {
-            if (it.value().is_string()) {
-                resp.metadata[it.key()] = it.value().get<std::string>();
-            }
-        }
-    }
-    resp.graphEnabled = j.value("graph_enabled", false);
-    if (j.contains("related") && j["related"].is_array()) {
-        resp.related = j["related"];
-    }
+    if (const auto it = j.find("content"); it != j.end())
+        resp.content = it->get<std::string>();
+    readStringMap(j, "metadata", resp.metadata);
+    readJsonArrayField(j, "related", resp.related);
     return resp;
 }
 
 json MCPRetrieveDocumentResponse::toJson() const {
-    json j{{"hash", hash},
-           {"path", path},
-           {"name", name},
-           {"size", size},
-           {"mime_type", mimeType},
-           {"compressed", compressed},
-           {"graph_enabled", graphEnabled}};
-    if (content)
-        j["content"] = *content;
-    if (contentTruncated)
-        j["content_truncated"] = true;
-    if (contentBytes > 0)
-        j["content_bytes"] = contentBytes;
-    if (contentMaxBytes > 0)
-        j["content_max_bytes"] = contentMaxBytes;
-    if (!metadata.empty())
-        j["metadata"] = metadata;
-    if (!related.empty())
-        j["related"] = related;
-    if (compressionAlgorithm.has_value())
-        j["compression_algorithm"] = *compressionAlgorithm;
-    if (compressionLevel.has_value())
-        j["compression_level"] = *compressionLevel;
-    if (uncompressedSize.has_value())
-        j["uncompressed_size"] = *uncompressedSize;
-    if (compressedCrc32.has_value())
-        j["compressed_crc32"] = *compressedCrc32;
-    if (uncompressedCrc32.has_value())
-        j["uncompressed_crc32"] = *uncompressedCrc32;
-    if (compressionHeader.has_value())
-        j["compression_header"] = *compressionHeader;
-    return j;
+    return writeTupleObj(*this, kRetrieveDocRespBase)
+        .setIfPresent("content", content)
+        .setIfTrue("content_truncated", contentTruncated)
+        .setIfPositive("content_bytes", contentBytes)
+        .setIfPositive("content_max_bytes", contentMaxBytes)
+        .setIfNonEmptyContainer("metadata", metadata)
+        .setIfNonEmptyContainer("related", related)
+        .setIfPresent("compression_algorithm", compressionAlgorithm)
+        .setIfPresent("compression_level", compressionLevel)
+        .setIfPresent("uncompressed_size", uncompressedSize)
+        .setIfPresent("compressed_crc32", compressedCrc32)
+        .setIfPresent("uncompressed_crc32", uncompressedCrc32)
+        .setIfPresent("compression_header", compressionHeader)
+        .finish();
 }
 
-// MCPListDocumentsRequest implementation
+// MCPListDocumentsRequest
 MCPListDocumentsRequest MCPListDocumentsRequest::fromJson(const json& j) {
     MCPListDocumentsRequest req;
-    req.pattern = j.value("pattern", std::string{});
-    req.name = j.value("name", std::string{});
-
-    detail::readStringArray(j, "tags", req.tags);
-    req.matchAllTags = j.value("match_all_tags", false);
-
-    req.type = j.value("type", std::string{});
-    req.mime = j.value("mime", std::string{});
-    req.extension = j.value("extension", std::string{});
-    req.binary = j.value("binary", false);
-    req.text = j.value("text", false);
-    req.recent = j.value("recent", 0);
-    req.limit = j.value("limit", 100);
-    req.offset = j.value("offset", 0);
-    req.sortBy = j.value("sort_by", std::string{"modified"});
-    req.sortOrder = j.value("sort_order", std::string{"desc"});
-    req.pathsOnly = j.value("paths_only", false);
-    req.includeDiff = j.value("include_diff", false);
-    req.includeMetadata = detail::jsonValueOr(j, "include_metadata", false);
-    req.useSession = j.value("use_session", true);
-    req.sessionName = j.value("session", std::string{});
-    req.collection = detail::jsonValueOr(j, "collection", std::string{});
-    req.changes = detail::jsonValueOr(j, "changes", false);
-    req.changeWindow = detail::jsonValueOr(j, "change_window", std::string{});
-    req.since = detail::jsonValueOr(j, "since", std::string{});
+    readTuple(j, req, kListDocsReqCommon);
     if (const auto it = j.find("metadata_filters"); it != j.end() && it->is_object()) {
         for (const auto& [k, v] : it->items()) {
             if (v.is_string()) {
-                req.metadataFilters[k] = v.get<std::string>();
+                req.metadataFilters.emplace(k, v.get_ref<const std::string&>());
             } else if (!v.is_null()) {
-                req.metadataFilters[k] = v.dump();
+                req.metadataFilters.emplace(k, v.dump());
             }
         }
     }
     return req;
 }
 
+json MCPListDocumentsRequest::toJson() const {
+    return writeTupleObj(*this, kListDocsReqCommon)
+        .set("metadata_filters", metadataFilters)
+        .finish();
+}
+
+// MCPSessionPinRequest
 MCPSessionPinRequest MCPSessionPinRequest::fromJson(const json& j) {
     MCPSessionPinRequest req;
-    req.path = j.value("path", std::string{});
-    detail::readStringArray(j, "tags", req.tags);
-    if (j.contains("metadata") && j["metadata"].is_object()) {
-        req.metadata = j["metadata"];
+    readFieldValue(j, "path", req.path);
+    readFieldValue(j, "tags", req.tags);
+    if (const auto it = j.find("metadata"); it != j.end() && it->is_object()) {
+        req.metadata = *it;
     } else {
         req.metadata = json::object();
     }
@@ -940,130 +1286,57 @@ MCPSessionPinRequest MCPSessionPinRequest::fromJson(const json& j) {
 }
 
 json MCPSessionPinRequest::toJson() const {
-    return json{{"path", path}, {"tags", tags}, {"metadata", metadata}};
+    return JsonObj{}.set("path", path).set("tags", tags).set("metadata", metadata).finish();
 }
 
-MCPSessionPinResponse MCPSessionPinResponse::fromJson(const json& j) {
-    MCPSessionPinResponse r;
-    r.updated = j.value("updated", size_t{0});
-    return r;
-}
-
-json MCPSessionPinResponse::toJson() const {
-    return json{{"updated", updated}};
-}
-
-MCPSessionUnpinRequest MCPSessionUnpinRequest::fromJson(const json& j) {
-    MCPSessionUnpinRequest req;
-    req.path = j.value("path", std::string{});
-    return req;
-}
-
-json MCPSessionUnpinRequest::toJson() const {
-    return json{{"path", path}};
-}
-
-MCPSessionUnpinResponse MCPSessionUnpinResponse::fromJson(const json& j) {
-    MCPSessionUnpinResponse r;
-    r.updated = j.value("updated", size_t{0});
-    return r;
-}
-
-json MCPSessionUnpinResponse::toJson() const {
-    return json{{"updated", updated}};
-}
-
-json MCPListDocumentsRequest::toJson() const {
-    json j{{"pattern", pattern},
-           {"name", name},
-           {"tags", tags},
-           {"match_all_tags", matchAllTags},
-           {"type", type},
-           {"mime", mime},
-           {"extension", extension},
-           {"binary", binary},
-           {"text", text},
-           {"recent", recent},
-           {"limit", limit},
-           {"offset", offset},
-           {"sort_by", sortBy},
-           {"sort_order", sortOrder},
-           {"paths_only", pathsOnly},
-           {"include_diff", includeDiff},
-           {"include_metadata", includeMetadata},
-           {"use_session", useSession},
-           {"session", sessionName},
-           {"collection", collection},
-           {"changes", changes},
-           {"change_window", changeWindow},
-           {"since", since},
-           {"metadata_filters", metadataFilters}};
-    return j;
-}
-
-// MCPListDocumentsResponse implementation
+// MCPListDocumentsResponse
 MCPListDocumentsResponse MCPListDocumentsResponse::fromJson(const json& j) {
     MCPListDocumentsResponse resp;
-    if (j.contains("documents") && j["documents"].is_array()) {
-        resp.documents = j["documents"];
-    }
-    resp.total = j.value("total", size_t{0});
-    resp.queryInfo = j.value("query_info", std::string{});
-    if (j.contains("list_stats") && j["list_stats"].is_object()) {
-        for (auto it = j["list_stats"].begin(); it != j["list_stats"].end(); ++it) {
-            if (it.value().is_string()) {
-                resp.listStats[it.key()] = it.value().get<std::string>();
-            }
-        }
-    }
+    readJsonArrayField(j, "documents", resp.documents);
+    readFieldValue(j, "total", resp.total);
+    readFieldValue(j, "query_info", resp.queryInfo);
+    readStringMap(j, "list_stats", resp.listStats);
     return resp;
 }
 
 json MCPListDocumentsResponse::toJson() const {
-    json j{{"documents", documents}, {"total", total}};
-    if (!queryInfo.empty())
-        j["query_info"] = queryInfo;
-    if (!listStats.empty())
-        j["list_stats"] = listStats;
-    return j;
+    return JsonObj{}
+        .set("documents", documents)
+        .set("total", total)
+        .setIfNotEmpty("query_info", queryInfo)
+        .setIfNonEmptyContainer("list_stats", listStats)
+        .finish();
 }
 
-// MCPFileHistoryRequest implementation
+// MCPFileHistoryRequest
 MCPFileHistoryRequest MCPFileHistoryRequest::fromJson(const json& j) {
     MCPFileHistoryRequest req;
-    req.filepath = detail::jsonValueOr(j, "filepath", std::string{});
-    if (req.filepath.empty()) {
-        req.filepath = detail::jsonValueOr(j, "name", std::string{});
-    }
-    if (req.filepath.empty()) {
-        req.filepath = detail::jsonValueOr(j, "path", std::string{});
-    }
+    readFieldValue(j, "filepath", req.filepath);
+    if (req.filepath.empty())
+        readFieldValue(j, "name", req.filepath);
+    if (req.filepath.empty())
+        readFieldValue(j, "path", req.filepath);
     return req;
 }
 
 json MCPFileHistoryRequest::toJson() const {
-    return json{{"filepath", filepath}};
+    return JsonObj{}.set("filepath", filepath).finish();
 }
 
-// MCPFileHistoryResponse implementation
+// MCPFileHistoryResponse
 MCPFileHistoryResponse MCPFileHistoryResponse::fromJson(const json& j) {
     MCPFileHistoryResponse resp;
-    resp.filepath = detail::jsonValueOr(j, "filepath", std::string{});
-    resp.found = detail::jsonValueOr(j, "found", false);
-    resp.totalVersions = detail::jsonValueOr(j, "total_versions", uint32_t{0});
-    resp.message = detail::jsonValueOr(j, "message", std::string{});
+    readFieldValue(j, "filepath", resp.filepath);
+    readFieldValue(j, "found", resp.found);
+    readFieldValue(j, "total_versions", resp.totalVersions);
+    readFieldValue(j, "message", resp.message);
     if (const auto it = j.find("versions"); it != j.end() && it->is_array()) {
         resp.versions.reserve(it->size());
         for (const auto& item : *it) {
-            if (!item.is_object()) {
+            if (!item.is_object())
                 continue;
-            }
             VersionEntry entry;
-            entry.version = detail::jsonValueOr(item, "version", int64_t{0});
-            entry.hash = detail::jsonValueOr(item, "hash", std::string{});
-            entry.snapshotId = detail::jsonValueOr(item, "snapshot_id", std::string{});
-            entry.size = detail::jsonValueOr(item, "size", uint64_t{0});
-            entry.indexed = detail::jsonValueOr(item, "indexed", int64_t{0});
+            readTuple(item, entry, kFileHistoryEntryFields);
             resp.versions.push_back(std::move(entry));
         }
     }
@@ -1071,31 +1344,26 @@ MCPFileHistoryResponse MCPFileHistoryResponse::fromJson(const json& j) {
 }
 
 json MCPFileHistoryResponse::toJson() const {
-    json versionsArr = json::array();
+    json versionsArr = makeReservedArray(versions.size());
+    auto& arr = versionsArr.get_ref<json::array_t&>();
     for (const auto& v : versions) {
-        versionsArr.push_back(json{{"version", v.version},
-                                   {"hash", v.hash},
-                                   {"snapshot_id", v.snapshotId},
-                                   {"size", v.size},
-                                   {"indexed", v.indexed}});
+        arr.push_back(writeTupleObj(v, kFileHistoryEntryFields).finish());
     }
-    json j{{"filepath", filepath},
-           {"found", found},
-           {"total_versions", totalVersions},
-           {"versions", std::move(versionsArr)}};
-    if (!message.empty()) {
-        j["message"] = message;
-    }
-    return j;
+    return JsonObj{}
+        .set("filepath", filepath)
+        .set("found", found)
+        .set("total_versions", totalVersions)
+        .set("versions", std::move(versionsArr))
+        .setIfNotEmpty("message", message)
+        .finish();
 }
 
-// MCPDiffRequest implementation
+// MCPDiffRequest
 MCPDiffRequest MCPDiffRequest::fromJson(const json& j) {
     MCPDiffRequest req;
-    req.name = detail::jsonValueOr(j, "name", std::string{});
-    if (req.name.empty()) {
-        req.name = detail::jsonValueOr(j, "filepath", std::string{});
-    }
+    readFieldValue(j, "name", req.name);
+    if (req.name.empty())
+        readFieldValue(j, "filepath", req.name);
     if (const auto it = j.find("from_version");
         it != j.end() && (it->is_number_integer() || it->is_number_unsigned())) {
         req.fromVersion = it->get<int64_t>();
@@ -1104,592 +1372,191 @@ MCPDiffRequest MCPDiffRequest::fromJson(const json& j) {
         it != j.end() && (it->is_number_integer() || it->is_number_unsigned())) {
         req.toVersion = it->get<int64_t>();
     }
-    req.hashA = detail::jsonValueOr(j, "hash_a", std::string{});
-    req.hashB = detail::jsonValueOr(j, "hash_b", std::string{});
-    req.contextLines = detail::jsonValueOr(j, "context_lines", 3);
-    req.maxBytes = detail::jsonValueOr(j, "max_bytes", int64_t{32768});
+    readTuple(j, req, kDiffReqBase);
     return req;
 }
 
 json MCPDiffRequest::toJson() const {
-    json j{{"name", name},
-           {"hash_a", hashA},
-           {"hash_b", hashB},
-           {"context_lines", contextLines},
-           {"max_bytes", maxBytes}};
-    if (fromVersion.has_value()) {
-        j["from_version"] = *fromVersion;
-    }
-    if (toVersion.has_value()) {
-        j["to_version"] = *toVersion;
-    }
-    return j;
+    return writeTupleObj(*this, kDiffReqBase)
+        .set("name", name)
+        .setIfPresent("from_version", fromVersion)
+        .setIfPresent("to_version", toVersion)
+        .finish();
 }
 
-// MCPDiffResponse implementation
+// MCPDiffResponse
 MCPDiffResponse MCPDiffResponse::fromJson(const json& j) {
     MCPDiffResponse resp;
-    resp.mode = detail::jsonValueOr(j, "mode", std::string{});
-    if (const auto it = j.find("from"); it != j.end() && it->is_object()) {
-        resp.from = *it;
-    }
-    if (const auto it = j.find("to"); it != j.end() && it->is_object()) {
-        resp.to = *it;
-    }
-    resp.identical = detail::jsonValueOr(j, "identical", false);
-    resp.binary = detail::jsonValueOr(j, "binary", false);
-    resp.additions = detail::jsonValueOr(j, "additions", size_t{0});
-    resp.deletions = detail::jsonValueOr(j, "deletions", size_t{0});
-    resp.truncated = detail::jsonValueOr(j, "truncated", false);
-    resp.unified = detail::jsonValueOr(j, "unified", std::string{});
-    if (const auto it = j.find("hunks"); it != j.end() && it->is_array()) {
-        resp.hunks = it->get<std::vector<json>>();
-    }
+    readJsonObjectField(j, "from", resp.from);
+    readJsonObjectField(j, "to", resp.to);
+    readTuple(j, resp, kDiffRespBase);
     return resp;
 }
 
 json MCPDiffResponse::toJson() const {
-    return json{{"mode", mode},           {"from", from},           {"to", to},
-                {"identical", identical}, {"binary", binary},       {"additions", additions},
-                {"deletions", deletions}, {"truncated", truncated}, {"unified", unified},
-                {"hunks", hunks}};
+    return writeTupleObj(*this, kDiffRespBase).set("from", from).set("to", to).finish();
 }
 
-// MCPStatsRequest implementation
-MCPStatsRequest MCPStatsRequest::fromJson(const json& j) {
-    MCPStatsRequest req;
-    req.fileTypes = j.value("file_types", false);
-    req.verbose = j.value("verbose", false);
-    return req;
-}
-
-json MCPStatsRequest::toJson() const {
-    return json{{"file_types", fileTypes}, {"verbose", verbose}};
-}
-
-// MCPStatsResponse implementation
+// MCPStatsResponse
 MCPStatsResponse MCPStatsResponse::fromJson(const json& j) {
     MCPStatsResponse resp;
-    resp.totalObjects = j.value("total_objects", uint64_t{0});
-    resp.totalBytes = j.value("total_bytes", uint64_t{0});
-    resp.uniqueHashes = j.value("unique_hashes", uint64_t{0});
-    resp.deduplicationSavings = j.value("deduplication_savings", uint64_t{0});
-    if (j.contains("file_types") && j["file_types"].is_array()) {
-        resp.fileTypes = j["file_types"];
-    }
-    if (j.contains("additional_stats")) {
-        resp.additionalStats = j["additional_stats"];
-    }
+    readTuple(j, resp, kStatsRespBase);
+    readFieldValue(j, "additional_stats", resp.additionalStats);
+    readJsonArrayField(j, "file_types", resp.fileTypes);
     return resp;
 }
 
 json MCPStatsResponse::toJson() const {
-    json j{{"total_objects", totalObjects},
-           {"total_bytes", totalBytes},
-           {"unique_hashes", uniqueHashes},
-           {"deduplication_savings", deduplicationSavings}};
-    if (!fileTypes.empty())
-        j["file_types"] = fileTypes;
-    if (!additionalStats.empty())
-        j["additional_stats"] = additionalStats;
-    return j;
+    return writeTupleObj(*this, kStatsRespBase)
+        .setIfNonEmptyContainer("file_types", fileTypes)
+        .setIfNonEmptyContainer("additional_stats", additionalStats)
+        .finish();
 }
 
-// MCPAddDirectoryRequest implementation
-MCPAddDirectoryRequest MCPAddDirectoryRequest::fromJson(const json& j) {
-    MCPAddDirectoryRequest req;
-    req.directoryPath = j.value("directory_path", std::string{});
-    req.collection = j.value("collection", std::string{});
-
-    detail::readStringArray(j, "include_patterns", req.includePatterns);
-    detail::readStringArray(j, "exclude_patterns", req.excludePatterns);
-    detail::readStringArray(j, "tags", req.tags);
-    if (j.contains("metadata")) {
-        req.metadata = j["metadata"];
-    }
-    req.recursive = j.value("recursive", true);
-    req.followSymlinks = j.value("follow_symlinks", false);
-    req.snapshotId = j.value("snapshot_id", std::string{});
-    req.snapshotLabel = j.value("snapshot_label", std::string{});
-    return req;
-}
-
-json MCPAddDirectoryRequest::toJson() const {
-    return json{{"directory_path", directoryPath},
-                {"collection", collection},
-                {"include_patterns", includePatterns},
-                {"exclude_patterns", excludePatterns},
-                {"metadata", metadata},
-                {"recursive", recursive},
-                {"follow_symlinks", followSymlinks},
-                {"snapshot_id", snapshotId},
-                {"snapshot_label", snapshotLabel},
-                {"tags", tags}};
-}
-
-// MCPAddDirectoryResponse implementation
-MCPAddDirectoryResponse MCPAddDirectoryResponse::fromJson(const json& j) {
-    MCPAddDirectoryResponse resp;
-    resp.directoryPath = j.value("directory_path", std::string{});
-    resp.collection = j.value("collection", std::string{});
-    resp.filesProcessed = j.value("files_processed", size_t{0});
-    resp.filesIndexed = j.value("files_indexed", size_t{0});
-    resp.filesSkipped = j.value("files_skipped", size_t{0});
-    resp.filesFailed = j.value("files_failed", size_t{0});
-    if (j.contains("results") && j["results"].is_array()) {
-        resp.results = j["results"];
-    }
-    return resp;
-}
-
-json MCPAddDirectoryResponse::toJson() const {
-    return json{{"directory_path", directoryPath},
-                {"collection", collection},
-                {"files_processed", filesProcessed},
-                {"files_indexed", filesIndexed},
-                {"files_skipped", filesSkipped},
-                {"files_failed", filesFailed},
-                {"results", results}};
-}
-
-// MCPGetByNameRequest implementation
-MCPGetByNameRequest MCPGetByNameRequest::fromJson(const json& j) {
-    MCPGetByNameRequest req;
-    req.name = j.value("name", std::string{});
-    req.path = j.value("path", std::string{});
-    req.subpath = j.value("subpath", true);
-    req.rawContent = j.value("raw_content", false);
-    req.extractText = j.value("extract_text", true);
-    req.latest = j.value("latest", false);
-    req.oldest = j.value("oldest", false);
-    return req;
-}
-
-json MCPGetByNameRequest::toJson() const {
-    return json{{"name", name},
-                {"path", path},
-                {"subpath", subpath},
-                {"raw_content", rawContent},
-                {"extract_text", extractText},
-                {"latest", latest},
-                {"oldest", oldest}};
-}
-
-// MCPGetByNameResponse implementation
-MCPGetByNameResponse MCPGetByNameResponse::fromJson(const json& j) {
-    MCPGetByNameResponse resp;
-    resp.hash = j.value("hash", std::string{});
-    resp.name = j.value("name", std::string{});
-    resp.path = j.value("path", std::string{});
-    resp.size = j.value("size", uint64_t{0});
-    resp.mimeType = j.value("mime_type", std::string{});
-    resp.content = j.value("content", std::string{});
-    return resp;
-}
-
-json MCPGetByNameResponse::toJson() const {
-    return json{{"hash", hash}, {"name", name},          {"path", path},
-                {"size", size}, {"mime_type", mimeType}, {"content", content}};
-}
-
-// MCPDeleteByNameRequest implementation
-MCPDeleteByNameRequest MCPDeleteByNameRequest::fromJson(const json& j) {
-    MCPDeleteByNameRequest req;
-    req.name = j.value("name", std::string{});
-    req.pattern = j.value("pattern", std::string{});
-    req.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "names", req.names);
-
-    return req;
-}
-
-json MCPDeleteByNameRequest::toJson() const {
-    return json{{"name", name}, {"names", names}, {"pattern", pattern}, {"dry_run", dryRun}};
-}
-
-// MCPDeleteByNameResponse implementation
-MCPDeleteByNameResponse MCPDeleteByNameResponse::fromJson(const json& j) {
-    MCPDeleteByNameResponse resp;
-    resp.count = j.value("count", size_t{0});
-    resp.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "deleted", resp.deleted);
-
-    return resp;
-}
-
-json MCPDeleteByNameResponse::toJson() const {
-    return json{{"deleted", deleted}, {"count", count}, {"dry_run", dryRun}};
-}
-
-// MCPCatDocumentRequest implementation
-MCPCatDocumentRequest MCPCatDocumentRequest::fromJson(const json& j) {
-    MCPCatDocumentRequest req;
-    req.hash = j.value("hash", std::string{});
-    req.name = j.value("name", std::string{});
-    req.rawContent = j.value("raw_content", false);
-    req.extractText = j.value("extract_text", true);
-    req.latest = j.value("latest", false);
-    req.oldest = j.value("oldest", false);
-    return req;
-}
-
-json MCPCatDocumentRequest::toJson() const {
-    return json{{"hash", hash},
-                {"name", name},
-                {"raw_content", rawContent},
-                {"extract_text", extractText},
-                {"latest", latest},
-                {"oldest", oldest}};
-}
-
-// MCPCatDocumentResponse implementation
-MCPCatDocumentResponse MCPCatDocumentResponse::fromJson(const json& j) {
-    MCPCatDocumentResponse resp;
-    resp.content = j.value("content", std::string{});
-    resp.hash = j.value("hash", std::string{});
-    resp.name = j.value("name", std::string{});
-    resp.size = j.value("size", uint64_t{0});
-    return resp;
-}
-
-json MCPCatDocumentResponse::toJson() const {
-    return json{{"content", content}, {"hash", hash}, {"name", name}, {"size", size}};
-}
-
-// MCPUpdateMetadataRequest implementation
+// MCPUpdateMetadataRequest
 MCPUpdateMetadataRequest MCPUpdateMetadataRequest::fromJson(const json& j) {
     MCPUpdateMetadataRequest req;
-    req.hash = j.value("hash", std::string{});
-    req.name = j.value("name", std::string{});
-    req.path = j.value("path", std::string{});
-    req.pattern = j.value("pattern", std::string{});
-    req.latest = j.value("latest", false);
-    req.oldest = j.value("oldest", false);
-
-    if (j.contains("metadata")) {
-        req.metadata = j["metadata"];
-    }
-
-    detail::readStringArray(j, "tags", req.tags);
-    detail::readStringArray(j, "remove_tags", req.removeTags);
-    detail::readStringArray(j, "names", req.names);
-
-    req.dryRun = j.value("dry_run", false);
-    req.useSession = j.value("use_session", true);
-    req.sessionName = j.value("session", std::string{});
-
+    readTuple(j, req, kUpdateMetaReqCommon);
+    readFieldValue(j, "use_session", req.useSession);
+    readFieldValue(j, "session", req.sessionName);
     return req;
 }
 
 json MCPUpdateMetadataRequest::toJson() const {
-    json j{{"hash", hash},       {"name", name},
-           {"path", path},       {"names", names},
-           {"pattern", pattern}, {"latest", latest},
-           {"oldest", oldest},   {"metadata", metadata},
-           {"tags", tags},       {"remove_tags", removeTags},
-           {"dry_run", dryRun}};
-    return j;
+    return writeTupleObj(*this, kUpdateMetaReqCommon).finish();
 }
 
-// MCPUpdateMetadataResponse implementation
+// MCPUpdateMetadataResponse
 MCPUpdateMetadataResponse MCPUpdateMetadataResponse::fromJson(const json& j) {
     MCPUpdateMetadataResponse resp;
-    resp.success = j.value("success", false);
-    resp.message = j.value("message", std::string{});
-    resp.matched = j.value("matched", std::size_t{0});
-    resp.updated = j.value("updated", std::size_t{0});
-    detail::readStringArray(j, "updated_hashes", resp.updatedHashes);
+    readTuple(j, resp, kUpdateMetaRespBase);
+    readFieldValue(j, "updated_hashes", resp.updatedHashes);
     return resp;
 }
 
 json MCPUpdateMetadataResponse::toJson() const {
-    json j{{"success", success}, {"message", message}, {"matched", matched}, {"updated", updated}};
-    if (!updatedHashes.empty())
-        j["updated_hashes"] = updatedHashes;
-    return j;
+    return writeTupleObj(*this, kUpdateMetaRespBase)
+        .setIfNonEmptyContainer("updated_hashes", updatedHashes)
+        .finish();
 }
 
-// MCPRestoreCollectionRequest implementation
-MCPRestoreCollectionRequest MCPRestoreCollectionRequest::fromJson(const json& j) {
-    MCPRestoreCollectionRequest req;
-    req.collection = j.value("collection", std::string{});
-    req.outputDirectory = j.value("output_directory", std::string{});
-    req.layoutTemplate = j.value("layout_template", std::string{"{path}"});
-    req.overwrite = j.value("overwrite", false);
-    req.createDirs = j.value("create_dirs", true);
-    req.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "include_patterns", req.includePatterns);
-    detail::readStringArray(j, "exclude_patterns", req.excludePatterns);
-
-    return req;
-}
-
-json MCPRestoreCollectionRequest::toJson() const {
-    return json{{"collection", collection},
-                {"output_directory", outputDirectory},
-                {"layout_template", layoutTemplate},
-                {"include_patterns", includePatterns},
-                {"exclude_patterns", excludePatterns},
-                {"overwrite", overwrite},
-                {"create_dirs", createDirs},
-                {"dry_run", dryRun}};
-}
-
-// MCPRestoreCollectionResponse implementation
-MCPRestoreCollectionResponse MCPRestoreCollectionResponse::fromJson(const json& j) {
-    MCPRestoreCollectionResponse resp;
-    resp.filesRestored = j.value("files_restored", size_t{0});
-    resp.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "restored_paths", resp.restoredPaths);
-
-    return resp;
-}
-
-json MCPRestoreCollectionResponse::toJson() const {
-    return json{
-        {"files_restored", filesRestored}, {"restored_paths", restoredPaths}, {"dry_run", dryRun}};
-}
-
-// MCPRestoreSnapshotRequest implementation
-MCPRestoreSnapshotRequest MCPRestoreSnapshotRequest::fromJson(const json& j) {
-    MCPRestoreSnapshotRequest req;
-    req.snapshotId = j.value("snapshot_id", std::string{});
-    req.snapshotLabel = j.value("snapshot_label", std::string{});
-    req.outputDirectory = j.value("output_directory", std::string{});
-    req.layoutTemplate = j.value("layout_template", std::string{"{path}"});
-    req.overwrite = j.value("overwrite", false);
-    req.createDirs = j.value("create_dirs", true);
-    req.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "include_patterns", req.includePatterns);
-    detail::readStringArray(j, "exclude_patterns", req.excludePatterns);
-
-    return req;
-}
-
-json MCPRestoreSnapshotRequest::toJson() const {
-    return json{{"snapshot_id", snapshotId},
-                {"snapshot_label", snapshotLabel},
-                {"output_directory", outputDirectory},
-                {"layout_template", layoutTemplate},
-                {"include_patterns", includePatterns},
-                {"exclude_patterns", excludePatterns},
-                {"overwrite", overwrite},
-                {"create_dirs", createDirs},
-                {"dry_run", dryRun}};
-}
-
-// MCPRestoreSnapshotResponse implementation
-MCPRestoreSnapshotResponse MCPRestoreSnapshotResponse::fromJson(const json& j) {
-    MCPRestoreSnapshotResponse resp;
-    resp.filesRestored = j.value("files_restored", size_t{0});
-    resp.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "restored_paths", resp.restoredPaths);
-
-    return resp;
-}
-
-json MCPRestoreSnapshotResponse::toJson() const {
-    return json{
-        {"files_restored", filesRestored}, {"restored_paths", restoredPaths}, {"dry_run", dryRun}};
-}
-
-// MCPRestoreRequest implementation
-MCPRestoreRequest MCPRestoreRequest::fromJson(const json& j) {
-    MCPRestoreRequest req;
-    req.collection = j.value("collection", std::string{});
-    req.snapshotId = j.value("snapshot_id", std::string{});
-    req.snapshotLabel = j.value("snapshot_label", std::string{});
-    req.outputDirectory = j.value("output_directory", std::string{});
-    req.layoutTemplate = j.value("layout_template", std::string{"{path}"});
-    req.overwrite = j.value("overwrite", false);
-    req.createDirs = j.value("create_dirs", true);
-    req.dryRun = j.value("dry_run", false);
-
-    detail::readStringArray(j, "include_patterns", req.includePatterns);
-    detail::readStringArray(j, "exclude_patterns", req.excludePatterns);
-
-    return req;
-}
-
-json MCPRestoreRequest::toJson() const {
-    return json{{"collection", collection},
-                {"snapshot_id", snapshotId},
-                {"snapshot_label", snapshotLabel},
-                {"output_directory", outputDirectory},
-                {"layout_template", layoutTemplate},
-                {"include_patterns", includePatterns},
-                {"exclude_patterns", excludePatterns},
-                {"overwrite", overwrite},
-                {"create_dirs", createDirs},
-                {"dry_run", dryRun}};
-}
-
-// MCPRestoreResponse implementation
-MCPRestoreResponse MCPRestoreResponse::fromJson(const json& j) {
-    MCPRestoreResponse resp;
-    resp.filesRestored = j.value("files_restored", size_t{0});
-    resp.dryRun = j.value("dry_run", false);
-    detail::readStringArray(j, "restored_paths", resp.restoredPaths);
-    return resp;
-}
-
-json MCPRestoreResponse::toJson() const {
-    return json{
-        {"files_restored", filesRestored}, {"restored_paths", restoredPaths}, {"dry_run", dryRun}};
-}
-
-// MCPListCollectionsRequest implementation
+// MCPListCollectionsRequest / Response
 MCPListCollectionsRequest MCPListCollectionsRequest::fromJson([[maybe_unused]] const json& j) {
-    MCPListCollectionsRequest req;
-    // No fields to parse
-    return req;
+    return {};
 }
 
 json MCPListCollectionsRequest::toJson() const {
     return json::object();
 }
 
-// MCPListCollectionsResponse implementation
 MCPListCollectionsResponse MCPListCollectionsResponse::fromJson(const json& j) {
     MCPListCollectionsResponse resp;
-
-    if (j.contains("collections") && j["collections"].is_array()) {
-        for (const auto& c : j["collections"]) {
+    if (const auto it = j.find("collections"); it != j.end() && it->is_array()) {
+        resp.collections.reserve(it->size());
+        for (const auto& c : *it) {
             if (c.is_string()) {
-                resp.collections.push_back(c.get<std::string>());
+                resp.collections.push_back(c.get_ref<const std::string&>());
             }
         }
     }
-
     return resp;
 }
 
 json MCPListCollectionsResponse::toJson() const {
-    return json{{"collections", collections}};
+    return JsonObj{}.set("collections", collections).finish();
 }
 
-// MCPListSnapshotsRequest implementation
-MCPListSnapshotsRequest MCPListSnapshotsRequest::fromJson(const json& j) {
-    MCPListSnapshotsRequest req;
-    req.collection = j.value("collection", std::string{});
-    req.withLabels = j.value("with_labels", true);
-    return req;
-}
-
-json MCPListSnapshotsRequest::toJson() const {
-    return json{{"collection", collection}, {"with_labels", withLabels}};
-}
-
-// MCPListSnapshotsResponse implementation
-MCPListSnapshotsResponse MCPListSnapshotsResponse::fromJson(const json& j) {
-    MCPListSnapshotsResponse resp;
-
-    if (j.contains("snapshots") && j["snapshots"].is_array()) {
-        resp.snapshots = j["snapshots"];
-    }
-
-    return resp;
-}
-
-json MCPListSnapshotsResponse::toJson() const {
-    return json{{"snapshots", snapshots}};
-}
-
+// MCPSuggestContextRequest / Response
 MCPSuggestContextRequest MCPSuggestContextRequest::fromJson(const json& j) {
     MCPSuggestContextRequest req;
-    req.query = normalize_query(j.value("query", std::string{}));
-    req.limit = parse_size_tolerant(j, "limit", 5);
-    req.useSession = detail::jsonValueOr(j, "use_session", false);
-    req.sessionName = j.value("session", std::string{});
-    req.globalSearch = detail::jsonValueOr(j, "global_search", false);
+    if (const auto it = j.find("query"); it != j.end() && it->is_string()) {
+        req.query = normalizeQuery(it->get_ref<const std::string&>());
+    }
+    req.limit = parseSizeTolerant(j, "limit", 5);
+    readTuple(j, req, kSuggestCtxReqCommon);
     return req;
 }
 
 json MCPSuggestContextRequest::toJson() const {
-    return json{{"query", query},
-                {"limit", limit},
-                {"use_session", useSession},
-                {"session", sessionName},
-                {"global_search", globalSearch}};
+    return writeTupleObj(*this, kSuggestCtxReqCommon)
+        .set("query", query)
+        .set("limit", limit)
+        .finish();
 }
 
 MCPSuggestContextResponse MCPSuggestContextResponse::fromJson(const json& j) {
     MCPSuggestContextResponse resp;
-    resp.query = j.value("query", std::string{});
-    resp.total = j.value("total", size_t{0});
-
-    if (j.contains("suggestions") && j["suggestions"].is_array()) {
-        for (const auto& item : j["suggestions"]) {
-            MCPSuggestContextResponse::Suggestion suggestion;
-            suggestion.snapshotId = item.value("snapshot_id", std::string{});
-            suggestion.label = item.value("label", std::string{});
-            suggestion.directoryPath = item.value("directory_path", std::string{});
-            suggestion.score = item.value("score", 0.0);
-            suggestion.supportingResultCount = item.value("supporting_result_count", size_t{0});
-
-            if (item.contains("supporting_results") && item["supporting_results"].is_array()) {
-                for (const auto& sr : item["supporting_results"]) {
-                    MCPSuggestContextResponse::SupportingResult supporting;
-                    supporting.id = sr.value("id", std::string{});
-                    supporting.hash = sr.value("hash", std::string{});
-                    supporting.title = sr.value("title", std::string{});
-                    supporting.path = sr.value("path", std::string{});
-                    supporting.score = sr.value("score", 0.0f);
-                    supporting.snippet = sr.value("snippet", std::string{});
+    readFieldValue(j, "query", resp.query);
+    readFieldValue(j, "total", resp.total);
+    if (const auto it = j.find("suggestions"); it != j.end() && it->is_array()) {
+        resp.suggestions.reserve(it->size());
+        for (const auto& item : *it) {
+            Suggestion suggestion;
+            readFieldValue(item, "snapshot_id", suggestion.snapshotId);
+            readFieldValue(item, "label", suggestion.label);
+            readFieldValue(item, "directory_path", suggestion.directoryPath);
+            readFieldValue(item, "score", suggestion.score);
+            readFieldValue(item, "supporting_result_count", suggestion.supportingResultCount);
+            if (const auto sit = item.find("supporting_results");
+                sit != item.end() && sit->is_array()) {
+                suggestion.supportingResults.reserve(sit->size());
+                for (const auto& sr : *sit) {
+                    SupportingResult supporting;
+                    readFieldValue(sr, "id", supporting.id);
+                    readFieldValue(sr, "hash", supporting.hash);
+                    readFieldValue(sr, "title", supporting.title);
+                    readFieldValue(sr, "path", supporting.path);
+                    readFieldValue(sr, "score", supporting.score);
+                    readFieldValue(sr, "snippet", supporting.snippet);
                     suggestion.supportingResults.push_back(std::move(supporting));
                 }
             }
-
             resp.suggestions.push_back(std::move(suggestion));
         }
     }
-
     return resp;
 }
 
 json MCPSuggestContextResponse::toJson() const {
-    json suggestionsJson = json::array();
+    json suggestionsJson = makeReservedArray(suggestions.size());
+    auto& sArr = suggestionsJson.get_ref<json::array_t&>();
     for (const auto& suggestion : suggestions) {
-        json supportingJson = json::array();
+        json supportingJson = makeReservedArray(suggestion.supportingResults.size());
+        auto& srArr = supportingJson.get_ref<json::array_t&>();
         for (const auto& supporting : suggestion.supportingResults) {
-            json item{{"id", supporting.id}, {"score", supporting.score}};
-            if (!supporting.hash.empty())
-                item["hash"] = supporting.hash;
-            if (!supporting.title.empty())
-                item["title"] = supporting.title;
-            if (!supporting.path.empty())
-                item["path"] = supporting.path;
-            if (!supporting.snippet.empty())
-                item["snippet"] = supporting.snippet;
-            supportingJson.push_back(std::move(item));
+            srArr.push_back(JsonObj{}
+                                .set("id", supporting.id)
+                                .set("score", supporting.score)
+                                .setIfNotEmpty("hash", supporting.hash)
+                                .setIfNotEmpty("title", supporting.title)
+                                .setIfNotEmpty("path", supporting.path)
+                                .setIfNotEmpty("snippet", supporting.snippet)
+                                .finish());
         }
-
-        json item{{"snapshot_id", suggestion.snapshotId},
-                  {"score", suggestion.score},
-                  {"supporting_result_count", suggestion.supportingResultCount},
-                  {"supporting_results", std::move(supportingJson)}};
-        if (!suggestion.label.empty())
-            item["label"] = suggestion.label;
-        if (!suggestion.directoryPath.empty())
-            item["directory_path"] = suggestion.directoryPath;
-        suggestionsJson.push_back(std::move(item));
+        sArr.push_back(JsonObj{}
+                           .set("snapshot_id", suggestion.snapshotId)
+                           .set("score", suggestion.score)
+                           .set("supporting_result_count", suggestion.supportingResultCount)
+                           .set("supporting_results", std::move(supportingJson))
+                           .setIfNotEmpty("label", suggestion.label)
+                           .setIfNotEmpty("directory_path", suggestion.directoryPath)
+                           .finish());
     }
-
-    return json{{"query", query}, {"total", total}, {"suggestions", std::move(suggestionsJson)}};
+    return JsonObj{}
+        .set("query", query)
+        .set("total", total)
+        .set("suggestions", std::move(suggestionsJson))
+        .finish();
 }
 
+// MCPSemanticDedupeRequest / Response
 MCPSemanticDedupeRequest MCPSemanticDedupeRequest::fromJson(const json& j) {
     MCPSemanticDedupeRequest req;
-    req.groupKey = j.value("group_key", std::string{});
-    req.limit = parse_size_tolerant(j, "limit", 25);
-    if (j.contains("document_ids") && j["document_ids"].is_array()) {
-        for (const auto& id : j["document_ids"]) {
+    readFieldValue(j, "group_key", req.groupKey);
+    req.limit = parseSizeTolerant(j, "limit", 25);
+    if (const auto it = j.find("document_ids"); it != j.end() && it->is_array()) {
+        req.documentIds.reserve(it->size());
+        for (const auto& id : *it) {
             if (id.is_number_integer()) {
                 req.documentIds.push_back(id.get<int64_t>());
             }
@@ -1699,40 +1566,29 @@ MCPSemanticDedupeRequest MCPSemanticDedupeRequest::fromJson(const json& j) {
 }
 
 json MCPSemanticDedupeRequest::toJson() const {
-    return json{{"group_key", groupKey}, {"document_ids", documentIds}, {"limit", limit}};
+    return JsonObj{}
+        .set("group_key", groupKey)
+        .set("document_ids", documentIds)
+        .set("limit", limit)
+        .finish();
 }
 
 MCPSemanticDedupeResponse MCPSemanticDedupeResponse::fromJson(const json& j) {
     MCPSemanticDedupeResponse resp;
-    resp.total = j.value("total", size_t{0});
-    if (j.contains("groups") && j["groups"].is_array()) {
-        for (const auto& item : j["groups"]) {
-            MCPSemanticDedupeResponse::Group group;
-            group.groupKey = item.value("group_key", std::string{});
-            group.algorithmVersion = item.value("algorithm_version", std::string{});
-            group.status = item.value("status", std::string{});
-            group.reviewState = item.value("review_state", std::string{});
-            group.canonicalDocumentId = item.value("canonical_document_id", int64_t{0});
-            group.memberCount = item.value("member_count", int64_t{0});
-            group.maxPairScore = item.value("max_pair_score", 0.0);
-            group.threshold = item.value("threshold", 0.0);
-            group.evidenceJson = item.value("evidence_json", std::string{});
-
-            if (item.contains("members") && item["members"].is_array()) {
-                for (const auto& memberItem : item["members"]) {
-                    MCPSemanticDedupeResponse::Member member;
-                    member.documentId = memberItem.value("document_id", int64_t{0});
-                    member.role = memberItem.value("role", std::string{});
-                    member.decision = memberItem.value("decision", std::string{});
-                    member.reason = memberItem.value("reason", std::string{});
-                    member.similarityToCanonical = memberItem.value("similarity_to_canonical", 0.0);
-                    member.titleOverlap = memberItem.value("title_overlap", 0.0);
-                    member.pathOverlap = memberItem.value("path_overlap", 0.0);
-                    member.pairScore = memberItem.value("pair_score", 0.0);
+    readFieldValue(j, "total", resp.total);
+    if (const auto it = j.find("groups"); it != j.end() && it->is_array()) {
+        resp.groups.reserve(it->size());
+        for (const auto& item : *it) {
+            Group group;
+            readTuple(item, group, kDedupeGroupBase);
+            if (const auto mit = item.find("members"); mit != item.end() && mit->is_array()) {
+                group.members.reserve(mit->size());
+                for (const auto& memberItem : *mit) {
+                    Member member;
+                    readTuple(memberItem, member, kDedupeMemberFields);
                     group.members.push_back(std::move(member));
                 }
             }
-
             resp.groups.push_back(std::move(group));
         }
     }
@@ -1740,301 +1596,240 @@ MCPSemanticDedupeResponse MCPSemanticDedupeResponse::fromJson(const json& j) {
 }
 
 json MCPSemanticDedupeResponse::toJson() const {
-    json groupsJson = json::array();
+    json groupsJson = makeReservedArray(groups.size());
+    auto& gArr = groupsJson.get_ref<json::array_t&>();
     for (const auto& group : groups) {
-        json membersJson = json::array();
+        json membersJson = makeReservedArray(group.members.size());
+        auto& mArr = membersJson.get_ref<json::array_t&>();
         for (const auto& member : group.members) {
-            membersJson.push_back(json{{"document_id", member.documentId},
-                                       {"role", member.role},
-                                       {"decision", member.decision},
-                                       {"reason", member.reason},
-                                       {"similarity_to_canonical", member.similarityToCanonical},
-                                       {"title_overlap", member.titleOverlap},
-                                       {"path_overlap", member.pathOverlap},
-                                       {"pair_score", member.pairScore}});
+            mArr.push_back(writeTupleObj(member, kDedupeMemberFields).finish());
         }
-
-        groupsJson.push_back(json{{"group_key", group.groupKey},
-                                  {"algorithm_version", group.algorithmVersion},
-                                  {"status", group.status},
-                                  {"review_state", group.reviewState},
-                                  {"canonical_document_id", group.canonicalDocumentId},
-                                  {"member_count", group.memberCount},
-                                  {"max_pair_score", group.maxPairScore},
-                                  {"threshold", group.threshold},
-                                  {"evidence_json", group.evidenceJson},
-                                  {"members", std::move(membersJson)}});
+        gArr.push_back(
+            writeTupleObj(group, kDedupeGroupBase).set("members", std::move(membersJson)).finish());
     }
-    return json{{"total", total}, {"groups", std::move(groupsJson)}};
+    return JsonObj{}.set("total", total).set("groups", std::move(groupsJson)).finish();
 }
 
-// MCPGraphRequest implementation
+// MCPGraphRequest
 MCPGraphRequest MCPGraphRequest::fromJson(const json& j) {
     MCPGraphRequest req;
-    req.action = j.value("action", std::string{"query"});
+    readFieldValue(j, "action", req.action);
+    readFieldValue(j, "hash", req.hash);
+    readFieldValue(j, "name", req.name);
+    readFieldValue(j, "node_key", req.nodeKey);
+    readFieldValue(j, "list_types", req.listTypes);
+    readFieldValue(j, "list_type", req.listType);
+    readFieldValue(j, "isolated", req.isolated);
+    readFieldValue(j, "relation_filters", req.relationFilters);
+    readFieldValue(j, "relation", req.relation);
+    readFieldValue(j, "reverse", req.reverse);
+    readFieldValue(j, "hydrate_fully", req.hydrateFully);
+    readFieldValue(j, "scope_snapshot", req.scopeSnapshot);
+    readFieldValue(j, "symbol", req.symbol);
+    readFieldValue(j, "file", req.file);
+    readFieldValue(j, "from", req.fromSymbol);
+    readFieldValue(j, "to", req.toSymbol);
+    readFieldValue(j, "document_hash", req.documentHash);
+    readFieldValue(j, "skip_existing_nodes", req.skipExistingNodes);
+    readFieldValue(j, "skip_existing_edges", req.skipExistingEdges);
+    readFieldValue(j, "ns", req.ns);
+    readFieldValue(j, "dry_run", req.dryRun);
+    readFieldValue(j, "include_foreign_edges", req.includeForeignEdges);
+    readFieldValue(j, "strict", req.strict);
 
-    // Query fields
-    req.hash = j.value("hash", std::string{});
-    req.name = j.value("name", std::string{});
-    req.nodeKey = j.value("node_key", std::string{});
-    req.nodeId = static_cast<int64_t>(parse_int_tolerant(j, "node_id", -1));
+    req.nodeId = static_cast<int64_t>(parseIntTolerant(j, "node_id", -1));
+    req.depth = parseIntTolerant(j, "depth", 1);
+    req.limit = parseSizeTolerant(j, "limit", 100);
+    req.offset = parseSizeTolerant(j, "offset", 0);
+    req.line = static_cast<int32_t>(parseIntTolerant(j, "line", -1));
 
-    req.listTypes = j.value("list_types", false);
-    req.listType = j.value("list_type", std::string{});
-    req.isolated = j.value("isolated", false);
+    const bool includePropsShorthand = detail::jsonValueOr(j, "include_properties", false);
+    req.includeNodeProperties =
+        detail::jsonValueOr(j, "include_node_properties", includePropsShorthand);
+    req.includeEdgeProperties =
+        detail::jsonValueOr(j, "include_edge_properties", includePropsShorthand);
 
-    detail::readStringArray(j, "relation_filters", req.relationFilters);
-    req.relation = j.value("relation", std::string{});
-
-    req.depth = parse_int_tolerant(j, "depth", 1);
-    req.limit = parse_size_tolerant(j, "limit", 100);
-    req.offset = parse_size_tolerant(j, "offset", 0);
-    req.reverse = j.value("reverse", false);
-
-    const bool includePropsShorthand = j.value("include_properties", false);
-    req.includeNodeProperties = j.value("include_node_properties", includePropsShorthand);
-    req.includeEdgeProperties = j.value("include_edge_properties", includePropsShorthand);
-    req.hydrateFully = j.value("hydrate_fully", true);
-
-    req.scopeSnapshot = j.value("scope_snapshot", std::string{});
-
-    // Navigation fields (lookup/trace)
-    req.symbol = j.value("symbol", std::string{});
-    req.file = j.value("file", std::string{});
-    req.line = static_cast<int32_t>(parse_int_tolerant(j, "line", -1));
-    req.fromSymbol = j.value("from", std::string{});
-    req.toSymbol = j.value("to", std::string{});
-
-    // Ingest fields (only relevant when action == "ingest")
-    if (j.contains("nodes") && j["nodes"].is_array()) {
-        for (const auto& n : j["nodes"]) {
+    if (const auto it = j.find("nodes"); it != j.end() && it->is_array()) {
+        req.nodes.reserve(it->size());
+        for (const auto& n : *it) {
             MCPKgIngestNodeInput node;
-            node.nodeKey = n.value("node_key", std::string{});
-            node.label = n.value("label", std::string{});
-            node.type = n.value("type", std::string{});
-            if (n.contains("properties"))
-                node.properties = n["properties"];
+            readFieldValue(n, "node_key", node.nodeKey);
+            readFieldValue(n, "label", node.label);
+            readFieldValue(n, "type", node.type);
+            readFieldValue(n, "properties", node.properties);
             req.nodes.push_back(std::move(node));
         }
     }
-
-    if (j.contains("edges") && j["edges"].is_array()) {
-        for (const auto& e : j["edges"]) {
+    if (const auto it = j.find("edges"); it != j.end() && it->is_array()) {
+        req.edges.reserve(it->size());
+        for (const auto& e : *it) {
             MCPKgIngestEdgeInput edge;
-            edge.srcNodeKey = e.value("src_node_key", std::string{});
-            edge.dstNodeKey = e.value("dst_node_key", std::string{});
-            edge.relation = e.value("relation", std::string{});
-            edge.weight = e.value("weight", 1.0f);
-            if (e.contains("properties"))
-                edge.properties = e["properties"];
+            readFieldValue(e, "src_node_key", edge.srcNodeKey);
+            readFieldValue(e, "dst_node_key", edge.dstNodeKey);
+            readFieldValue(e, "relation", edge.relation);
+            readFieldValue(e, "weight", edge.weight);
+            readFieldValue(e, "properties", edge.properties);
             req.edges.push_back(std::move(edge));
         }
     }
-
-    if (j.contains("aliases") && j["aliases"].is_array()) {
-        for (const auto& a : j["aliases"]) {
+    if (const auto it = j.find("aliases"); it != j.end() && it->is_array()) {
+        req.aliases.reserve(it->size());
+        for (const auto& a : *it) {
             MCPKgIngestAliasInput alias;
-            alias.nodeKey = a.value("node_key", std::string{});
-            alias.alias = a.value("alias", std::string{});
-            alias.source = a.value("source", std::string{});
-            alias.confidence = a.value("confidence", 1.0f);
+            readTuple(a, alias, kGraphAliasFields);
             req.aliases.push_back(std::move(alias));
         }
     }
-
-    req.documentHash = j.value("document_hash", std::string{});
-    req.skipExistingNodes = j.value("skip_existing_nodes", false);
-    req.skipExistingEdges = j.value("skip_existing_edges", false);
-
-    // Removal fields (only relevant when action == "remove")
-    req.ns = j.value("ns", std::string{});
-    req.dryRun = j.value("dry_run", false);
-    req.includeForeignEdges = j.value("include_foreign_edges", false);
-    req.strict = j.value("strict", false);
-
     return req;
 }
 
 json MCPGraphRequest::toJson() const {
-    json j;
-    j["action"] = action;
+    JsonObj j;
+    j.set("action", action)
+        .set("hash", hash)
+        .set("name", name)
+        .set("node_key", nodeKey)
+        .set("node_id", nodeId)
+        .set("list_types", listTypes)
+        .set("list_type", listType)
+        .set("isolated", isolated)
+        .set("relation_filters", relationFilters)
+        .set("relation", relation)
+        .set("depth", depth)
+        .set("limit", limit)
+        .set("offset", offset)
+        .set("reverse", reverse)
+        .set("include_node_properties", includeNodeProperties)
+        .set("include_edge_properties", includeEdgeProperties)
+        .set("hydrate_fully", hydrateFully)
+        .set("scope_snapshot", scopeSnapshot);
 
-    // Query fields
-    j["hash"] = hash;
-    j["name"] = name;
-    j["node_key"] = nodeKey;
-    j["node_id"] = nodeId;
-    j["list_types"] = listTypes;
-    j["list_type"] = listType;
-    j["isolated"] = isolated;
-    j["relation_filters"] = relationFilters;
-    j["relation"] = relation;
-    j["depth"] = depth;
-    j["limit"] = limit;
-    j["offset"] = offset;
-    j["reverse"] = reverse;
-    j["include_node_properties"] = includeNodeProperties;
-    j["include_edge_properties"] = includeEdgeProperties;
-    j["hydrate_fully"] = hydrateFully;
-    j["scope_snapshot"] = scopeSnapshot;
-
-    // Ingest fields
     if (!nodes.empty()) {
-        json jnodes = json::array();
+        json jnodes = makeReservedArray(nodes.size());
+        auto& arr = jnodes.get_ref<json::array_t&>();
         for (const auto& n : nodes) {
-            json jn;
-            jn["node_key"] = n.nodeKey;
-            jn["label"] = n.label;
-            jn["type"] = n.type;
+            JsonObj jn;
+            jn.set("node_key", n.nodeKey).set("label", n.label).set("type", n.type);
             if (!n.properties.is_null())
-                jn["properties"] = n.properties;
-            jnodes.push_back(std::move(jn));
+                jn.set("properties", n.properties);
+            arr.push_back(jn.finish());
         }
-        j["nodes"] = std::move(jnodes);
+        j.set("nodes", std::move(jnodes));
     }
     if (!edges.empty()) {
-        json jedges = json::array();
+        json jedges = makeReservedArray(edges.size());
+        auto& arr = jedges.get_ref<json::array_t&>();
         for (const auto& e : edges) {
-            json je;
-            je["src_node_key"] = e.srcNodeKey;
-            je["dst_node_key"] = e.dstNodeKey;
-            je["relation"] = e.relation;
-            je["weight"] = e.weight;
+            JsonObj je;
+            je.set("src_node_key", e.srcNodeKey)
+                .set("dst_node_key", e.dstNodeKey)
+                .set("relation", e.relation)
+                .set("weight", e.weight);
             if (!e.properties.is_null())
-                je["properties"] = e.properties;
-            jedges.push_back(std::move(je));
+                je.set("properties", e.properties);
+            arr.push_back(je.finish());
         }
-        j["edges"] = std::move(jedges);
+        j.set("edges", std::move(jedges));
     }
     if (!aliases.empty()) {
-        json jaliases = json::array();
+        json jaliases = makeReservedArray(aliases.size());
+        auto& arr = jaliases.get_ref<json::array_t&>();
         for (const auto& a : aliases) {
-            json ja;
-            ja["node_key"] = a.nodeKey;
-            ja["alias"] = a.alias;
-            ja["source"] = a.source;
-            ja["confidence"] = a.confidence;
-            jaliases.push_back(std::move(ja));
+            arr.push_back(writeTupleObj(a, kGraphAliasFields).finish());
         }
-        j["aliases"] = std::move(jaliases);
+        j.set("aliases", std::move(jaliases));
     }
-    if (!documentHash.empty())
-        j["document_hash"] = documentHash;
-    j["skip_existing_nodes"] = skipExistingNodes;
-    j["skip_existing_edges"] = skipExistingEdges;
-    if (!ns.empty())
-        j["ns"] = ns;
-    if (dryRun)
-        j["dry_run"] = dryRun;
-    if (includeForeignEdges)
-        j["include_foreign_edges"] = includeForeignEdges;
-    if (strict)
-        j["strict"] = strict;
 
-    return j;
+    return j.setIfNotEmpty("document_hash", documentHash)
+        .set("skip_existing_nodes", skipExistingNodes)
+        .set("skip_existing_edges", skipExistingEdges)
+        .setIfNotEmpty("ns", ns)
+        .setIfTrue("dry_run", dryRun)
+        .setIfTrue("include_foreign_edges", includeForeignEdges)
+        .setIfTrue("strict", strict)
+        .finish();
 }
 
-// MCPGraphResponse implementation
+// MCPGraphResponse
 MCPGraphResponse MCPGraphResponse::fromJson(const json& j) {
     MCPGraphResponse resp;
-    resp.action = j.value("action", std::string{"query"});
-
-    // Query result fields
-    if (j.contains("origin"))
-        resp.origin = j["origin"];
-    if (j.contains("connected_nodes"))
-        resp.connectedNodes = j["connected_nodes"];
-    if (j.contains("node_type_counts"))
-        resp.nodeTypeCounts = j["node_type_counts"];
-
-    resp.totalNodesFound = j.value("total_nodes_found", uint64_t{0});
-    resp.totalEdgesTraversed = j.value("total_edges_traversed", uint64_t{0});
-    resp.truncated = j.value("truncated", false);
-    resp.maxDepthReached = j.value("max_depth_reached", 0);
-    resp.queryTimeMs = j.value("query_time_ms", int64_t{0});
-    resp.kgAvailable = j.value("kg_available", true);
-    resp.warning = j.value("warning", std::string{});
-
-    // Ingest result fields
-    resp.nodesInserted = j.value("nodes_inserted", uint64_t{0});
-    resp.nodesSkipped = j.value("nodes_skipped", uint64_t{0});
-    resp.edgesInserted = j.value("edges_inserted", uint64_t{0});
-    resp.edgesSkipped = j.value("edges_skipped", uint64_t{0});
-    resp.aliasesInserted = j.value("aliases_inserted", uint64_t{0});
-    resp.aliasesSkipped = j.value("aliases_skipped", uint64_t{0});
-    resp.success = j.value("success", true);
-    detail::readStringArray(j, "errors", resp.errors);
-    resp.nodesUpdated = j.value("nodes_updated", uint64_t{0});
-    resp.edgesUpdated = j.value("edges_updated", uint64_t{0});
-    if (j.contains("unresolved_edges") && j["unresolved_edges"].is_array())
-        resp.unresolvedEdges = j["unresolved_edges"];
-
-    // Removal result fields
-    resp.nodesRemoved = j.value("nodes_removed", uint64_t{0});
-    resp.edgesRemoved = j.value("edges_removed", uint64_t{0});
-    resp.dryRun = j.value("dry_run", false);
-    resp.foreignEdgesRemoved = j.value("foreign_edges_removed", uint64_t{0});
-    resp.refused = j.value("refused", false);
-    resp.aliasesUpdated = j.value("aliases_updated", uint64_t{0});
-    if (j.contains("ns_conflicts") && j["ns_conflicts"].is_array())
-        resp.nsConflicts = j["ns_conflicts"];
-
+    readFieldValue(j, "action", resp.action);
+    readFieldValue(j, "origin", resp.origin);
+    readFieldValue(j, "connected_nodes", resp.connectedNodes);
+    readFieldValue(j, "node_type_counts", resp.nodeTypeCounts);
+    readFieldValue(j, "total_nodes_found", resp.totalNodesFound);
+    readFieldValue(j, "total_edges_traversed", resp.totalEdgesTraversed);
+    readFieldValue(j, "truncated", resp.truncated);
+    readFieldValue(j, "max_depth_reached", resp.maxDepthReached);
+    readFieldValue(j, "query_time_ms", resp.queryTimeMs);
+    readFieldValue(j, "kg_available", resp.kgAvailable);
+    readFieldValue(j, "warning", resp.warning);
+    readFieldValue(j, "nodes_inserted", resp.nodesInserted);
+    readFieldValue(j, "nodes_skipped", resp.nodesSkipped);
+    readFieldValue(j, "edges_inserted", resp.edgesInserted);
+    readFieldValue(j, "edges_skipped", resp.edgesSkipped);
+    readFieldValue(j, "aliases_inserted", resp.aliasesInserted);
+    readFieldValue(j, "aliases_skipped", resp.aliasesSkipped);
+    readFieldValue(j, "success", resp.success);
+    readFieldValue(j, "errors", resp.errors);
+    readFieldValue(j, "nodes_updated", resp.nodesUpdated);
+    readFieldValue(j, "edges_updated", resp.edgesUpdated);
+    readFieldValue(j, "nodes_removed", resp.nodesRemoved);
+    readFieldValue(j, "edges_removed", resp.edgesRemoved);
+    readFieldValue(j, "dry_run", resp.dryRun);
+    readFieldValue(j, "foreign_edges_removed", resp.foreignEdgesRemoved);
+    readFieldValue(j, "refused", resp.refused);
+    readFieldValue(j, "aliases_updated", resp.aliasesUpdated);
+    readJsonArrayField(j, "unresolved_edges", resp.unresolvedEdges);
+    readJsonArrayField(j, "ns_conflicts", resp.nsConflicts);
     return resp;
 }
 
 json MCPGraphResponse::toJson() const {
-    json j;
-    j["action"] = action;
+    JsonObj j;
+    j.set("action", action);
 
     if (action == "ingest") {
-        // Ingest results only
-        j["nodes_inserted"] = nodesInserted;
-        j["nodes_skipped"] = nodesSkipped;
-        j["edges_inserted"] = edgesInserted;
-        j["edges_skipped"] = edgesSkipped;
-        j["aliases_inserted"] = aliasesInserted;
-        j["aliases_skipped"] = aliasesSkipped;
-        j["nodes_updated"] = nodesUpdated;
-        j["edges_updated"] = edgesUpdated;
-        j["unresolved_edges"] = unresolvedEdges.is_array() ? unresolvedEdges : json::array();
-        j["aliases_updated"] = aliasesUpdated;
-        j["ns_conflicts"] = nsConflicts.is_array() ? nsConflicts : json::array();
-        j["success"] = success;
-        if (!errors.empty())
-            j["errors"] = errors;
+        j.set("nodes_inserted", nodesInserted)
+            .set("nodes_skipped", nodesSkipped)
+            .set("edges_inserted", edgesInserted)
+            .set("edges_skipped", edgesSkipped)
+            .set("aliases_inserted", aliasesInserted)
+            .set("aliases_skipped", aliasesSkipped)
+            .set("nodes_updated", nodesUpdated)
+            .set("edges_updated", edgesUpdated)
+            .set("unresolved_edges", unresolvedEdges.is_array() ? unresolvedEdges : json::array())
+            .set("aliases_updated", aliasesUpdated)
+            .set("ns_conflicts", nsConflicts.is_array() ? nsConflicts : json::array())
+            .set("success", success)
+            .setIfNonEmptyContainer("errors", errors);
     } else if (action == "remove") {
-        j["nodes_removed"] = nodesRemoved;
-        j["edges_removed"] = edgesRemoved;
-        j["foreign_edges_removed"] = foreignEdgesRemoved;
-        j["refused"] = refused;
-        j["dry_run"] = dryRun;
-        j["success"] = success;
-        if (!errors.empty())
-            j["errors"] = errors;
+        j.set("nodes_removed", nodesRemoved)
+            .set("edges_removed", edgesRemoved)
+            .set("foreign_edges_removed", foreignEdgesRemoved)
+            .set("refused", refused)
+            .set("dry_run", dryRun)
+            .set("success", success)
+            .setIfNonEmptyContainer("errors", errors);
     } else if (!navResult.is_null()) {
-        // Navigation results (lookup/trace)
         for (auto it = navResult.begin(); it != navResult.end(); ++it) {
-            j[it.key()] = it.value();
+            j.set(it.key(), it.value());
         }
-        j["kg_available"] = kgAvailable;
-        if (!warning.empty())
-            j["warning"] = warning;
+        j.set("kg_available", kgAvailable).setIfNotEmpty("warning", warning);
     } else {
-        // Query results
-        j["origin"] = origin;
-        j["connected_nodes"] = connectedNodes;
-        if (!nodeTypeCounts.is_null() && !nodeTypeCounts.empty())
-            j["node_type_counts"] = nodeTypeCounts;
-        j["total_nodes_found"] = totalNodesFound;
-        j["total_edges_traversed"] = totalEdgesTraversed;
-        j["truncated"] = truncated;
-        j["max_depth_reached"] = maxDepthReached;
-        j["query_time_ms"] = queryTimeMs;
-        j["kg_available"] = kgAvailable;
-        if (!warning.empty())
-            j["warning"] = warning;
+        j.set("origin", origin).set("connected_nodes", connectedNodes);
+        if (!nodeTypeCounts.is_null() && !nodeTypeCounts.empty()) {
+            j.set("node_type_counts", nodeTypeCounts);
+        }
+        j.set("total_nodes_found", totalNodesFound)
+            .set("total_edges_traversed", totalEdgesTraversed)
+            .set("truncated", truncated)
+            .set("max_depth_reached", maxDepthReached)
+            .set("query_time_ms", queryTimeMs)
+            .set("kg_available", kgAvailable)
+            .setIfNotEmpty("warning", warning);
     }
-    return j;
+    return j.finish();
 }
 
 } // namespace yams::mcp

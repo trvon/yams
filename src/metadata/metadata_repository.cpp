@@ -7,10 +7,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -27,6 +30,7 @@
 #include <yams/profiling.h>
 #include <yams/search/symspell_search.h>
 #include <yams/storage/corpus_stats.h>
+#include <yams/storage/sqlite_retry.h>
 
 // Phase 2: MetadataRepository refactor - ADR-0004
 // Using result helpers for reduced error handling boilerplate
@@ -306,7 +310,7 @@ bool metadata_trace_enabled() {
     return enabled;
 }
 
-namespace detail {
+namespace {
 
 void logPoolAcquireFailure(std::string_view route, std::string_view op, int attempt,
                            long long acquireMs, long long acquireUs, long long totalMs,
@@ -388,7 +392,216 @@ void logBestEffortWriteTrace(bool acquireFailed, long long totalMs, bool ok,
     }
 }
 
-} // namespace detail
+} // namespace
+
+std::optional<Error>
+MetadataRepository::executeQueryOnPoolErased(ConnectionPool& pool, std::string_view route,
+                                             void* ctx,
+                                             std::optional<Error> (*invoke)(void*, Database&)) {
+    // Retry lock errors with exponential backoff.
+    // IMPORTANT: std::this_thread::sleep_for() blocks the calling worker thread,
+    // so aggressive retries cause system-wide starvation when all WorkCoordinator
+    // threads are sleeping in retry loops simultaneously.
+
+    // Single thread-local RNG for jitter shared across all repository queries on this thread.
+    thread_local std::mt19937 rng(std::random_device{}());
+
+    const std::string_view opTag = current_metadata_op();
+    const auto retryPolicy =
+        storage::sqlite_retry::metadataRepositoryQueryRetryPolicy(route, opTag);
+    const ConnectionPriority priority = (route == "read" && opTag.starts_with("client_"))
+                                            ? ConnectionPriority::High
+                                            : ConnectionPriority::Normal;
+
+    for (int attempt = 0; attempt < retryPolicy.maxRetries; ++attempt) {
+        const auto attemptStart = std::chrono::steady_clock::now();
+        const auto acquireStart = attemptStart;
+        auto connResult = pool.acquire(std::chrono::milliseconds(30000), priority, opTag);
+        const auto acquireEnd = std::chrono::steady_clock::now();
+        const auto acquireMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(acquireEnd - acquireStart)
+                .count();
+        const auto acquireUs =
+            std::chrono::duration_cast<std::chrono::microseconds>(acquireEnd - acquireStart)
+                .count();
+
+        if (!connResult) {
+            auto op = current_metadata_op();
+            const auto& acquireError = connResult.error();
+            const bool shutdownAcquire =
+                acquireError.code == ErrorCode::OperationCancelled ||
+                acquireError.code == ErrorCode::SystemShutdown ||
+                (acquireError.code == ErrorCode::InvalidState &&
+                 acquireError.message.find("shut down") != std::string::npos);
+            const auto now = std::chrono::steady_clock::now();
+            const auto totalMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - attemptStart).count();
+            const auto totalUs =
+                std::chrono::duration_cast<std::chrono::microseconds>(now - attemptStart).count();
+            logPoolAcquireFailure(route, op, attempt + 1, acquireMs, acquireUs, totalMs, totalUs,
+                                  shutdownAcquire, acquireError.message);
+            return Error{acquireError};
+        }
+
+        std::optional<Error> error;
+        long long queryMs = 0;
+        long long queryUs = 0;
+        long long releaseUs = 0;
+        long long totalMs = 0;
+        long long totalUs = 0;
+        {
+            auto conn = std::move(connResult).value();
+            conn->touch();
+
+            const auto queryStart = std::chrono::steady_clock::now();
+            try {
+                error = invoke(ctx, **conn);
+            } catch (const std::exception& e) {
+                error = Error{ErrorCode::DatabaseError, e.what()};
+            }
+            const auto queryEnd = std::chrono::steady_clock::now();
+            queryMs = std::chrono::duration_cast<std::chrono::milliseconds>(queryEnd - queryStart)
+                          .count();
+            queryUs = std::chrono::duration_cast<std::chrono::microseconds>(queryEnd - queryStart)
+                          .count();
+        }
+        const auto releaseEnd = std::chrono::steady_clock::now();
+        releaseUs = std::chrono::duration_cast<std::chrono::microseconds>(releaseEnd - attemptStart)
+                        .count() -
+                    acquireUs - queryUs;
+        if (releaseUs < 0) {
+            releaseUs = 0;
+        }
+        totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(releaseEnd - attemptStart)
+                      .count();
+        totalUs = std::chrono::duration_cast<std::chrono::microseconds>(releaseEnd - attemptStart)
+                      .count();
+
+        // Observability must never discard a committed result or cause the operation to retry.
+        try {
+            if (metadata_trace_enabled()) {
+                logPoolQueryTrace(route, current_metadata_op(), attempt + 1, acquireMs, acquireUs,
+                                  queryMs, queryUs, releaseUs, totalMs, totalUs, !error.has_value(),
+                                  error ? std::string_view{error->message} : std::string_view{});
+            }
+        } catch (...) {
+            try {
+                std::cerr << "MetadataRepository: query trace unavailable\n";
+            } catch (...) {
+            }
+        }
+
+        if (!error.has_value()) {
+            try {
+                if (attempt > 0) {
+                    logPoolRetrySuccess(route, attempt);
+                }
+            } catch (...) {
+                try {
+                    std::cerr << "MetadataRepository: retry success trace unavailable\n";
+                } catch (...) {
+                }
+            }
+            return std::nullopt;
+        }
+
+        // The scoped connection above has been returned to the pool before retry backoff.
+        // Holding the single write connection while sleeping would serialize unrelated
+        // writes behind this failed attempt and amplify WriteCoordinator queue waits.
+
+        // Policy / client precondition errors (PermissionDenied, Conflict, ResourceExhausted,
+        // InvalidArgument, NotFound) are deterministic and must never be misclassified as
+        // transient SQLite lock contention (e.g., error text mentioning "locked" metadata).
+        const auto errCode = error->code;
+        const bool isDeterministicPolicyError =
+            errCode == ErrorCode::PermissionDenied || errCode == ErrorCode::Conflict ||
+            errCode == ErrorCode::ResourceExhausted || errCode == ErrorCode::InvalidArgument ||
+            errCode == ErrorCode::NotFound;
+        bool isLockError = !isDeterministicPolicyError &&
+                           storage::sqlite_retry::isBusyOrLockedMessage(error->message);
+        // Only FOREIGN KEY constraint failures can be transient (a referenced row may
+        // not have committed yet on a concurrent connection). UNIQUE / NOT NULL / CHECK /
+        // PRIMARY KEY failures are deterministic and never succeed on retry, so retrying
+        // them only burns the budget and backs up the WriteCoordinator queue.
+        bool isRetryable =
+            !isDeterministicPolicyError &&
+            (isLockError || storage::sqlite_retry::isTransientConstraintMessage(error->message));
+
+        if (!isRetryable || attempt == retryPolicy.maxRetries - 1) {
+            if (isLockError) {
+                reportDbLockError();
+            }
+            logPoolFinalError(route, current_metadata_op(), attempt + 1, isRetryable,
+                              error->message);
+            return error;
+        }
+
+        // Exponential backoff with jitter (±25%), capped per operation.
+        int baseDelayMs =
+            std::min(retryPolicy.baseDelayMs * (1 << attempt), retryPolicy.maxDelayMs);
+        int jitter = static_cast<int>(baseDelayMs * 0.25);
+        std::uniform_int_distribution<int> dist(-jitter, jitter);
+        int delayMs = baseDelayMs + dist(rng);
+        if (metadata_trace_enabled()) {
+            logPoolRetrySleep(route, current_metadata_op(), attempt + 1, delayMs, isLockError);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+    }
+
+    return Error{ErrorCode::DatabaseError, "executeQueryOnPool: unexpected retry loop exit"};
+}
+
+std::optional<Error>
+MetadataRepository::executeBestEffortWriteErased(void* ctx,
+                                                 std::optional<Error> (*invoke)(void*, Database&)) {
+    const bool hasExistingOp = !current_metadata_op().empty();
+    std::string_view prevOp{};
+    if (!hasExistingOp) {
+        prevOp = detail::metadata_op_tag;
+        detail::metadata_op_tag = "best_effort_write";
+    }
+
+    constexpr auto kBestEffortAcquireTimeout = std::chrono::milliseconds(5);
+    const auto start = std::chrono::steady_clock::now();
+    auto connResult =
+        pool_.acquire(kBestEffortAcquireTimeout, ConnectionPriority::Normal, current_metadata_op());
+    if (!connResult) {
+        if (metadata_trace_enabled()) {
+            const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+            logBestEffortWriteTrace(true, totalMs, false, connResult.error().message);
+        }
+        if (!hasExistingOp) {
+            detail::metadata_op_tag = prevOp;
+        }
+        return Error{connResult.error()};
+    }
+
+    auto conn = std::move(connResult).value();
+    conn->touch();
+
+    std::optional<Error> error;
+    try {
+        error = invoke(ctx, **conn);
+    } catch (const std::exception& e) {
+        error = Error{ErrorCode::DatabaseError, e.what()};
+    }
+
+    if (metadata_trace_enabled()) {
+        const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+        logBestEffortWriteTrace(false, totalMs, !error.has_value(),
+                                error ? std::string_view{error->message} : std::string_view{});
+    }
+
+    if (!hasExistingOp) {
+        detail::metadata_op_tag = prevOp;
+    }
+
+    return error;
+}
 
 const char* MetadataRepository::documentColumnList(bool qualified) const {
     if (qualified) {

@@ -442,6 +442,40 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
                                                       service.currentVersion(), unixTimeMs())};
 }
 
+Result<std::size_t> restorePeerWriterKeys(const std::filesystem::path& databasePath,
+                                          std::size_t maxPeers,
+                                          memory_sync::MemorySyncService& service) {
+    auto registry = PeerRegistry::open(databasePath, maxPeers);
+    if (!registry) {
+        return registry.error();
+    }
+    auto peers = registry.value()->listPeers();
+    if (!peers) {
+        return peers.error();
+    }
+    std::size_t restored = 0;
+    for (const auto& peer : peers.value()) {
+        if (peer.publicKeyPem.empty()) {
+            continue;
+        }
+        auto pin = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem);
+        if (!pin || pin.value() != peer.spkiPin) {
+            spdlog::warn("[p2p] saved key of peer {} does not match its pin; not trusted",
+                         peer.nodeId);
+            continue;
+        }
+        if (auto enrolled = service.enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
+                                                      memory_sync::SyncRole::Writer);
+            !enrolled) {
+            spdlog::warn("[p2p] failed to hydrate persisted writer key for {}: {}", peer.nodeId,
+                         enrolled.error().message);
+            continue;
+        }
+        ++restored;
+    }
+    return restored;
+}
+
 std::string P2pConnectionSpec::endpoint() const {
     const bool bracket = host.find(':') != std::string::npos;
     return (bracket ? "[" + host + "]" : host) + ":" + std::to_string(port);
@@ -629,6 +663,13 @@ public:
             for (const auto& peer : known.value()) {
                 allowedPins.push_back(peer.spkiPin);
                 if (!peer.publicKeyPem.empty()) {
+                    auto pin = computeSpkiPinFromPublicKeyPem(peer.publicKeyPem);
+                    if (!pin || pin.value() != peer.spkiPin) {
+                        spdlog::warn(
+                            "[p2p] saved key of peer {} does not match its pin; not trusted",
+                            peer.nodeId);
+                        continue;
+                    }
                     if (auto enrolled = service_.enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
                                                                    memory_sync::SyncRole::Writer);
                         !enrolled) {

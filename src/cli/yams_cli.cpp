@@ -41,10 +41,6 @@
 #include <yams/version.hpp>
 // Error hints for actionable error messages
 #include <yams/cli/error_hints.h>
-// Generated version header (builddir/version_generated.h via generated_inc)
-#if __has_include(<version_generated.h>)
-#include <version_generated.h>
-#endif
 
 namespace fs = std::filesystem;
 
@@ -219,27 +215,7 @@ YamsCLI::YamsCLI(boost::asio::any_io_executor executor) : executor_(std::move(ex
     // A later token that happens to name a command is an argument to the selected
     // command, not a second top-level invocation (`yams grep completion`).
     app_->require_subcommand(0, 1);
-    // Prefer generated effective version if present; otherwise fallback to existing macros.
-#if __has_include(<version_generated.h>)
-    {
-        yams::VersionInfo ver{};
-        std::string long_version = std::string(ver.effective_version);
-        // Show commit hash if available (for dev builds)
-        std::string commit = ver.git_commit ? std::string(ver.git_commit) : "";
-        if (!commit.empty()) {
-            long_version += " (commit: " + commit + ")";
-        } else if (std::string(ver.git_describe).size()) {
-            // Fallback to git describe if commit not available
-            long_version += " (" + std::string(ver.git_describe) + ")";
-        }
-        long_version += " built:" + std::string(ver.build_timestamp);
-        app_->set_version_flag("--version", long_version);
-    }
-#elif defined(YAMS_VERSION_LONG_STRING)
-    app_->set_version_flag("--version", YAMS_VERSION_LONG_STRING);
-#else
-    app_->set_version_flag("--version", YAMS_VERSION_STRING);
-#endif
+    app_->set_version_flag("--version", yams::version::cli_version_string());
 
     // Global options use the shared runtime-path snapshot. If aliases conflict, keep a harmless
     // display default here; applyParsedDataDirPrecedence() reports the conflict after CLI parsing,

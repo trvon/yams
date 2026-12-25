@@ -1746,21 +1746,12 @@ Result<void> ServiceManager::initializeMemorySync(const std::filesystem::path& d
 
         memorySync_ = std::move(svc.value());
         if (policy.transport == "direct") {
-            if (auto preRegistry = p2p::PeerRegistry::open(dataDir / "yams.db", policy.maxPeers)) {
-                if (auto peers = preRegistry.value()->listPeers()) {
-                    for (const auto& peer : peers.value()) {
-                        if (!peer.publicKeyPem.empty()) {
-                            if (auto enrolled = memorySync_->enrollRuntimePeer(
-                                    peer.nodeId, peer.publicKeyPem,
-                                    yams::memory_sync::SyncRole::Writer);
-                                !enrolled) {
-                                spdlog::warn("[ServiceManager] failed to hydrate P2P writer key "
-                                             "for {}: {}",
-                                             peer.nodeId, enrolled.error().message);
-                            }
-                        }
-                    }
-                }
+            if (auto restored =
+                    p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *memorySync_);
+                !restored) {
+                spdlog::warn("[ServiceManager] could not restore P2P peer keys; peers' records "
+                             "stay quarantined until they reconnect: {}",
+                             restored.error().message);
             }
         }
         const std::string_view trust =

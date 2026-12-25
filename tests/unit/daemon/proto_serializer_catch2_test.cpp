@@ -7,6 +7,7 @@
 #include <yams/daemon/ipc/proto_serializer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace yams::daemon::test {
@@ -877,6 +879,85 @@ TEST_CASE("ProtoSerializer AddDocumentRequest integrity and active-lease cap rou
     CHECK(rt.leasePrefix == "lease/");
     REQUIRE(rt.leaseMetadataFilters.count("owner") == 1);
     CHECK(rt.leaseMetadataFilters.at("owner") == "swarm-2");
+}
+
+TEST_CASE("ProtoSerializer preserves buffer prefix and sanitizes malformed UTF-8 after ASCII run",
+          "[proto][serializer][utf8][arena]") {
+    ErrorResponse er{};
+    er.code = yams::ErrorCode::InvalidData;
+    // >16-byte pure ASCII prefix exercises the 8-byte SWAR loop before hitting malformed bytes.
+    er.message = std::string("0123456789abcdef_prefix_\xFF\xFE_surrogate_\xED\xA0\x80_tail");
+
+    Message msg{};
+    msg.requestId = 9202;
+    msg.payload = Response{er};
+
+    std::vector<uint8_t> framed{0xAA, 0xBB, 0xCC, 0xDD};
+    REQUIRE(ProtoSerializer::encode_payload_into(msg, framed).has_value());
+    REQUIRE(framed.size() > 4);
+    CHECK(framed[0] == 0xAA);
+    CHECK(framed[1] == 0xBB);
+    CHECK(framed[2] == 0xCC);
+    CHECK(framed[3] == 0xDD);
+
+    const auto decoded =
+        ProtoSerializer::decode_payload(std::span<const uint8_t>(framed).subspan(4));
+    REQUIRE(decoded.has_value());
+    const auto& rt = std::get<ErrorResponse>(std::get<Response>(decoded.value().payload));
+    CHECK(rt.code == yams::ErrorCode::InvalidData);
+    CHECK(rt.message == "0123456789abcdef_prefix_??_surrogate_???_tail");
+}
+
+TEST_CASE("ProtoSerializer TLS arena handles concurrent encode and decode across threads",
+          "[proto][serializer][arena][concurrency]") {
+    constexpr int kThreads = 4;
+    constexpr int kIters = 150;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([t, &failures]() {
+            std::vector<uint8_t> buf;
+            for (int i = 0; i < kIters; ++i) {
+                SearchResponse resp{};
+                resp.totalCount = static_cast<size_t>(t * 1000 + i);
+                resp.queryInfo = "thread_" + std::to_string(t) + "_iter_" + std::to_string(i);
+                for (int r = 0; r < 8; ++r) {
+                    SearchResult sr{};
+                    sr.id = "hash_" + std::to_string(t) + "_" + std::to_string(r);
+                    sr.path = "src/file_" + std::to_string(r) + ".cpp";
+                    sr.snippet = "snippet payload " + std::to_string(i);
+                    sr.score = 0.9 - 0.01 * r;
+                    sr.metadata["t"] = std::to_string(t);
+                    resp.results.push_back(std::move(sr));
+                }
+
+                Message msg{};
+                msg.requestId = static_cast<uint64_t>(t * 10000 + i);
+                msg.payload = Response{std::move(resp)};
+
+                buf.clear();
+                if (!ProtoSerializer::encode_payload_into(msg, buf)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                auto dec = ProtoSerializer::decode_payload(buf);
+                if (!dec) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const auto& rt = std::get<SearchResponse>(std::get<Response>(dec.value().payload));
+                if (rt.totalCount != static_cast<size_t>(t * 1000 + i) || rt.results.size() != 8) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    CHECK(failures.load() == 0);
 }
 
 } // namespace yams::daemon::test

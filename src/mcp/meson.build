@@ -34,7 +34,6 @@ yams_mcp_deps = [
   dependency('yams_core'),
   dependency('nlohmann_json'),
   dependency('spdlog'),
-  version_generated_dep,
   boost_dep,
   dependency('threads'),
 ]
@@ -55,6 +54,7 @@ yams_mcp_inc_dirs = [include_directories('../../include'), generated_inc]
 
 yams_mcp_lib = static_library('yams_mcp',
   yams_mcp_sources,
+  cpp_pch: 'pch/mcp_pch.hpp',
   include_directories: yams_mcp_inc_dirs,
   dependencies: yams_mcp_deps + yams_tracy_deps,
   cpp_args: wasi_cpp_args + yams_tracy_args,

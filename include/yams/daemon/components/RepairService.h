@@ -606,34 +606,41 @@ private:
                                           RepairScanGovernance governance = {});
     RepairOperationResult
     cleanOrphanedChunks(bool dryRun, bool verbose, const ProgressFn& progress,
-                        std::chrono::seconds minAge = kDefaultOrphanChunkGracePeriod);
+                        std::chrono::seconds minAge = kDefaultOrphanChunkGracePeriod,
+                        RepairScanGovernance governance = {});
     RepairOperationResult repairBlockReferences(bool dryRun, bool verbose,
                                                 const ProgressFn& progress,
-                                                std::atomic<bool>* cancelRequested = nullptr);
+                                                std::atomic<bool>* cancelRequested = nullptr,
+                                                RepairScanGovernance governance = {});
     RepairOperationResult repairKnowledgeGraph(const RepairRequest& req, const ProgressFn& progress,
-                                               std::atomic<bool>* cancelRequested = nullptr);
+                                               std::atomic<bool>* cancelRequested = nullptr,
+                                               RepairScanGovernance governance = {});
     RepairOperationResult rebuildTopologyArtifacts(const RepairRequest& req,
                                                    const ProgressFn& progress);
     RepairOperationResult applySemanticDedupe(const RepairRequest& req, const ProgressFn& progress,
                                               RepairScanGovernance governance = {});
     RepairOperationResult rebuildFts5Index(const RepairRequest& req, const ProgressFn& progress,
-                                           std::atomic<bool>* cancelRequested = nullptr);
+                                           std::atomic<bool>* cancelRequested = nullptr,
+                                           RepairScanGovernance governance = {});
     RepairOperationResult generateMissingEmbeddings(const RepairRequest& req,
                                                     const ProgressFn& progress,
-                                                    std::atomic<bool>* cancelRequested = nullptr);
+                                                    std::atomic<bool>* cancelRequested = nullptr,
+                                                    RepairScanGovernance governance = {});
     boost::asio::awaitable<RepairOperationResult>
     generateMissingEmbeddingsAsync(const RepairRequest& req, const ProgressFn& progress,
-                                   std::atomic<bool>* cancelRequested = nullptr);
+                                   std::atomic<bool>* cancelRequested = nullptr,
+                                   RepairScanGovernance governance = {});
     RepairOperationResult optimizeDatabase(bool dryRun, bool verbose, ProgressFn progress,
                                            std::atomic<bool>* cancelRequested = nullptr);
 
     // ── NEW: stuck document recovery ──
     RepairOperationResult recoverStuckDocuments(const RepairRequest& req,
-                                                const ProgressFn& progress);
+                                                const ProgressFn& progress,
+                                                RepairScanGovernance governance = {});
     boost::asio::awaitable<RepairOperationResult>
     recoverStuckDocumentsAsync(const RepairRequest& req, const ProgressFn& progress,
                                std::atomic<bool>* cancelRequested = nullptr,
-                               int maxQueueRetries = -1);
+                               int maxQueueRetries = -1, RepairScanGovernance governance = {});
 
     struct StuckDocumentInfo {
         enum Category { FailedExtraction, GhostSuccess, StalledPending, StalledProcessing };

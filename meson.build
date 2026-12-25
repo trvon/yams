@@ -328,9 +328,10 @@ yams_size_cflags = []
 yams_size_cxxflags = []
 yams_size_ldflags = []
 if get_option('optimization') not in ['0', 'g'] and not get_option('b_coverage') and cpp.get_id() not in ['msvc', 'clang-cl']
-  # Keep inline/template instantiations out of dynamic export tables in optimized
-  # builds without hiding explicitly exported library APIs.
-  yams_size_cxxflags += cpp.get_supported_arguments('-fvisibility-inlines-hidden')
+  # Keep internal static-library symbols and inline/template instantiations out
+  # of dynamic export tables in optimized builds; shared libraries and plugins
+  # export their C/C++ ABI explicitly via YAMS_*_API / visibility("default").
+  yams_size_cxxflags += cpp.get_supported_arguments('-fvisibility=hidden', '-fvisibility-inlines-hidden')
   if host_machine.system() == 'darwin'
     yams_size_ldflags += cpp.get_supported_link_arguments('-Wl,-dead_strip')
   elif host_machine.system() != 'windows'
@@ -353,6 +354,15 @@ endif
 add_project_arguments(yams_size_cflags, language: ['cpp', 'c'])
 add_project_arguments(yams_size_cxxflags, language: 'cpp')
 add_project_link_arguments(yams_size_ldflags, language: ['cpp', 'c'])
+
+if get_option('b_pch') and cpp.get_id() == 'clang'
+  add_project_arguments(cpp.get_supported_arguments('-fpch-instantiate-templates'), language: 'cpp')
+  # Omit header mtimes from Clang PCH files so ccache hits remain valid across
+  # git checkout/pull when PCH header content is unchanged.
+  if cpp.has_multi_arguments('-Xclang', '-fno-pch-timestamp')
+    add_project_arguments('-Xclang', '-fno-pch-timestamp', language: 'cpp')
+  endif
+endif
 
 # --- Fuzzing engine selection ---
 # AFL++ wrappers (afl-clang-fast++) instrument every object themselves, so an AFL build keeps
@@ -397,6 +407,8 @@ if cpp.get_id() == 'clang'
   add_project_arguments(cpp.get_supported_arguments(
     '-Werror=dangling', '-Werror=return-stack-address', '-Wthread-safety', '-Werror=thread-safety',
   ), language: 'cpp')
+  # libc++ before 21 (Xcode 16) leaves std::mutex unannotated without this.
+  add_project_arguments('-D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS', language: 'cpp')
 endif
 
 if host_machine.system() == 'darwin' and cpp.get_id() == 'clang'

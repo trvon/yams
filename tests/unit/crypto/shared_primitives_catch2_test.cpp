@@ -118,6 +118,65 @@ TEST_CASE("base64UrlEncode and strict base64UrlDecode enforce RFC 4648 section 5
     CHECK_FALSE(base64UrlDecode("Zm 9v").has_value());
 }
 
+TEST_CASE("base64Encode and base64Decode enforce RFC 4648 section 4",
+          "[crypto][shared_primitives]") {
+    using namespace yams::crypto;
+
+    CHECK(base64Encode(std::span<const std::uint8_t>{}).empty());
+    CHECK(base64Encode(std::span<const std::byte>{}).empty());
+    const auto emptyDec = base64Decode("");
+    REQUIRE(emptyDec.has_value());
+    CHECK(emptyDec->empty());
+
+    // RFC 4648 §10 test vectors with '=' padding.
+    auto encStr = [](std::string_view s) {
+        return base64Encode(std::as_bytes(std::span<const char>(s.data(), s.size())));
+    };
+    CHECK(encStr("f") == "Zg==");
+    CHECK(encStr("fo") == "Zm8=");
+    CHECK(encStr("foo") == "Zm9v");
+    CHECK(encStr("foob") == "Zm9vYg==");
+    CHECK(encStr("fooba") == "Zm9vYmE=");
+    CHECK(encStr("foobar") == "Zm9vYmFy");
+
+    // Standard alphabet uses '+' and '/'.
+    const std::array<std::uint8_t, 3> stdChars{0xFB, 0xFF, 0xBF};
+    const std::string encoded = base64Encode(std::span<const std::uint8_t>(stdChars));
+    CHECK(encoded == "+/+/");
+    const auto decoded = base64Decode(encoded);
+    REQUIRE(decoded.has_value());
+    REQUIRE(decoded->size() == 3);
+    CHECK(std::to_integer<std::uint8_t>((*decoded)[0]) == 0xFB);
+    CHECK(std::to_integer<std::uint8_t>((*decoded)[1]) == 0xFF);
+    CHECK(std::to_integer<std::uint8_t>((*decoded)[2]) == 0xBF);
+
+    // Round-trip various lengths (including whitespace-bearing inputs).
+    for (std::string_view input : {"f", "fo", "foo", "foob", "fooba", "foobar"}) {
+        const auto enc = encStr(input);
+        const auto dec = base64Decode(enc);
+        REQUIRE(dec.has_value());
+        REQUIRE(dec->size() == input.size());
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            CHECK(std::to_integer<char>((*dec)[i]) == input[i]);
+        }
+    }
+    const auto wsDec = base64Decode(" Zm\r\n9v\tYmFy ");
+    REQUIRE(wsDec.has_value());
+    REQUIRE(wsDec->size() == 6);
+    CHECK(std::string(reinterpret_cast<const char*>(wsDec->data()), wsDec->size()) == "foobar");
+
+    // Reject malformed length, invalid characters, and misplaced padding.
+    CHECK_FALSE(base64Decode("Zg").has_value());
+    CHECK_FALSE(base64Decode("A").has_value());
+    CHECK_FALSE(base64Decode("ABC").has_value());
+    CHECK_FALSE(base64Decode("Zm9!").has_value());
+    CHECK_FALSE(base64Decode("-_-_").has_value());
+    CHECK_FALSE(base64Decode("====").has_value());
+    CHECK_FALSE(base64Decode("Z===").has_value());
+    CHECK_FALSE(base64Decode("Z=9v").has_value());
+    CHECK_FALSE(base64Decode("Zm==Zm9v").has_value());
+}
+
 TEST_CASE("sha256Raw, hmacSha256, and hkdfSha256 match RFC test vectors",
           "[crypto][shared_primitives]") {
     using namespace yams::crypto;

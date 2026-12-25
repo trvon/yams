@@ -110,7 +110,6 @@ cli_deps = [
   dependency('spdlog'),
   dependency('OpenSSL'),
   dependency('sqlite3'),
-  version_generated_dep,
   boost_dep,
   cli11_dep,
 ]
@@ -127,6 +126,7 @@ cli_inc_dirs = [include_directories('../../include'), generated_inc]
 
 yams_cli_lib = static_library('yams_cli',
   yams_cli_sources,
+  cpp_pch: 'pch/cli_pch.hpp',
   include_directories: cli_inc_dirs,
   dependencies: cli_deps + yams_tracy_deps,
   cpp_args: cli_cppargs + yams_tracy_args,

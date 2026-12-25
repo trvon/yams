@@ -1172,6 +1172,19 @@ if [[ "${ENABLE_ONNX}" == "true" ]]; then
 	MESON_OPTIONS+=("-Dplugin-glint=true")
 fi
 
+# Prefer fast ELF linkers (mold > lld) on Linux when the caller has not pinned a linker.
+if [[ "$(uname -s)" == "Linux" ]] && [[ -z "${CC_LD:-}" ]] && [[ -z "${CXX_LD:-}" ]] && [[ "${LDFLAGS:-}" != *"-fuse-ld="* ]]; then
+	if command -v ld.mold >/dev/null 2>&1; then
+		export CC_LD="mold"
+		export CXX_LD="mold"
+		echo "Using mold linker for faster Linux links"
+	elif command -v ld.lld >/dev/null 2>&1; then
+		export CC_LD="lld"
+		export CXX_LD="lld"
+		echo "Using lld linker for faster Linux links"
+	fi
+fi
+
 echo "--- Running meson setup... ---"
 if [[ -n "${PREV_CPPSTD}" ]]; then
 	if [[ "${PREV_CPPSTD}" != "${MESON_CPPSTD}" ]]; then
