@@ -203,10 +203,6 @@
     "src/config/config_migration.cpp": {
       "-Wunsafe-buffer-usage": 1
     },
-    "src/crypto/encoding.cpp": {
-      "-Wunsafe-buffer-usage": 5,
-      "-Wunsafe-buffer-usage-in-container": 1
-    },
     "src/crypto/kdf.cpp": {
       "-Wunsafe-buffer-usage-in-container": 1
     },
@@ -338,14 +334,11 @@
     "src/daemon/resource/abi_model_provider_adapter.cpp": {
       "-Wunsafe-buffer-usage": 6
     },
-    "src/daemon/resource/external_entity_provider_adapter.cpp": {
-      "-Wunsafe-buffer-usage": 3
-    },
     "src/daemon/resource/external_plugin_host.cpp": {
       "-Wunsafe-buffer-usage-in-libc-call": 3
     },
     "src/daemon/resource/plugin_content_extractor_adapter.cpp": {
-      "-Wunsafe-buffer-usage": 7
+      "-Wunsafe-buffer-usage": 4
     },
     "src/daemon/resource/plugin_host_services_shim.cpp": {
       "-Wunsafe-buffer-usage-in-libc-call": 1
@@ -449,10 +442,6 @@
     },
     "src/topology/protected_relation_cover.cpp": {
       "-Wunsafe-buffer-usage": 3
-    },
-    "src/topology/topology_codec.cpp": {
-      "-Wunsafe-buffer-usage": 2,
-      "-Wunsafe-buffer-usage-in-libc-call": 4
     },
     "src/topology/topology_input_extractor.cpp": {
       "-Wunsafe-buffer-usage": 1
