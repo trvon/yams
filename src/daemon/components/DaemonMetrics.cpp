@@ -1278,11 +1278,7 @@ boost::asio::awaitable<void> DaemonMetrics::pollingLoop() {
                                       static_cast<std::uint64_t>(tunerStateTtlMs_);
                 }
             }
-            {
-                std::unique_lock lock(cacheMutex_);
-                cachedSnapshot_ = fastSnapshot;
-                lastUpdate_ = publishedAt;
-            }
+            publishSnapshotPair(fastSnapshot, nullptr, publishedAt);
             refreshQueued_.store(false, std::memory_order_release);
             dispatchLifetimeIo(publishedAt);
             // collectSnapshot(true) runs enrichDetailedSnapshot which hits SQLite
