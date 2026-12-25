@@ -306,15 +306,9 @@
       "-Wunsafe-buffer-usage": 5,
       "-Wunsafe-buffer-usage-in-libc-call": 2
     },
-    "src/daemon/ipc/ipc_protocol.cpp": {
-      "-Wunsafe-buffer-usage": 3
-    },
     "src/daemon/ipc/message_framing.cpp": {
       "-Wunsafe-buffer-usage": 7,
       "-Wunsafe-buffer-usage-in-libc-call": 6
-    },
-    "src/daemon/ipc/proto_serializer.cpp": {
-      "-Wunsafe-buffer-usage": 1
     },
     "src/daemon/ipc/request_handler.cpp": {
       "-Wunsafe-buffer-usage": 1,

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -43,9 +45,22 @@ inline size_t wellFormedUtf8Length(const unsigned char* data, size_t i, size_t s
 
 // Returns true if the entire input is well-formed UTF-8.
 [[nodiscard]] inline bool isValidUtf8(std::string_view s) noexcept {
-    const auto* data = reinterpret_cast<const unsigned char*>(s.data());
-    const size_t size = s.size();
+    const std::span<const char> bytes(s);
+    const size_t size = bytes.size();
     size_t i = 0;
+    // Fast-path 8-byte ASCII block scan (most IPC hashes, paths, and JSON keys are pure ASCII).
+    while (i + 8 <= size) {
+        const unsigned char acc =
+            static_cast<unsigned char>(bytes[i]) | static_cast<unsigned char>(bytes[i + 1]) |
+            static_cast<unsigned char>(bytes[i + 2]) | static_cast<unsigned char>(bytes[i + 3]) |
+            static_cast<unsigned char>(bytes[i + 4]) | static_cast<unsigned char>(bytes[i + 5]) |
+            static_cast<unsigned char>(bytes[i + 6]) | static_cast<unsigned char>(bytes[i + 7]);
+        if ((acc & 0x80U) != 0) {
+            break;
+        }
+        i += 8;
+    }
+    const auto* data = reinterpret_cast<const unsigned char*>(s.data());
     while (i < size) {
         const size_t len = wellFormedUtf8Length(data, i, size);
         if (len == 0) {
