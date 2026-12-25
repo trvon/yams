@@ -869,6 +869,19 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_mcp_tool_registry', mcp_tool_registry_bench)
+  # TuneAdvisor benchmark: production compatibility-env snapshot & hot-path knob reads (no YAMS_TESTING).
+  tune_advisor_bench = executable('tune_advisor_bench',
+    files('tune_advisor_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('yams_tune_advisor'),
+      dependency('yams_config'),
+      dependency('yams_core'),
+    ],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_tune_advisor', tune_advisor_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif
