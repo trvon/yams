@@ -480,6 +480,11 @@ public:
 std::unique_ptr<IDownloadManager> makeDownloadManager(const StorageConfig& storage,
                                                       const DownloaderConfig& cfg);
 
+/**
+ * Factory function to create the libcurl-backed IHttpAdapter.
+ */
+std::unique_ptr<IHttpAdapter> makeCurlHttpAdapter();
+
 namespace detail {
 /// Copy `src` over `dst` durably: write a temporary file beside `dst`, fsync it, then rename it
 /// into place, so `dst` is either the old file or the complete new one. On failure nothing is

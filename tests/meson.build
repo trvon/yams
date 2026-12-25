@@ -2491,6 +2491,18 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_grimmory_opds_exe = executable('catch2_grimmory_opds',
+    version_header,
+    files(
+      'unit/cli/grimmory_opds_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: cli_test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
 #Vector Test Suites(Catch2) - requires enable - vector - tests
 #Migrated from GTest as part of yams - 3s4 / yams - 1d4
 #-- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
@@ -4147,6 +4159,13 @@ if catch2_dep.found()
 
   test('p2p_cli_ux', catch2_p2p_cli_ux_exe,
     suite: ['catch2', 'unit', 'cli', 'p2p'],
+    env: cli_test_env,
+    depends: [version_header],
+    timeout: 60
+  )
+
+  test('grimmory_opds', catch2_grimmory_opds_exe,
+    suite: ['catch2', 'unit', 'cli', 'grimmory'],
     env: cli_test_env,
     depends: [version_header],
     timeout: 60

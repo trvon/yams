@@ -34,6 +34,7 @@ std::unique_ptr<ICommand> createGraphCommand();
 std::unique_ptr<ICommand> createDiffCommand();
 std::unique_ptr<ICommand> createTuneCommand();
 std::unique_ptr<ICommand> createP2PCommand();
+std::unique_ptr<ICommand> createGrimmoryCommand();
 #ifdef YAMS_BUILD_MCP_SERVER
 std::unique_ptr<ICommand> createServeCommand();
 #endif
@@ -69,6 +70,7 @@ constexpr auto kConfigCommandRegistrations = std::to_array<CommandRegistration>(
 
 constexpr auto kWorkflowCommandRegistrations = std::to_array<CommandRegistration>({
     {"download", &createDownloadCommand},
+    {"grimmory", &createGrimmoryCommand},
     {"session", &createSessionCommand},
     {"watch", &createWatchCommand},
     {"completion", &createCompletionCommand},

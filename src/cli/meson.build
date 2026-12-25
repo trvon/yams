@@ -71,6 +71,8 @@ yams_cli_sources = [
   'commands/tune_command.cpp',
   'commands/p2p_command.cpp',
   'p2p_pair_ux.cpp',
+  'commands/grimmory_command.cpp',
+  'grimmory_opds.cpp',
 ]
 
 if get_option('build-mcp-server')
