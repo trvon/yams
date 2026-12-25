@@ -291,7 +291,8 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     bool needsSave = false;
 
     std::error_code ec;
-    if (std::filesystem::exists(path, ec) && !ec) {
+    const bool fileExisted = std::filesystem::exists(path, ec) && !ec;
+    if (fileExisted) {
         std::ifstream in(path, std::ios::binary);
         if (!in) {
             return Error{ErrorCode::IOError, "failed to open sync state file for reading"};
@@ -375,6 +376,10 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     }
 
     if (state.localNodeId.empty()) {
+        if (fileExisted) {
+            return Error{ErrorCode::InvalidData,
+                         "persisted sync state is missing localNodeId; refusing silent reset"};
+        }
         auto rnd = generateRandomBytes16();
         if (!rnd) {
             return rnd.error();
@@ -386,6 +391,11 @@ Result<PersistedSyncState> loadOrInitState(const std::filesystem::path& path) {
     if (state.localPrivateKeyPem.empty() || state.localPublicKeyPem.empty() ||
         !yams::crypto::loadEd25519PrivateKey(state.localPrivateKeyPem) ||
         !yams::crypto::loadEd25519PublicKey(state.localPublicKeyPem)) {
+        if (fileExisted) {
+            return Error{ErrorCode::InvalidData,
+                         "persisted sync identity key is missing or invalid; refusing silent "
+                         "regeneration"};
+        }
         auto kp = yams::crypto::generateEd25519KeyPairPem();
         if (!kp) {
             return kp.error();

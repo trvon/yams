@@ -39,6 +39,7 @@
 #include <yams/daemon/components/DatabaseManager.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/VectorIndexCoordinator.h>
+#include <yams/daemon/p2p/peer_registry.h>
 #include <yams/memory_sync/content_blob_sync.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/records.h>
@@ -1744,6 +1745,15 @@ Result<void> ServiceManager::initializeMemorySync(const std::filesystem::path& d
         }
 
         memorySync_ = std::move(svc.value());
+        if (policy.transport == "direct") {
+            if (auto restored =
+                    p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *memorySync_);
+                !restored) {
+                spdlog::warn("[ServiceManager] could not restore P2P peer keys; peers' records "
+                             "stay quarantined until they reconnect: {}",
+                             restored.error().message);
+            }
+        }
         const std::string_view trust =
             policy.transport == "direct"
                 ? (policy.allowFirstContact ? "mutual-tls-legacy-tofu"

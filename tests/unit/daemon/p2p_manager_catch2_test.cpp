@@ -808,3 +808,141 @@ TEST_CASE("P2P manager inbound sync preserves persisted endpoint/remembered atom
     nodeA.value()->stop();
     nodeB.value()->stop();
 }
+
+TEST_CASE("P2pManager persists first-contact peer key across restart without quarantine",
+          "[daemon][p2p][manager][restart][quarantine]") {
+    TempDir aDir("p2p-restart-a-");
+    TempDir bDir("p2p-restart-b-");
+    auto aKey = yams::memory_sync::generateWriterKeyPair();
+    auto bKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(aKey.has_value());
+    REQUIRE(bKey.has_value());
+    auto aId = yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem("server-node",
+                                                                 aKey.value().privateKeyPem);
+    auto bId = yams::daemon::p2p::TlsIdentity::fromPrivateKeyPem("client-node",
+                                                                 bKey.value().privateKeyPem);
+    REQUIRE(aId.has_value());
+    REQUIRE(bId.has_value());
+
+    auto makeLocalOnlyAuth = [](const std::string& writerId,
+                                const yams::memory_sync::WriterKeyPair& kp) {
+        yams::memory_sync::WriterAuthConfig cfg;
+        cfg.required = true;
+        cfg.localWriterId = writerId;
+        cfg.localKeyId = writerId + "-v1";
+        cfg.localPrivateKeyPem = kp.privateKeyPem;
+        cfg.trustedKeys.push_back(yams::memory_sync::TrustedWriterKey{writerId, writerId + "-v1",
+                                                                      kp.publicKeyPem, false});
+        auto auth =
+            yams::memory_sync::WriterAuthenticator::create(std::move(cfg), "restart-corpus", 1);
+        REQUIRE(auth.has_value());
+        return auth.value();
+    };
+
+    auto makeServerService = [&]() {
+        yams::memory_sync::MemorySyncConfig cfg("server-node", 5000, "restart-corpus", 1, {}, false,
+                                                makeLocalOnlyAuth("server-node", aKey.value()),
+                                                "restart-control-scope");
+        return yams::memory_sync::MemorySyncService(backend(aDir.path / "op-store"),
+                                                    std::move(cfg));
+    };
+
+    auto bCfg = yams::memory_sync::MemorySyncConfig(
+        "client-node", 5000, "restart-corpus", 1, {}, false,
+        makeLocalOnlyAuth("client-node", bKey.value()), "restart-control-scope");
+    yams::memory_sync::MemorySyncService bService(backend(bDir.path / "op-store"), std::move(bCfg));
+    REQUIRE(bService.syncFully().has_value());
+    REQUIRE(bService.publish("user/phone-note-1", bytes("hello from phone")).has_value());
+
+    {
+        auto aService = makeServerService();
+        REQUIRE(aService.syncFully().has_value());
+        auto aOpts = options("server-node", aDir.path, aKey.value().privateKeyPem, 60s, true);
+        aOpts.corpusId = "restart-corpus";
+        auto bOpts = options("client-node", bDir.path, bKey.value().privateKeyPem, 60s, true);
+        bOpts.corpusId = "restart-corpus";
+
+        auto nodeA = P2pManager::create(std::move(aOpts), aService);
+        auto nodeB = P2pManager::create(std::move(bOpts), bService);
+        REQUIRE(nodeA.has_value());
+        REQUIRE(nodeB.has_value());
+        REQUIRE(nodeA.value()->start().has_value());
+        REQUIRE(nodeB.value()->start().has_value());
+
+        const std::string aEndpoint = "127.0.0.1:" + std::to_string(nodeA.value()->boundPort());
+        REQUIRE(nodeB.value()->connect(aEndpoint + "?pin=" + aId.value().spkiPin()).has_value());
+
+        auto peers = nodeA.value()->peers();
+        REQUIRE(peers.has_value());
+        REQUIRE(peers.value().size() == 1);
+        CHECK(peers.value().front().nodeId == "client-node");
+        CHECK_FALSE(peers.value().front().publicKeyPem.empty());
+
+        CHECK(aService.quarantinedRecordCount() == 0);
+        CHECK(aService.authFailureCount() == 0);
+        CHECK(aService.readCached("user/phone-note-1").has_value());
+
+        nodeB.value()->stop();
+        nodeA.value()->stop();
+    }
+
+    // Restart server-node with a fresh MemorySyncService (local-only writers.json) and P2pManager.
+    {
+        auto restartedService = makeServerService();
+        auto aOpts = options("server-node", aDir.path, aKey.value().privateKeyPem, 60s, false);
+        aOpts.corpusId = "restart-corpus";
+        // Mirror ServiceManager::initializeDirectP2p: hydrate persisted peer writer keys before
+        // local op-store recovery (syncFully).
+        auto preRegistry =
+            yams::daemon::p2p::PeerRegistry::open(aOpts.databasePath, aOpts.maxPeers);
+        REQUIRE(preRegistry.has_value());
+        auto prePeers = preRegistry.value()->listPeers();
+        REQUIRE(prePeers.has_value());
+        REQUIRE(prePeers.value().size() == 1);
+        REQUIRE_FALSE(prePeers.value().front().publicKeyPem.empty());
+        for (const auto& peer : prePeers.value()) {
+            REQUIRE(restartedService
+                        .enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
+                                           yams::memory_sync::SyncRole::Writer)
+                        .has_value());
+        }
+        REQUIRE(restartedService.syncFully().has_value());
+        auto restartedNode = P2pManager::create(std::move(aOpts), restartedService);
+        REQUIRE(restartedNode.has_value());
+        REQUIRE(restartedNode.value()->start().has_value());
+
+        CHECK(restartedService.quarantinedRecordCount() == 0);
+        CHECK(restartedService.authFailureCount() == 0);
+        CHECK(restartedService.readCached("user/phone-note-1").has_value());
+
+        // Forgetting the peer removes it from the registry and disallows its SPKI pin on the
+        // live listener (so allowFirstContact=false rejects a subsequent dial).
+        REQUIRE(restartedNode.value()->forget("client-node").has_value());
+        auto peersAfterForget = restartedNode.value()->peers();
+        REQUIRE(peersAfterForget.has_value());
+        CHECK(peersAfterForget.value().empty());
+
+        auto rejected = yams::daemon::p2p::p2pConnect(yams::daemon::p2p::P2pClientOptions{
+            .host = "127.0.0.1",
+            .port = restartedNode.value()->boundPort(),
+            .identity = std::move(bId.value()),
+            .expectedPeerPin = aId.value().spkiPin(),
+            .allowUnpinnedPeer = false,
+            .connectTimeout = 2s,
+            .handshakeTimeout = 2s,
+            .sessionTimeout = 2s,
+        });
+        // In TLS 1.3 the client finishes SSL_connect before the server's post-handshake pin check
+        // closes the socket; either connect fails directly or the first read sees the close.
+        if (rejected.has_value()) {
+            auto frame =
+                rejected.value().readFrame(2s, yams::daemon::p2p::kP2pMaxControlFrameBytes);
+            CHECK_FALSE(frame.has_value());
+        }
+
+        restartedNode.value()->stop();
+        const auto inbound = restartedNode.value()->inboundStats();
+        CHECK(inbound.failures >= 1u);
+        CHECK(inbound.lastFailureStage == "transport");
+    }
+}

@@ -21,6 +21,7 @@ namespace yams::daemon::p2p {
 struct PeerRegistryRecord {
     std::string nodeId;
     std::string spkiPin;
+    std::string publicKeyPem;
     std::string corpusId;
     std::uint64_t corpusEpoch{0};
     memory_sync::VersionVector lastSeenVersion;
@@ -63,6 +64,9 @@ public:
                                         std::uint64_t corpusEpoch,
                                         const memory_sync::VersionVector& lastSeenVersion,
                                         std::int64_t lastConnectedMs);
+    /// Persist the peer's TLS-verified Ed25519 public key PEM so record-level
+    /// writer verification survives daemon restarts without static writers.json.
+    Result<void> updatePeerPublicKey(std::string_view nodeId, std::string_view publicKeyPem);
     Result<std::vector<PeerRegistryRecord>> listPeers() const;
     Result<void> removePeer(std::string_view nodeId);
 
