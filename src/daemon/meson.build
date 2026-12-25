@@ -159,6 +159,7 @@ yams_daemon_lib = static_library('yams_daemon',
     'components/DatabaseManager.cpp',
     'components/PluginManager.cpp',
   ],
+  cpp_pch: 'pch/daemon_pch.hpp',
   dependencies: [
     dependency('yams_core'),
     dependency('yams_search'),
