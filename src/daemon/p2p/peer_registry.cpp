@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS p2p_peers (
     endpoint TEXT NOT NULL DEFAULT '',
     remembered INTEGER NOT NULL DEFAULT 0 CHECK(remembered IN (0, 1)),
     pinned_by_operator INTEGER NOT NULL DEFAULT 0 CHECK(pinned_by_operator IN (0, 1)),
-    operator_enrollment_generation INTEGER NOT NULL DEFAULT 0
+    operator_enrollment_generation INTEGER NOT NULL DEFAULT 0,
+    public_key_pem TEXT NOT NULL DEFAULT ''
 )
 )sql";
 
@@ -152,6 +153,17 @@ Result<void> PeerRegistry::initializeSchema() {
         if (auto migrated = database_->execute(
                 "ALTER TABLE p2p_peers ADD COLUMN operator_enrollment_generation INTEGER NOT "
                 "NULL DEFAULT 0");
+            !migrated) {
+            return migrated.error();
+        }
+    }
+    auto hasPublicKeyPem = hasPeerColumn(*database_, "public_key_pem");
+    if (!hasPublicKeyPem) {
+        return hasPublicKeyPem.error();
+    }
+    if (!hasPublicKeyPem.value()) {
+        if (auto migrated = database_->execute(
+                "ALTER TABLE p2p_peers ADD COLUMN public_key_pem TEXT NOT NULL DEFAULT ''");
             !migrated) {
             return migrated.error();
         }
@@ -391,12 +403,40 @@ WHERE node_id = ?
     return statement.execute();
 }
 
+Result<void> PeerRegistry::updatePeerPublicKey(std::string_view nodeId,
+                                               std::string_view publicKeyPem) {
+    if (nodeId.empty() || publicKeyPem.empty()) {
+        return Error{ErrorCode::InvalidArgument, "peer public key update requires node id and key"};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto existing = findPinLocked(nodeId);
+    if (!existing) {
+        return existing.error();
+    }
+    if (!existing.value()) {
+        return Error{ErrorCode::NotFound, "p2p peer is not pinned"};
+    }
+    auto prepared = database_->prepare(R"sql(
+UPDATE p2p_peers
+SET public_key_pem = ?
+WHERE node_id = ?
+)sql");
+    if (!prepared) {
+        return prepared.error();
+    }
+    auto statement = std::move(prepared.value());
+    if (auto bound = statement.bindAll(publicKeyPem, nodeId); !bound) {
+        return bound.error();
+    }
+    return statement.execute();
+}
+
 Result<std::vector<PeerRegistryRecord>> PeerRegistry::listPeers() const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto prepared = database_->prepare(R"sql(
 SELECT node_id, spki_hash, corpus_id, corpus_epoch, last_seen_vv,
        last_connected_ms, endpoint, remembered, pinned_by_operator,
-       operator_enrollment_generation
+       operator_enrollment_generation, public_key_pem
 FROM p2p_peers
 ORDER BY node_id
 )sql");
@@ -423,6 +463,7 @@ ORDER BY node_id
         }
         peers.push_back(PeerRegistryRecord{.nodeId = statement.getString(0),
                                            .spkiPin = statement.getString(1),
+                                           .publicKeyPem = statement.getString(10),
                                            .corpusId = statement.getString(2),
                                            .corpusEpoch = static_cast<std::uint64_t>(epoch),
                                            .lastSeenVersion = std::move(version.value()),

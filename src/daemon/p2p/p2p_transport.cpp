@@ -1235,6 +1235,13 @@ void P2pListener::allowPeerPin(std::string spkiPin) {
         impl_->options.allowedPeerPins.push_back(std::move(spkiPin));
     }
 }
+void P2pListener::disallowPeerPin(std::string_view spkiPin) {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(impl_->allowedPinsMutex);
+    std::erase(impl_->options.allowedPeerPins, spkiPin);
+}
 void P2pListener::setHandler(SessionHandler handler) {
     if (impl_) {
         impl_->handler = std::move(handler);

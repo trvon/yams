@@ -186,6 +186,7 @@ public:
 
     /// Add an operator-approved peer pin for subsequent inbound TLS sessions.
     void allowPeerPin(std::string spkiPin);
+    void disallowPeerPin(std::string_view spkiPin);
 
     /// Install the session handler (required before start()).
     void setHandler(SessionHandler handler);

@@ -403,9 +403,15 @@ detail::InboundSessionOutcome detail::runInboundSession(FrameSource& frames,
         return {.stage = Stage::Handshake, .result = handshake.error()};
     }
     // The peer has passed mutual TLS + SPKI pinning / allow_first_contact trust admission.
-    // Enroll its TLS-verified Ed25519 public key into runtime trust so direct deltas signed
-    // with its key verify without requiring manual pre-listing in static writers.json.
+    // Persist and enroll its TLS-verified Ed25519 public key into runtime trust so direct deltas
+    // signed with its key verify both now and across daemon restarts without static writers.json.
     if (!identity.peerPublicKeyPem.empty()) {
+        if (auto persisted = registry.updatePeerPublicKey(handshake.value().peerNodeId,
+                                                          identity.peerPublicKeyPem);
+            !persisted) {
+            spdlog::warn("[p2p] failed to persist runtime writer key for {}: {}",
+                         handshake.value().peerNodeId, persisted.error().message);
+        }
         if (auto enrolled =
                 service.enrollRuntimePeer(handshake.value().peerNodeId, identity.peerPublicKeyPem,
                                           memory_sync::SyncRole::Writer);
@@ -622,6 +628,14 @@ public:
             allowedPins.reserve(known.value().size());
             for (const auto& peer : known.value()) {
                 allowedPins.push_back(peer.spkiPin);
+                if (!peer.publicKeyPem.empty()) {
+                    if (auto enrolled = service_.enrollRuntimePeer(peer.nodeId, peer.publicKeyPem,
+                                                                   memory_sync::SyncRole::Writer);
+                        !enrolled) {
+                        spdlog::warn("[p2p] failed to hydrate persisted writer key for {}: {}",
+                                     peer.nodeId, enrolled.error().message);
+                    }
+                }
             }
             listener_ = std::make_unique<P2pListener>(P2pListener::Options{
                 .host = options_.listenHost,
@@ -802,7 +816,19 @@ public:
         return {};
     }
 
-    Result<void> forget(std::string_view nodeId) { return registry_->removePeer(nodeId); }
+    Result<void> forget(std::string_view nodeId) {
+        const auto pin = registry_->pinnedPin(nodeId);
+        if (auto removed = registry_->removePeer(nodeId); !removed) {
+            return removed.error();
+        }
+        if (pin.has_value() && !pin->empty()) {
+            std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+            if (listener_) {
+                listener_->disallowPeerPin(*pin);
+            }
+        }
+        return {};
+    }
 
     P2pInboundStats inboundStats() const {
         std::lock_guard<std::mutex> lock(inboundMutex_);
@@ -915,6 +941,12 @@ private:
             return Error{ErrorCode::Unauthorized, "P2P endpoint identity changed"};
         }
         if (const auto peerPubKey = connection.value().peerPublicKeyPem(); !peerPubKey.empty()) {
+            if (auto persisted =
+                    registry_->updatePeerPublicKey(handshake.value().peerNodeId, peerPubKey);
+                !persisted) {
+                spdlog::warn("[p2p] failed to persist outbound peer writer key for {}: {}",
+                             handshake.value().peerNodeId, persisted.error().message);
+            }
             if (auto enrolled = service_.enrollRuntimePeer(handshake.value().peerNodeId, peerPubKey,
                                                            memory_sync::SyncRole::Writer);
                 !enrolled) {

@@ -39,6 +39,7 @@
 #include <yams/daemon/components/DatabaseManager.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/components/VectorIndexCoordinator.h>
+#include <yams/daemon/p2p/peer_registry.h>
 #include <yams/memory_sync/content_blob_sync.h>
 #include <yams/memory_sync/memory_sync_config.h>
 #include <yams/memory_sync/records.h>
@@ -1744,6 +1745,24 @@ Result<void> ServiceManager::initializeMemorySync(const std::filesystem::path& d
         }
 
         memorySync_ = std::move(svc.value());
+        if (policy.transport == "direct") {
+            if (auto preRegistry = p2p::PeerRegistry::open(dataDir / "yams.db", policy.maxPeers)) {
+                if (auto peers = preRegistry.value()->listPeers()) {
+                    for (const auto& peer : peers.value()) {
+                        if (!peer.publicKeyPem.empty()) {
+                            if (auto enrolled = memorySync_->enrollRuntimePeer(
+                                    peer.nodeId, peer.publicKeyPem,
+                                    yams::memory_sync::SyncRole::Writer);
+                                !enrolled) {
+                                spdlog::warn("[ServiceManager] failed to hydrate P2P writer key "
+                                             "for {}: {}",
+                                             peer.nodeId, enrolled.error().message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         const std::string_view trust =
             policy.transport == "direct"
                 ? (policy.allowFirstContact ? "mutual-tls-legacy-tofu"
