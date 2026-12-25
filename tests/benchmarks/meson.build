@@ -882,6 +882,20 @@ if catch2_with_main_dep.found()
     install: false,
   )
   alias_target('bench_tune_advisor', tune_advisor_bench)
+
+  # Config core & ConfigResolver benchmark: TOML caching, runtime paths, and policy resolution.
+  config_core_bench = executable('config_core_bench',
+    files('config_core_bench.cpp'),
+    include_directories: incs,
+    dependencies: [
+      dependency('yams_daemon'),
+      dependency('yams_config'),
+      dependency('yams_core'),
+    ],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+  alias_target('bench_config_core', config_core_bench)
 else
   message('Catch2 not found, skipping hnsw_entity_search_bench and multi_client_ingestion_bench')
 endif

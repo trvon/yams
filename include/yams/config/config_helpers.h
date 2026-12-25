@@ -7,12 +7,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <yams/config/detail/config_parse_utils.h>
 #include <yams/core/types.h>
 
 namespace yams::config {
@@ -156,20 +159,7 @@ std::filesystem::path expand_tilde(const std::string& path);
 
 /// Parse common config boolean spellings. Unknown or empty values return fallback.
 inline bool parse_bool(std::string_view value, bool fallback = false) {
-    std::string normalized(value);
-    trim(normalized);
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (normalized.empty()) {
-        return fallback;
-    }
-    if (normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on") {
-        return true;
-    }
-    if (normalized == "0" || normalized == "false" || normalized == "no" || normalized == "off") {
-        return false;
-    }
-    return fallback;
+    return detail::parseTomlBool(value).value_or(fallback);
 }
 
 // Read one ordinary scalar through the shared flat-TOML parser.
@@ -289,6 +279,16 @@ std::filesystem::path resolve_daemon_pid_file_path();
 // ============================================================================
 // Ordinary flat-TOML config parsing and writing utilities
 // ============================================================================
+
+/// Transparent-comparator flat TOML map (section.key -> scalar value).
+using FlatTomlMap = std::map<std::string, std::string, std::less<>>;
+
+/// Cached immutable flat-TOML snapshot keyed by (normalized path, file size, mtime),
+/// validated after reading to prevent stat-before-read skew and invalidated on config writes.
+std::shared_ptr<const FlatTomlMap> parse_simple_toml_cached(const std::filesystem::path& path);
+
+/// Invalidate any cached flat-TOML snapshot for `path` (called automatically by config writers).
+void invalidate_toml_cache(const std::filesystem::path& path) noexcept;
 
 /// Parse ordinary scalar lookups into a map with section.key format.
 /// e.g., [embeddings] dim = 384 becomes "embeddings.dim" -> "384". Single/double quoted

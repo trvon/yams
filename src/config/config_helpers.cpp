@@ -493,13 +493,7 @@ ParsedEnvironmentValue<std::size_t> read_env_size(std::string_view key) {
 
 ParsedEnvironmentValue<int> read_env_int(std::string_view key) {
     return readTypedEnvironment<int>(key, "an integer", [](std::string_view raw) {
-        raw = detail::trimView(raw);
-        int value{};
-        const char* begin = raw.data();
-        const char* end = begin + raw.size();
-        const auto [parsedEnd, error] = std::from_chars(begin, end, value);
-        return error == std::errc{} && parsedEnd == end ? std::optional<int>{value}
-                                                        : std::optional<int>{};
+        return detail::parseSignedIntegral<int>(raw);
     });
 }
 
@@ -713,9 +707,6 @@ bool can_write_to_directory(const std::filesystem::path& dir) {
     }
 #ifdef _WIN32
     const auto pid = _getpid();
-#else
-    const auto pid = getpid();
-#endif
     const auto testFile = dir / (".yams-test-" + std::to_string(pid));
     std::ofstream test(testFile);
     if (!test.good()) {
@@ -725,6 +716,9 @@ bool can_write_to_directory(const std::filesystem::path& dir) {
     std::error_code ec;
     fs::remove(testFile, ec);
     return true;
+#else
+    return ::access(dir.c_str(), W_OK | X_OK) == 0;
+#endif
 }
 
 std::filesystem::path
@@ -822,9 +816,9 @@ std::filesystem::path get_legacy_plugin_trust_file() {
 
 std::string parse_config_value(const std::filesystem::path& config_path, const std::string& section,
                                const std::string& key) {
-    const auto values = parse_simple_toml(config_path);
+    const auto values = parse_simple_toml_cached(config_path);
     const auto qualifiedKey = section.empty() ? key : section + "." + key;
-    if (const auto it = values.find(qualifiedKey); it != values.end()) {
+    if (const auto it = values->find(qualifiedKey); it != values->end()) {
         return it->second;
     }
     return {};
@@ -849,12 +843,13 @@ std::filesystem::path get_config_path(const std::string& override_path) {
     return get_config_dir() / "config.toml";
 }
 
-// Helper to parse path-specific config values with tilde expansion.
-static std::filesystem::path parse_config_path_value(const std::filesystem::path& configPath,
-                                                     const std::string& targetSection,
-                                                     const std::string& targetKey) {
-    const auto value = parse_config_value(configPath, targetSection, targetKey);
-    return value.empty() ? std::filesystem::path{} : expand_tilde(value);
+// Helper to look up a path-specific key from a parsed FlatTomlMap with tilde expansion.
+static std::filesystem::path lookup_config_path_value(const FlatTomlMap& values,
+                                                      std::string_view fullKey) {
+    if (const auto it = values.find(fullKey); it != values.end() && !it->second.empty()) {
+        return expand_tilde(it->second);
+    }
+    return {};
 }
 
 namespace {
@@ -907,11 +902,13 @@ Result<ResolvedRuntimePaths> resolve_runtime_paths(const RuntimePathOverrides& o
         resolved.configFile = make_resolved_path(configPath, configSource, configSourceName);
     }
 
+    const auto configValues = parse_simple_toml_cached(resolved.configFile.value);
+
     std::vector<std::pair<std::string, std::filesystem::path>> configuredDataPaths;
     const auto addConfiguredDataPath = [&](std::string section, std::string key) {
-        if (auto value = parse_config_path_value(resolved.configFile.value, section, key);
-            !value.empty()) {
-            configuredDataPaths.emplace_back(section + "." + key, std::move(value));
+        const std::string qualified = section + "." + key;
+        if (auto value = lookup_config_path_value(*configValues, qualified); !value.empty()) {
+            configuredDataPaths.emplace_back(qualified, std::move(value));
         }
     };
     addConfiguredDataPath("core", "data_dir");
@@ -1001,8 +998,7 @@ Result<ResolvedRuntimePaths> resolve_runtime_paths(const RuntimePathOverrides& o
         resolved.socketPath =
             make_resolved_path(expand_tilde(compatibilitySocket), RuntimePathSource::Environment,
                                "YAMS_DAEMON_SOCKET_PATH");
-    } else if (auto configured =
-                   parse_config_path_value(resolved.configFile.value, "daemon", "socket_path");
+    } else if (auto configured = lookup_config_path_value(*configValues, "daemon.socket_path");
                !configured.empty()) {
         resolved.socketPath = make_resolved_path(
             std::move(configured), RuntimePathSource::ConfigFile, "daemon.socket_path");
@@ -1017,8 +1013,7 @@ Result<ResolvedRuntimePaths> resolve_runtime_paths(const RuntimePathOverrides& o
     if (explicitPid) {
         resolved.pidFile = make_resolved_path(expand_tilde(overrides.pidFile->string()),
                                               RuntimePathSource::Explicit, "explicit PID path");
-    } else if (auto configured =
-                   parse_config_path_value(resolved.configFile.value, "daemon", "pid_file");
+    } else if (auto configured = lookup_config_path_value(*configValues, "daemon.pid_file");
                !configured.empty()) {
         resolved.pidFile = make_resolved_path(std::move(configured), RuntimePathSource::ConfigFile,
                                               "daemon.pid_file");
@@ -1037,16 +1032,15 @@ ResolvedRuntimePaths resolve_shared_runtime_paths() {
     resolved.configFile =
         make_resolved_path(get_config_dir() / "config.toml", RuntimePathSource::PlatformDefault,
                            "platform config default");
-    const auto& configPath = resolved.configFile.value;
+    const auto configValues = parse_simple_toml_cached(resolved.configFile.value);
 
     resolved.dataDir = make_resolved_path(
         get_platform_data_dir(), RuntimePathSource::PlatformDefault, "platform data default");
-    for (const auto& [section, key] :
-         {std::pair{"core", "data_dir"}, std::pair{"daemon", "data_dir"},
-          std::pair{"daemon", "storage"}, std::pair{"daemon", "storage_path"}}) {
-        if (auto value = parse_config_path_value(configPath, section, key); !value.empty()) {
+    for (std::string_view qualified :
+         {"core.data_dir", "daemon.data_dir", "daemon.storage", "daemon.storage_path"}) {
+        if (auto value = lookup_config_path_value(*configValues, qualified); !value.empty()) {
             resolved.dataDir = make_resolved_path(std::move(value), RuntimePathSource::ConfigFile,
-                                                  std::string(section) + "." + key);
+                                                  std::string(qualified));
             break;
         }
     }
@@ -1054,7 +1048,7 @@ ResolvedRuntimePaths resolve_shared_runtime_paths() {
     resolved.runtimeDir = make_resolved_path(get_runtime_dir(), RuntimePathSource::PlatformDefault,
                                              "platform runtime default");
 
-    if (auto socket = parse_config_path_value(configPath, "daemon", "socket_path");
+    if (auto socket = lookup_config_path_value(*configValues, "daemon.socket_path");
         !socket.empty()) {
         resolved.socketPath = make_resolved_path(std::move(socket), RuntimePathSource::ConfigFile,
                                                  "daemon.socket_path");
@@ -1064,7 +1058,7 @@ ResolvedRuntimePaths resolve_shared_runtime_paths() {
                                RuntimePathSource::PlatformDefault, "platform socket default");
     }
 
-    if (auto pid = parse_config_path_value(configPath, "daemon", "pid_file"); !pid.empty()) {
+    if (auto pid = lookup_config_path_value(*configValues, "daemon.pid_file"); !pid.empty()) {
         resolved.pidFile =
             make_resolved_path(std::move(pid), RuntimePathSource::ConfigFile, "daemon.pid_file");
     } else {
@@ -1181,8 +1175,31 @@ std::vector<std::filesystem::path> parse_path_list(const std::string& raw) {
 // Full TOML config parsing and writing utilities
 // ============================================================================
 
-std::map<std::string, std::string> parse_simple_toml(const std::filesystem::path& path) {
-    std::map<std::string, std::string> config;
+namespace {
+
+struct CachedTomlEntry {
+    std::uintmax_t fileSize{0};
+    std::filesystem::file_time_type mtime{};
+    std::shared_ptr<const FlatTomlMap> values;
+};
+
+std::mutex& tomlCacheMutex() {
+    static auto* m = new std::mutex();
+    return *m;
+}
+
+std::unordered_map<std::string, CachedTomlEntry>& tomlCacheMap() {
+    static auto* cache = new std::unordered_map<std::string, CachedTomlEntry>();
+    return *cache;
+}
+
+std::shared_ptr<const FlatTomlMap> emptyFlatMap() {
+    static const auto kEmpty = std::make_shared<const FlatTomlMap>();
+    return kEmpty;
+}
+
+FlatTomlMap readFlatConfigFromDisk(const std::filesystem::path& path) {
+    FlatTomlMap config;
     std::ifstream file(path);
     if (!file) {
         return config;
@@ -1193,16 +1210,11 @@ std::map<std::string, std::string> parse_simple_toml(const std::filesystem::path
 
     while (std::getline(file, line)) {
         trim(line);
-
-        // Skip comments and empty lines
         if (line.empty() || line[0] == '#') {
             continue;
         }
-
-        // Check for section headers [section]
         if (line[0] == '[') {
-            size_t end = line.find(']');
-            if (end != std::string::npos) {
+            if (const size_t end = line.find(']'); end != std::string::npos) {
                 currentSection = line.substr(1, end - 1);
                 trim(currentSection);
                 if (!currentSection.empty()) {
@@ -1211,66 +1223,107 @@ std::map<std::string, std::string> parse_simple_toml(const std::filesystem::path
             }
             continue;
         }
-
-        // Parse key-value pairs
-        size_t eq = line.find('=');
-        if (eq != std::string::npos) {
+        if (const size_t eq = line.find('='); eq != std::string::npos) {
             std::string key = line.substr(0, eq);
             std::string value = line.substr(eq + 1);
-
             trim(key);
             trim(value);
-
-            // Remove inline comments while respecting the active quote type and escaped double
-            // quotes, then decode the escapes YAMS writes (see unquote_toml_value).
             if (const auto comment = findFlatTomlComment(value);
                 comment != std::string_view::npos) {
                 value.resize(comment);
                 trim(value);
             }
+            value = unquote_toml_value(std::move(value));
+            config[currentSection + key] = std::move(value);
+        }
+    }
+    return config;
+}
 
-            value = unquote_toml_value(value);
-            config[currentSection + key] = value;
+} // namespace
+
+void invalidate_toml_cache(const std::filesystem::path& path) noexcept {
+    if (path.empty()) {
+        return;
+    }
+    try {
+        const std::string key = path.lexically_normal().string();
+        std::lock_guard lock(tomlCacheMutex());
+        tomlCacheMap().erase(key);
+    } catch (...) {
+    }
+}
+
+std::shared_ptr<const FlatTomlMap> parse_simple_toml_cached(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return emptyFlatMap();
+    }
+    std::error_code ec;
+    const auto preSize = std::filesystem::file_size(path, ec);
+    if (ec) {
+        invalidate_toml_cache(path);
+        return emptyFlatMap();
+    }
+    const auto preMtime = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        invalidate_toml_cache(path);
+        return emptyFlatMap();
+    }
+
+    const std::string cacheKey = path.lexically_normal().string();
+    {
+        std::lock_guard lock(tomlCacheMutex());
+        auto& cache = tomlCacheMap();
+        if (const auto it = cache.find(cacheKey);
+            it != cache.end() && it->second.fileSize == preSize && it->second.mtime == preMtime &&
+            it->second.values) {
+            return it->second.values;
         }
     }
 
-    return config;
+    auto parsed = std::make_shared<FlatTomlMap>(readFlatConfigFromDisk(path));
+
+    // Post-read stat check prevents caching newly-written content under stale (size, mtime).
+    std::error_code postEc;
+    const auto postSize = std::filesystem::file_size(path, postEc);
+    const auto postMtime =
+        postEc ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(path, postEc);
+    if (!postEc && postSize == preSize && postMtime == preMtime) {
+        std::lock_guard lock(tomlCacheMutex());
+        auto& cache = tomlCacheMap();
+        if (cache.size() >= 64) {
+            cache.clear();
+        }
+        cache[cacheKey] = CachedTomlEntry{preSize, preMtime, parsed};
+    }
+    return parsed;
+}
+
+std::map<std::string, std::string> parse_simple_toml(const std::filesystem::path& path) {
+    const auto cached = parse_simple_toml_cached(path);
+    return std::map<std::string, std::string>(cached->begin(), cached->end());
 }
 
 DimensionConfig read_dimension_config(const std::filesystem::path& config_path) {
     DimensionConfig result{};
-
-    if (!std::filesystem::exists(config_path)) {
+    const auto config = parse_simple_toml_cached(config_path);
+    if (config->empty()) {
         return result;
     }
 
-    auto config = parse_simple_toml(config_path);
-
-    auto parseSize = [](const std::string& str) -> std::optional<size_t> {
-        if (str.empty()) {
-            return std::nullopt;
-        }
-        try {
-            return static_cast<size_t>(std::stoul(str));
-        } catch (...) {
-            return std::nullopt;
-        }
-    };
-
-    // Check various keys for embedding dimension
-    if (auto it = config.find("embeddings.embedding_dim"); it != config.end()) {
-        result.embeddings = parseSize(it->second);
+    if (const auto it = config->find("embeddings.embedding_dim"); it != config->end()) {
+        result.embeddings = detail::parseUnsignedIntegral<size_t>(it->second);
     }
-    if (auto it = config.find("vector_database.embedding_dim"); it != config.end()) {
-        result.vectorDb = parseSize(it->second);
+    if (const auto it = config->find("vector_database.embedding_dim"); it != config->end()) {
+        result.vectorDb = detail::parseUnsignedIntegral<size_t>(it->second);
     }
-    if (auto it = config.find("vector_index.dimension"); it != config.end()) {
-        result.index = parseSize(it->second);
+    if (const auto it = config->find("vector_index.dimension"); it != config->end()) {
+        result.index = detail::parseUnsignedIntegral<size_t>(it->second);
     }
     // Also check for typo variant
     if (!result.index) {
-        if (auto it = config.find("vector_index.dimenions"); it != config.end()) {
-            result.index = parseSize(it->second);
+        if (const auto it = config->find("vector_index.dimenions"); it != config->end()) {
+            result.index = detail::parseUnsignedIntegral<size_t>(it->second);
         }
     }
 
@@ -1313,11 +1366,7 @@ bool isDecimalInteger(std::string_view v) noexcept {
     if (digits.size() > 1 && digits.front() == '0') {
         return false;
     }
-    std::int64_t parsed = 0;
-    const char* begin = v.data();
-    const char* end = begin + v.size();
-    auto [ptr, ec] = std::from_chars(begin, end, parsed);
-    return ec == std::errc{} && ptr == end;
+    return detail::parseSignedIntegral<std::int64_t>(v).has_value();
 }
 
 bool isDecimalFloat(std::string_view v) {
@@ -1709,8 +1758,10 @@ bool write_config_values(const std::filesystem::path& config_path,
         opts.restrictiveMode = true;
         opts.preservePermissions = true;
         opts.fsyncFile = true;
-        return yams::common::atomicWriteFile(config_path, std::string_view(updated), opts)
-            .has_value();
+        const bool ok =
+            yams::common::atomicWriteFile(config_path, std::string_view(updated), opts).has_value();
+        invalidate_toml_cache(config_path);
+        return ok;
     } catch (...) {
         return false;
     }

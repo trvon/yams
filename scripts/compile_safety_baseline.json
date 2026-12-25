@@ -39,7 +39,6 @@
       "-Wunsafe-buffer-usage": 1
     },
     "include/yams/config/detail/config_parse_utils.h": {
-      "-Wunsafe-buffer-usage": 2,
       "-Wunsafe-buffer-usage-in-libc-call": 1
     },
     "include/yams/core/assert.hpp": {
@@ -198,9 +197,6 @@
       "-Wunsafe-buffer-usage-in-libc-call": 2
     },
     "src/config/config_helpers.cpp": {
-      "-Wunsafe-buffer-usage": 3
-    },
-    "src/config/config_migration.cpp": {
       "-Wunsafe-buffer-usage": 1
     },
     "src/crypto/kdf.cpp": {
@@ -241,9 +237,6 @@
     },
     "src/daemon/client/sandbox_probe.cpp": {
       "-Wunsafe-buffer-usage-in-libc-call": 1
-    },
-    "src/daemon/components/ConfigResolver.cpp": {
-      "-Wunsafe-buffer-usage": 1
     },
     "src/daemon/components/EmbeddingLifecycleManager.cpp": {
       "-Wunsafe-buffer-usage": 1
