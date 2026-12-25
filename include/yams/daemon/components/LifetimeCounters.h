@@ -46,6 +46,15 @@ public:
     [[nodiscard]] bool isOpen() const;
 
     void observe(LifetimeCounter counter, std::uint64_t current);
+    struct LifetimeReadout {
+        LifetimeTotals sinceStart{};
+        LifetimeTotals totals{};
+        bool isOpen{false};
+    };
+    /// Observe all counters whose bit `(1U << i)` is set in `presentMask` under a single lock,
+    /// returning the resulting monotonic `sinceStart` and `totals` snapshots.
+    [[nodiscard]] LifetimeReadout observeBatch(const LifetimeTotals& currents,
+                                               std::uint8_t presentMask);
     [[nodiscard]] LifetimeTotals totals() const;
     /// Growth observed by this process: the totals without what open() loaded.
     [[nodiscard]] LifetimeTotals sinceStart() const;
