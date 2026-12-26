@@ -3184,6 +3184,7 @@ if catch2_dep.found()
 
   config_parse_utils_exe = executable('config_parse_utils',
     files(
+      'unit/config/config_migration_catch2_test.cpp',
       'unit/config/config_parse_utils_catch2_test.cpp',
       'unit/config/environment_catch2_test.cpp',
       'unit/config/flat_toml_reader_catch2_test.cpp',
@@ -3417,6 +3418,15 @@ if catch2_dep.found()
     'name': 'pq_noise',
     'target': 'pq_noise_catch2_test',
     'sources': files('unit/crypto/pq_noise_catch2_test.cpp'),
+    'deps': crypto_test_deps,
+    'suite': ['catch2', 'unit', 'crypto'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'ed25519',
+    'target': 'ed25519_catch2_test',
+    'sources': files('unit/crypto/ed25519_catch2_test.cpp'),
     'deps': crypto_test_deps,
     'suite': ['catch2', 'unit', 'crypto'],
     'timeout': 60,
