@@ -145,10 +145,10 @@ if [[ -d "$BUILD_DIR" && (-n "$CCACHE_BIN" || -n "$FAST_LINKER") ]]; then
 	if [[ ! -f "$BUILD_DIR/build.ninja" ]]; then
 		toolchain_mismatch=1
 	else
-		if [[ -n "$CCACHE_BIN" ]] && ! rg -q -- '(^|[[:space:]/])ccache([[:space:]]|$)' "$BUILD_DIR/build.ninja"; then
+		if [[ -n "$CCACHE_BIN" ]] && ! grep -Eq -- '(^|[[:space:]/])ccache([[:space:]]|$)' "$BUILD_DIR/build.ninja"; then
 			toolchain_mismatch=1
 		fi
-		if [[ -n "$FAST_LINKER" ]] && ! rg -q -- "-fuse-ld=$FAST_LINKER" "$BUILD_DIR/build.ninja"; then
+		if [[ -n "$FAST_LINKER" ]] && ! grep -Eq -- "-fuse-ld=$FAST_LINKER" "$BUILD_DIR/build.ninja"; then
 			toolchain_mismatch=1
 		fi
 	fi
@@ -256,13 +256,27 @@ if [[ "$compiler_id" == "clang" ]]; then
 	GCOV_ARGS=(--gcov-executable "$llvm_cov gcov")
 fi
 
+FILTER_ARGS=()
+if [[ "${YAMS_COVERAGE_DIFF_ONLY:-0}" == "1" && "${#changed[@]}" -gt 0 ]]; then
+	for f in "${changed[@]}"; do
+		if [[ "$f" =~ ^(src|include)/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$ ]]; then
+			FILTER_ARGS+=(--filter "$REPO_ROOT/$f")
+		fi
+	done
+fi
+
 gcovr \
 	${GCOV_ARGS[@]+"${GCOV_ARGS[@]}"} \
+	${FILTER_ARGS[@]+"${FILTER_ARGS[@]}"} \
 	--gcov-ignore-errors=no_working_dir_found \
 	--root "$REPO_ROOT" \
 	--object-directory "$BUILD_DIR" \
 	--exclude 'tests/.*' \
 	--exclude 'third_party/.*' \
+	--exclude 'subprojects/.*' \
+	--exclude 'src/benchmarks/.*' \
+	--exclude-throw-branches \
+	--exclude-unreachable-branches \
 	--merge-mode-functions merge-use-line-min \
 	--txt-summary | tee "$GCOVR_SUMMARY_FILE"
 
