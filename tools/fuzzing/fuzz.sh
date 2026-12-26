@@ -122,7 +122,7 @@ cmd_local() {
     fi
     shift
 
-    local build_dir="${FUZZ_BUILD_DIR:-${PROJECT_ROOT}/build/fuzz}"
+    local build_dir="${FUZZ_BUILD_DIR:-${PROJECT_ROOT}/build/fuzzing}"
     local fuzzer_bin="${build_dir}/tools/fuzzing/fuzz_${target}"
     if [[ ! -x "$fuzzer_bin" ]]; then
         echo "Error: ${fuzzer_bin} is not built; see '$0' usage for the libFuzzer build"
@@ -179,14 +179,26 @@ cmd_campaign() {
         utf8
         compressed_block
     )
+    local core_targets=(
+        fts5_query
+        topology_codec
+        unified_diff
+        proto_serializer
+        ipc_protocol
+        ipc_roundtrip
+        plugin_trust
+        config_toml_query_dsl
+        mcp_protocol
+    )
 
     local targets=()
     case "$group" in
         p2p) targets=("${p2p_targets[@]}") ;;
         ingestion) targets=("${ingestion_targets[@]}") ;;
-        all) targets=("${p2p_targets[@]}" "${ingestion_targets[@]}") ;;
+        core) targets=("${core_targets[@]}") ;;
+        all) targets=("${p2p_targets[@]}" "${ingestion_targets[@]}" "${core_targets[@]}") ;;
         *)
-            echo "Error: unknown campaign group '${group}' (expected: p2p, ingestion, all)"
+            echo "Error: unknown campaign group '${group}' (expected: p2p, ingestion, core, all)"
             exit 1
             ;;
     esac
