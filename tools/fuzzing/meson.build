@@ -315,6 +315,26 @@ fuzz_unified_diff = executable('fuzz_unified_diff',
   build_by_default: true,
 )
 
+# TOML config parser + search query qualifier DSL / router fuzzer
+fuzz_config_toml_query_dsl = executable('fuzz_config_toml_query_dsl',
+  'fuzz_config_toml_query_dsl.cpp',
+  include_directories: include_directories('../../include'),
+  dependencies: [dependency('yams_config'), dependency('yams_search'), dependency('spdlog')],
+  cpp_args: fuzzer_args,
+  link_args: fuzzer_args,
+  build_by_default: true,
+)
+
+# MCP JSON-RPC protocol routing fuzzer
+fuzz_mcp_protocol = executable('fuzz_mcp_protocol',
+  'fuzz_mcp_protocol.cpp',
+  include_directories: include_directories('../../include'),
+  dependencies: [dependency('yams_mcp'), dependency('nlohmann_json'), dependency('spdlog')],
+  cpp_args: fuzzer_args,
+  link_args: fuzzer_args,
+  build_by_default: true,
+)
+
 if yams_fuzz_engine == 'afl'
   message('Fuzzing harnesses configured with AFL++ libFuzzer mode')
   message('ASAN enabled via AFL_USE_ASAN=1 environment variable')
