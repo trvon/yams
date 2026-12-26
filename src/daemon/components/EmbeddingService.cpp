@@ -35,6 +35,7 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/redirect_error.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <yams/api/content_store.h>
@@ -131,27 +132,26 @@ Result<void> EmbeddingService::initialize() {
 
 void EmbeddingService::start() {
     YAMS_ZONE_SCOPED_N("Embedding::start");
-    pollerRunning_.store(false, std::memory_order_release);
     inferTracker_.clearActive();
     {
-        std::lock_guard lock(stageActivityMutex_);
-        stop_.store(false, std::memory_order_release);
-        const bool acquiredActivity = !stageActivityPublished_;
-        if (acquiredActivity) {
-            stageActivityToken_ =
-                TuneAdvisor::acquirePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed);
-            stageActivityPublished_ = true;
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        const auto cur = lifecycle_.load(std::memory_order_acquire);
+        if (cur == LifecycleState::Running || cur == LifecycleState::Stopping || pollerActive_) {
+            return;
         }
+        stageActivityToken_ =
+            TuneAdvisor::acquirePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed);
+        pollerActive_ = true;
+        lifecycle_.store(LifecycleState::Running, std::memory_order_release);
         try {
             coordinator_->spawnDetached(strand_, channelPoller());
         } catch (...) {
-            if (acquiredActivity) {
-                TuneAdvisor::releasePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed,
-                                                            stageActivityToken_);
-                stageActivityPublished_ = false;
-                stageActivityToken_ = 0;
-                stop_.store(true, std::memory_order_release);
-            }
+            TuneAdvisor::releasePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed,
+                                                        stageActivityToken_);
+            stageActivityToken_ = 0;
+            pollerActive_ = false;
+            lifecycle_.store(LifecycleState::Stopped, std::memory_order_release);
+            lifecycleCv_.notify_all();
             throw;
         }
     }
@@ -196,21 +196,33 @@ void EmbeddingService::enqueueRepairStatusUpdate(
 
 void EmbeddingService::shutdown() {
     YAMS_ZONE_SCOPED_N("Embedding::shutdown");
-    bool alreadyStopped = false;
     bool hadPoller = false;
+    std::shared_ptr<boost::asio::steady_timer> wakeTimer;
     {
-        std::lock_guard lock(stageActivityMutex_);
-        alreadyStopped = stop_.exchange(true, std::memory_order_acq_rel);
-        hadPoller = stageActivityPublished_;
-        if (stageActivityPublished_) {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        const auto prev = lifecycle_.load(std::memory_order_acquire);
+        if (prev == LifecycleState::Stopping || prev == LifecycleState::Stopped) {
+            return;
+        }
+        lifecycle_.store(LifecycleState::Stopping, std::memory_order_release);
+        hadPoller = pollerActive_ || stageActivityToken_ != 0;
+        if (stageActivityToken_ != 0) {
             TuneAdvisor::releasePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed,
                                                         stageActivityToken_);
-            stageActivityPublished_ = false;
             stageActivityToken_ = 0;
         }
+        wakeTimer = std::move(pollerWakeTimer_);
     }
-    if (alreadyStopped) {
-        return;
+    if (wakeTimer) {
+        try {
+            boost::asio::post(strand_, [timer = std::move(wakeTimer)]() {
+                try {
+                    timer->cancel();
+                } catch (...) {
+                }
+            });
+        } catch (...) {
+        }
     }
     spdlog::info("EmbeddingService: shutting down (processed={}, failed={}, inFlight={})",
                  processed_.load(), failed_.load(), inFlight_.load());
@@ -278,19 +290,20 @@ void EmbeddingService::shutdown() {
     }
 
     const auto deadline = std::chrono::steady_clock::now() + maxWait;
+    bool pollerRunning = false;
     {
         std::unique_lock<std::mutex> lock(lifecycleMutex_);
         lifecycleCv_.wait_until(lock, deadline, [&]() {
-            return !pollerRunning_.load(std::memory_order_acquire) &&
-                   inFlight_.load(std::memory_order_acquire) == 0;
+            return !pollerActive_ && inFlight_.load(std::memory_order_acquire) == 0;
         });
+        pollerRunning = pollerActive_;
+        lifecycle_.store(LifecycleState::Stopped, std::memory_order_release);
     }
 
     const auto channel = embedChannel_.load(std::memory_order_acquire);
     const auto channelQueued = channel ? channel->size_approx() : 0;
     const auto pendingApprox = pendingApprox_.load(std::memory_order_relaxed);
     const auto inFlight = inFlight_.load(std::memory_order_relaxed);
-    const auto pollerRunning = pollerRunning_.load(std::memory_order_relaxed);
     const auto inferActive = activeInferSubBatches();
     const auto inferOldestMs = inferOldestActiveMs();
     std::string lastModel;
@@ -350,11 +363,10 @@ void EmbeddingService::setSemanticNeighborsBackfilledCallback(
 }
 
 bool EmbeddingService::semanticBackfillEligible(bool daemonIdle) const {
-    if (!daemonIdle || stop_.load(std::memory_order_acquire) || !getStartupState_) {
+    if (!daemonIdle || isStopping() || !getStartupState_) {
         return false;
     }
-    return embed::startupMaintenanceEligible(getStartupState_(),
-                                             stop_.load(std::memory_order_acquire), daemonIdle);
+    return embed::startupMaintenanceEligible(getStartupState_(), isStopping(), daemonIdle);
 }
 
 std::size_t EmbeddingService::queuedJobs() const {
@@ -1069,14 +1081,22 @@ Result<std::size_t> EmbeddingService::backfillSemanticNeighborGraph(const std::s
 }
 
 boost::asio::awaitable<void> EmbeddingService::channelPoller() {
-    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+    auto timer =
+        std::make_shared<boost::asio::steady_timer>(co_await boost::asio::this_coro::executor);
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        pollerWakeTimer_ = timer;
+    }
 
-    pollerRunning_.store(true, std::memory_order_release);
     struct PollerExitGuard {
         EmbeddingService* self;
         ~PollerExitGuard() {
             self->pendingApprox_.store(0, std::memory_order_relaxed);
-            self->pollerRunning_.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(self->lifecycleMutex_);
+                self->pollerWakeTimer_.reset();
+                self->pollerActive_ = false;
+            }
             self->lifecycleCv_.notify_all();
         }
     } pollerExit{this};
@@ -1128,7 +1148,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
     uint64_t lastWarnCountObserved = 0;
 
     std::size_t lastEffectiveConcurrent = 0;
-    while (!stop_.load()) {
+    while (!isStopping()) {
         bool didWork = false;
         InternalEventBus::EmbedJob job;
 
@@ -1293,7 +1313,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
                         return;
                     }
 
-                    if (stop_.load(std::memory_order_acquire)) {
+                    if (isStopping()) {
                         failed_.fetch_add(dispatch.hashes.size(), std::memory_order_relaxed);
                         if (poolDebug) {
                             spdlog::info(
@@ -1439,7 +1459,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
                 // Monitored jobs retain the concurrency-bounded, indivisible path: the
                 // processor resets counters and publishes done per job, not per split.
                 for (auto& job : passthrough) {
-                    if (stop_.load(std::memory_order_acquire)) {
+                    if (isStopping()) {
                         break;
                     }
                     if (inFlight_.load() >= effectiveMaxConcurrent) {
@@ -1451,7 +1471,7 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
 
                 for (auto& entry : orderedBuckets) {
                     auto& bucket = *entry.bucket;
-                    if (stop_.load(std::memory_order_acquire)) {
+                    if (isStopping()) {
                         break;
                     }
                     const auto preparedIndex = embed::preparedPayloadIndex(bucket);
@@ -1537,9 +1557,13 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
             semanticBackfillIdleTicks_ = 0;
         }
 
-        // Idle - wait before polling again
-        timer.expires_after(idleDelay);
-        co_await timer.async_wait(boost::asio::use_awaitable);
+        // Idle - wait before polling again (cancellable on shutdown)
+        timer->expires_after(idleDelay);
+        boost::system::error_code waitEc;
+        co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, waitEc));
+        if (isStopping() || waitEc == boost::asio::error::operation_aborted) {
+            break;
+        }
         const auto maxIdle = maxIdleDelay();
         if (idleDelay < maxIdle) {
             idleDelay *= 2;
@@ -1808,7 +1832,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     const std::string embeddingSpaceIdentity = provider->getEmbeddingSpaceIdentity(modelName);
     const std::string embeddingProviderVersion = provider->getProviderVersion();
 
-    if (stop_.load(std::memory_order_acquire)) {
+    if (isStopping()) {
         InternalEventBus::instance().incEmbedDropped(job.hashes.size());
         spdlog::info("EmbeddingService: aborting job={} model='{}' docs={} due to shutdown", jobTag,
                      modelName, job.hashes.size());
@@ -2108,7 +2132,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
             finishMonitor("failed", std::string("embedding service shutting down ") + stageName);
         };
 
-        if (isJobCanceled() || stop_.load(std::memory_order_acquire)) {
+        if (isJobCanceled() || isStopping()) {
             abortDocs(isJobCanceled(), "before chunking", "EmbeddingService::chunkPending",
                       "EmbeddingService::chunkFailed");
             co_return;
@@ -2143,7 +2167,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                                                   if (isJobCanceled()) {
                                                       return embed::ChunkPlanAbortReason::Cancelled;
                                                   }
-                                                  if (stop_.load(std::memory_order_acquire)) {
+                                                  if (isStopping()) {
                                                       return embed::ChunkPlanAbortReason::Shutdown;
                                                   }
                                                   return embed::ChunkPlanAbortReason::None;
@@ -2437,7 +2461,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
                 finishMonitor("cancelled", "embedding job canceled during inference");
                 co_return;
             }
-            if (stop_.load(std::memory_order_acquire)) {
+            if (isStopping()) {
                 spdlog::info(
                     "EmbeddingService: aborting job={} before infer sub-batch start={} (chunks={} "
                     "docs={}) due to shutdown",
@@ -2710,7 +2734,7 @@ boost::asio::awaitable<void> EmbeddingService::processEmbedJob(InternalEventBus:
     insideDocumentBoundary = documentAtATime;
     YAMS_ZONE_END(processEmbedJobZone);
     for (std::size_t first = 0; first < candidates.size();) {
-        if (isJobCanceled() || stop_.load(std::memory_order_acquire)) {
+        if (isJobCanceled() || isStopping()) {
             std::vector<std::string> pending;
             for (std::size_t i = first; i < candidates.size(); ++i) {
                 if (!completedAtAdmission.contains(candidates[i].hash)) {
