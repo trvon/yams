@@ -481,7 +481,10 @@ void RepairService::start() {
                     spdlog::error("RepairService completion handler exception: {}", e.what());
                 }
             }
-            shutdownState->finished.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(shutdownState->mutex);
+                shutdownState->finished.store(true, std::memory_order_release);
+            }
             shutdownState->cv.notify_all();
         });
 
@@ -1260,7 +1263,7 @@ RepairService::VectorVacuumSignals RepairService::collectVectorVacuumSignals() c
         const auto telemetry = coordinator_->snapshot();
         signals.indexMutating = telemetry.rebuilding || telemetry.activeBulkScopes > 0;
     }
-    signals.repairInProgress = repairInProgress_.load(std::memory_order_acquire);
+    signals.repairInProgress = isRepairInProgress();
     // Ask the host-pressure gate last, and only when nothing else blocks the VACUUM, so the
     // deferral clock measures time the VACUUM actually spent waiting on other processes.
     if (vectorVacuumAdmitted(signals)) {
@@ -1374,7 +1377,7 @@ RepairService::PathTreeRepairSignals RepairService::collectPathTreeRepairSignals
         shutdownState_ && !shutdownState_->running.load(std::memory_order_acquire);
     signals.maintenanceAllowed = maintenanceAllowed();
     signals.pressure = ResourceGovernor::instance().getPressureLevel();
-    signals.repairInProgress = repairInProgress_.load(std::memory_order_acquire);
+    signals.repairInProgress = isRepairInProgress();
     signals.startupScanInFlight = scanCursor_.inFlight();
     // Ask the host-pressure gate last, and only when nothing else blocks the batch, so the
     // deferral clock measures time spent waiting on other processes.
@@ -1386,22 +1389,15 @@ RepairService::PathTreeRepairSignals RepairService::collectPathTreeRepairSignals
 }
 
 bool RepairService::claimRepairGateForMaintenance() noexcept {
-    bool expected = false;
-    maintenanceHoldsRepairGate_.store(true, std::memory_order_release);
-    if (!repairInProgress_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        maintenanceHoldsRepairGate_.store(false, std::memory_order_release);
-        return false;
-    }
-    return true;
+    return repairGate_.transition(RepairGateState::Idle, RepairGateState::Maintenance);
 }
 
 void RepairService::releaseRepairGateForMaintenance() noexcept {
-    repairInProgress_.store(false, std::memory_order_release);
-    maintenanceHoldsRepairGate_.store(false, std::memory_order_release);
+    (void)repairGate_.transition(RepairGateState::Maintenance, RepairGateState::Idle);
 }
 
 std::string RepairService::repairBusyMessage() const {
-    if (maintenanceHoldsRepairGate_.load(std::memory_order_acquire)) {
+    if (repairGate_.load(std::memory_order_acquire) == RepairGateState::Maintenance) {
         return "Background repair maintenance (path-tree repair) is running. Retry in a few "
                "seconds.";
     }
@@ -1775,9 +1771,7 @@ void RepairService::endRepairOperation() {
 // ============================================================================
 
 RepairService::RepairExecutionGuard::RepairExecutionGuard(RepairService& owner) {
-    bool expected = false;
-    if (!owner.repairInProgress_.compare_exchange_strong(expected, true,
-                                                         std::memory_order_acq_rel)) {
+    if (!owner.repairGate_.transition(RepairGateState::Idle, RepairGateState::OnDemand)) {
         return;
     }
 
@@ -1785,7 +1779,7 @@ RepairService::RepairExecutionGuard::RepairExecutionGuard(RepairService& owner) 
         std::lock_guard<std::mutex> lock(owner.activeRepairMutex_);
         ++owner.activeRepairExecutions_;
     } catch (...) {
-        owner.repairInProgress_.store(false, std::memory_order_release);
+        (void)owner.repairGate_.transition(RepairGateState::OnDemand, RepairGateState::Idle);
         throw;
     }
     owner_ = &owner;
@@ -1799,7 +1793,7 @@ RepairService::RepairExecutionGuard::~RepairExecutionGuard() {
         return;
     }
 
-    owner_->repairInProgress_.store(false, std::memory_order_release);
+    (void)owner_->repairGate_.transition(RepairGateState::OnDemand, RepairGateState::Idle);
     if (owner_->state_) {
         owner_->state_->stats.repairInProgress.store(false, std::memory_order_relaxed);
     }
