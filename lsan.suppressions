@@ -5,3 +5,9 @@
 # init) allocates per-thread error state that OpenSSL never frees. It is a single 904-byte
 # block per process, owned by OpenSSL, and not reachable from YAMS code.
 leak:ossl_init_config
+
+# libcurl's one-time curl_global_init() seeds its internal hash salt via OpenSSL
+# (Curl_hash_global_init -> Curl_rand_bytes -> ossl_random), allocating OpenSSL's per-thread
+# error state (OSSL_ERR_STATE_new) and public DRBG (EVP_RAND_CTX_new) on the calling thread.
+# Owned by OpenSSL for process lifetime and not reachable from YAMS code.
+leak:Curl_hash_global_init
