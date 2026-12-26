@@ -172,6 +172,28 @@ private:
 };
 
 /**
+ * @brief RAII helper to change the process working directory and restore it on scope exit.
+ */
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const std::filesystem::path& target)
+        : original_(std::filesystem::current_path()) {
+        std::filesystem::current_path(target);
+    }
+
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+    ~ScopedCurrentPath() {
+        std::error_code ec;
+        std::filesystem::current_path(original_, ec);
+    }
+
+private:
+    std::filesystem::path original_;
+};
+
+/**
  * @brief RAII helper that creates a unique temporary directory and removes it on destruction.
  */
 class TempDirGuard {

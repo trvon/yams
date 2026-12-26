@@ -33,8 +33,11 @@ std::vector<uint8_t> buildValidFrame(const uint8_t* data, size_t size) {
 
     Message msg;
     msg.version = 1;
-    msg.requestId =
-        size > 8 ? *reinterpret_cast<const uint64_t*>(data) : static_cast<uint64_t>(size);
+    uint64_t reqId = static_cast<uint64_t>(size);
+    if (size >= sizeof(uint64_t)) {
+        std::memcpy(&reqId, data, sizeof(uint64_t));
+    }
+    msg.requestId = reqId;
     msg.expectsStreamingResponse = (data[0] & 1) != 0;
 
     Request request;
