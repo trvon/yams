@@ -12,6 +12,7 @@
 
 #include <yams/daemon/client/ipc_failure.h>
 
+#include "async_timeout.hpp"
 #include "transport_disconnect.h"
 
 #include <boost/asio/as_tuple.hpp>
@@ -126,15 +127,7 @@ async_connect_with_timeout(const TransportOptions& opts,
     if (cs.cancelled() != boost::asio::cancellation_type::none) {
         co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
     }
-    // The coroutine's own cancellation slot: binding to it here (instead of the handler's
-    // associated slot, which is not available during async_initiate) lets a terminal
-    // cancellation resume this co_await with operation_aborted instead of destroying the
-    // suspended frame. Without this, cancelling a pending connect leaves the co_spawn future
-    // with no value (broken promise) and future::get() aborts under _GLIBCXX_ASSERTIONS.
-    auto connectCancelSlot = cs.slot();
-
     static constexpr bool trace = false;
-    auto completion_executor = co_await this_coro::executor;
     auto io_executor = opts.executor.has_value()
                            ? *opts.executor
                            : GlobalIOContext::instance().get_io_context().get_executor();
@@ -145,70 +138,19 @@ async_connect_with_timeout(const TransportOptions& opts,
         spdlog::info("stream-trace: async_connect socket='{}'", opts.socketPath.string());
     }
 
-    // Race connect against timeout using async_initiate (no experimental APIs)
-    using ConnectResult = std::tuple<boost::system::error_code>;
-    using RaceResult = std::variant<ConnectResult, bool>;
+    // Race connect against timeout (with cancellation slot binding so terminal cancel settles
+    // cleanly).
     const auto connect_start = std::chrono::steady_clock::now();
-
-    auto connect_result = co_await boost::asio::async_initiate<
-        decltype(use_awaitable), void(std::exception_ptr, RaceResult)>(
-        [&socket, &endpoint, io_executor, completion_executor, timeout = opts.requestTimeout,
-         connectCancelSlot](auto handler) mutable {
-            auto completed = std::make_shared<std::atomic<bool>>(false);
-            auto timer = std::make_shared<boost::asio::steady_timer>(io_executor);
-            timer->expires_after(timeout);
-
-            using HandlerT = std::decay_t<decltype(handler)>;
-            auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-            auto completion_exec =
-                boost::asio::get_associated_executor(*handlerPtr, completion_executor);
-
-            // Bind the coroutine's cancellation slot so a terminal cancellation resumes this
-            // co_await with operation_aborted instead of destroying the suspended frame.
-            if (connectCancelSlot.is_connected()) {
-                connectCancelSlot.assign([completed, timer, handlerPtr, completion_exec](
-                                             boost::asio::cancellation_type type) mutable {
-                    if (type == boost::asio::cancellation_type::none) {
-                        return;
-                    }
-                    if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                        timer->cancel();
-                        boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                            std::move(h)(
-                                std::exception_ptr{},
-                                RaceResult(std::in_place_index<0>,
-                                           ConnectResult{boost::asio::error::operation_aborted}));
-                        });
-                    }
-                });
-            }
-
-            timer->async_wait([completed, handlerPtr,
-                               completion_exec](const boost::system::error_code& ec) mutable {
-                if (ec == boost::asio::error::operation_aborted)
-                    return;
-                if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                    boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                        std::move(h)(std::exception_ptr{},
-                                     RaceResult(std::in_place_index<1>, true));
-                    });
-                }
-            });
-
-            socket->async_connect(endpoint, [timer, completed, handlerPtr, completion_exec](
-                                                const boost::system::error_code& ec) mutable {
-                if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                    timer->cancel();
-                    boost::asio::post(completion_exec, [h = std::move(*handlerPtr), ec]() mutable {
-                        std::move(h)(std::exception_ptr{},
-                                     RaceResult(std::in_place_index<0>, ConnectResult{ec}));
-                    });
-                }
-            });
+    auto connect_result = co_await detail::asyncWithTimeout<boost::system::error_code>(
+        io_executor, opts.requestTimeout,
+        [&socket, &endpoint](auto complete) mutable {
+            socket->async_connect(
+                endpoint, [complete = std::move(complete)](
+                              const boost::system::error_code& ec) mutable { complete(ec); });
         },
-        use_awaitable);
+        [] { return boost::asio::error::operation_aborted; });
 
-    if (connect_result.index() == 1) {
+    if (!connect_result.has_value()) {
         if (ipc_wait_trace_enabled()) {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - connect_start)
@@ -229,7 +171,7 @@ async_connect_with_timeout(const TransportOptions& opts,
                                                                  opts.socketPath.string() + "')")};
     }
 
-    auto& [ec] = std::get<0>(connect_result);
+    const auto ec = *connect_result;
     if (ec) {
         if (ipc_wait_trace_enabled()) {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -281,51 +223,19 @@ async_read_exact(AsioConnection::socket_t& socket, size_t size, std::chrono::mil
     auto buffer = std::make_shared<std::vector<uint8_t>>(size);
     auto executor = co_await this_coro::executor;
 
-    // Race read against timeout using async_initiate (no experimental APIs)
     using ReadResult = std::tuple<boost::system::error_code, std::size_t>;
-    using RaceResult = std::variant<ReadResult, bool>;
-
     const auto read_start = std::chrono::steady_clock::now();
-    auto read_result = co_await boost::asio::async_initiate<decltype(use_awaitable),
-                                                            void(std::exception_ptr, RaceResult)>(
-        [&socket, buffer, executor, timeout](auto handler) mutable {
-            auto completed = std::make_shared<std::atomic<bool>>(false);
-            auto timer = std::make_shared<boost::asio::steady_timer>(executor);
-            timer->expires_after(timeout);
-
-            using HandlerT = std::decay_t<decltype(handler)>;
-            auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-            auto completion_exec = boost::asio::get_associated_executor(*handlerPtr, executor);
-
-            timer->async_wait([completed, handlerPtr,
-                               completion_exec](const boost::system::error_code& ec) mutable {
-                if (ec == boost::asio::error::operation_aborted)
-                    return;
-                if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                    boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                        std::move(h)(std::exception_ptr{},
-                                     RaceResult(std::in_place_index<1>, true));
-                    });
-                }
-            });
-
+    auto read_result = co_await detail::asyncWithTimeout<ReadResult>(
+        executor, timeout, [&socket, buffer](auto complete) mutable {
             boost::asio::async_read(
                 socket, boost::asio::buffer(*buffer),
-                [timer, completed, handlerPtr, completion_exec,
-                 buffer](const boost::system::error_code& ec, std::size_t bytes) mutable {
-                    if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                        timer->cancel();
-                        boost::asio::post(completion_exec, [h = std::move(*handlerPtr), ec,
-                                                            bytes]() mutable {
-                            std::move(h)(std::exception_ptr{},
-                                         RaceResult(std::in_place_index<0>, ReadResult{ec, bytes}));
-                        });
-                    }
+                [complete = std::move(complete), buffer](const boost::system::error_code& ec,
+                                                         std::size_t bytes) mutable {
+                    complete(ReadResult{ec, bytes});
                 });
-        },
-        use_awaitable);
+        });
 
-    if (read_result.index() == 1) {
+    if (!read_result.has_value()) {
         if (ipc_wait_trace_enabled()) {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - read_start)
@@ -337,7 +247,7 @@ async_read_exact(AsioConnection::socket_t& socket, size_t size, std::chrono::mil
                         formatIpcFailure(IpcFailureKind::Timeout, "Read timeout")};
     }
 
-    auto& [ec, bytes_read] = std::get<0>(read_result);
+    auto& [ec, bytes_read] = *read_result;
     if (ec) {
         if (ipc_wait_trace_enabled()) {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -601,7 +511,7 @@ void AsioConnectionPool::retire_connection(const std::shared_ptr<AsioConnection>
         return;
     }
     conn->alive.store(false, std::memory_order_release);
-    conn->streaming_started.store(false, std::memory_order_relaxed);
+    conn->active_streams.store(0, std::memory_order_release);
     conn->in_use.store(false, std::memory_order_release);
     conn->cancel();
     if (reason && *reason) {
@@ -638,9 +548,17 @@ awaitable<Result<std::shared_ptr<AsioConnection>>> AsioConnectionPool::acquire()
         if (auto conn = weak.lock()) {
             if (conn->alive.load(std::memory_order_acquire) &&
                 !conn->in_use.exchange(true, std::memory_order_acq_rel)) {
-                if (conn->read_loop_future.valid() &&
-                    conn->read_loop_future.wait_for(std::chrono::milliseconds(0)) ==
-                        std::future_status::ready) {
+                bool readLoopExited = conn->read_loop_state.load(std::memory_order_acquire) ==
+                                      AsioConnection::ReadLoopState::Exited;
+                if (!readLoopExited) {
+                    std::lock_guard<std::mutex> rlk(conn->read_loop_mutex);
+                    if (conn->read_loop_future.valid() &&
+                        conn->read_loop_future.wait_for(std::chrono::milliseconds(0)) ==
+                            std::future_status::ready) {
+                        readLoopExited = true;
+                    }
+                }
+                if (readLoopExited) {
                     conn->alive.store(false, std::memory_order_release);
                     conn->in_use.store(false, std::memory_order_release);
                     continue;
@@ -722,9 +640,16 @@ void AsioConnectionPool::shutdown(std::chrono::milliseconds timeout) {
         // is dispatched through the connection strand so it cannot race pending read/write ops.
         conn->cancel();
 
-        if (effective_timeout.count() > 0 && conn->read_loop_future.valid()) {
+        std::future<void> loopFuture;
+        if (effective_timeout.count() > 0) {
+            std::lock_guard<std::mutex> rlk(conn->read_loop_mutex);
+            if (conn->read_loop_future.valid()) {
+                loopFuture = std::move(conn->read_loop_future);
+            }
+        }
+        if (loopFuture.valid()) {
             try {
-                auto status = conn->read_loop_future.wait_for(effective_timeout);
+                auto status = loopFuture.wait_for(effective_timeout);
                 (void)status;
             } catch (const std::exception& e) {
                 log_pool_debug("Timed wait on read loop future threw", e);
@@ -942,358 +867,258 @@ awaitable<Result<std::shared_ptr<AsioConnection>>> AsioConnectionPool::create_co
     co_return conn;
 }
 
+namespace {
+void decrementActiveStreams(AsioConnection& conn) noexcept {
+    auto prev = conn.active_streams.load(std::memory_order_relaxed);
+    while (prev > 0 && !conn.active_streams.compare_exchange_weak(
+                           prev, prev - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+Error classifyReadError(Error e) {
+    if (!parseIpcFailureKind(e.message)) {
+        if (e.message == "Read timeout") {
+            e.message = formatIpcFailure(IpcFailureKind::Timeout, e.message);
+        } else if (e.message.find("End of file") != std::string::npos) {
+            e.message = formatIpcFailure(IpcFailureKind::Eof, e.message);
+        }
+    }
+    return e;
+}
+
+void failAllHandlersAndRetire(const std::shared_ptr<AsioConnection>& conn,
+                              const std::weak_ptr<AsioConnectionPool>& weak_pool,
+                              const Error& err) {
+    std::unordered_map<uint64_t, AsioConnection::Handler> pending;
+    {
+        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+        pending.swap(conn->handlers);
+        conn->active_streams.store(0, std::memory_order_release);
+    }
+    for (auto& [rid, h] : pending) {
+        if (h.unary) {
+            try {
+                h.unary->promise->set_value(Result<Response>(err));
+            } catch (const std::future_error& ex) {
+                log_pool_debug("Promise already satisfied while completing handler", ex);
+            }
+        }
+        if (h.streaming) {
+            h.streaming->onError(err);
+            try {
+                h.streaming->done_promise->set_value(Result<void>(err));
+            } catch (const std::future_error& ex) {
+                log_pool_debug("Promise already satisfied while completing handler", ex);
+            }
+        }
+    }
+    conn->alive.store(false, std::memory_order_release);
+    if (auto pool = weak_pool.lock()) {
+        pool->retire_connection(conn, err.message.c_str());
+    } else {
+        conn->cancel();
+    }
+}
+} // namespace
+
 awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<AsioConnection> conn) {
     // Serialize read loop checks/starts on the connection's strand to prevent races
     co_await boost::asio::dispatch(conn->strand, use_awaitable);
 
-    // Check if loop needs to be started/restarted
+    // Check if loop needs to be started/restarted under read_loop_mutex
     bool need_start = false;
-    if (!conn->read_started.load(std::memory_order_acquire)) {
-        need_start = true;
-        conn->read_started.store(true, std::memory_order_release);
-    } else if (!conn->read_loop_future.valid()) {
-        need_start = true;
-    } else if (conn->read_loop_future.wait_for(std::chrono::milliseconds(0)) ==
-               std::future_status::ready) {
-        try {
-            conn->read_loop_future.get();
-        } catch (const std::exception& e) {
-            log_pool_debug("Previous read loop exited with exception", e);
-        } catch (...) {
-            log_pool_debug("Previous read loop exited with unknown exception");
+    {
+        std::lock_guard<std::mutex> rlk(conn->read_loop_mutex);
+        const auto state = conn->read_loop_state.load(std::memory_order_acquire);
+        if (state == AsioConnection::ReadLoopState::Stopped) {
+            need_start = true;
+        } else if (!conn->read_loop_future.valid()) {
+            need_start = true;
+        } else if (state == AsioConnection::ReadLoopState::Exited ||
+                   conn->read_loop_future.wait_for(std::chrono::milliseconds(0)) ==
+                       std::future_status::ready) {
+            try {
+                conn->read_loop_future.get();
+            } catch (const std::exception& e) {
+                log_pool_debug("Previous read loop exited with exception", e);
+            } catch (...) {
+                log_pool_debug("Previous read loop exited with unknown exception");
+            }
+            need_start = true;
         }
-        need_start = true;
-    }
 
-    if (!need_start) {
-        co_return;
-    }
+        if (!need_start) {
+            co_return;
+        }
 
-    auto weak_pool = weak_from_this();
-    conn->read_loop_future = co_spawn(
-        conn->opts.executor.has_value()
-            ? *conn->opts.executor
-            : GlobalIOContext::instance().get_io_context().get_executor(),
-        [conn, weak_pool]() -> awaitable<void> {
-            co_await boost::asio::post(conn->strand, use_awaitable);
-            MessageFramer framer;
-            for (;;) {
-                // Check cancellation state at each iteration
-                auto cs = co_await this_coro::cancellation_state;
-                if (cs.cancelled() != boost::asio::cancellation_type::none) {
-                    co_return;
-                }
+        conn->read_loop_state.store(AsioConnection::ReadLoopState::Running,
+                                    std::memory_order_release);
+        auto weak_pool = weak_from_this();
+        conn->read_loop_future = co_spawn(
+            conn->opts.executor.has_value()
+                ? *conn->opts.executor
+                : GlobalIOContext::instance().get_io_context().get_executor(),
+            [conn, weak_pool]() -> awaitable<void> {
+                struct LoopExitGuard {
+                    std::shared_ptr<AsioConnection> c;
+                    ~LoopExitGuard() {
+                        c->read_loop_state.store(AsioConnection::ReadLoopState::Exited,
+                                                 std::memory_order_release);
+                    }
+                } exitGuard{conn};
 
-                // Check connection's alive flag (set to false by cancel())
-                if (!conn->alive.load(std::memory_order_acquire)) {
-                    co_return;
-                }
-
-                if (!conn->socket || !conn->socket->is_open()) {
-                    co_return;
-                }
-
-                auto hres = co_await async_read_exact(
-                    *conn->socket, sizeof(MessageFramer::FrameHeader),
-                    conn->streaming_started.load(std::memory_order_relaxed)
-                        ? conn->opts.bodyTimeout
-                        : conn->opts.headerTimeout);
-                if (!hres) {
-                    // If connection was cancelled, exit immediately without cleanup
-                    // (cleanup is handled by the shutdown code)
-                    if (!conn->alive.load(std::memory_order_acquire)) {
+                co_await boost::asio::post(conn->strand, use_awaitable);
+                MessageFramer framer;
+                for (;;) {
+                    auto cs = co_await this_coro::cancellation_state;
+                    if (cs.cancelled() != boost::asio::cancellation_type::none ||
+                        !conn->alive.load(std::memory_order_acquire) || !conn->socket ||
+                        !conn->socket->is_open()) {
                         co_return;
                     }
 
-                    Error e = hres.error();
-                    if (e.code == ErrorCode::OperationCancelled) {
+                    auto hres = co_await async_read_exact(
+                        *conn->socket, sizeof(MessageFramer::FrameHeader),
+                        conn->has_active_streams() ? conn->opts.bodyTimeout
+                                                   : conn->opts.headerTimeout);
+                    if (!hres) {
+                        if (!conn->alive.load(std::memory_order_acquire) ||
+                            hres.error().code == ErrorCode::OperationCancelled) {
+                            co_return;
+                        }
+                        failAllHandlersAndRetire(conn, weak_pool, classifyReadError(hres.error()));
                         co_return;
                     }
-                    // Preserve stable IPC classification when available.
-                    if (!parseIpcFailureKind(e.message)) {
-                        if (e.message == "Read timeout") {
-                            e.message = formatIpcFailure(IpcFailureKind::Timeout, e.message);
-                        } else if (e.message.find("End of file") != std::string::npos) {
-                            e.message = formatIpcFailure(IpcFailureKind::Eof, e.message);
-                        }
-                    }
-                    // Drain handlers under handlers_mutex, then notify outside the lock.
-                    std::unordered_map<uint64_t, AsioConnection::Handler> pending;
-                    {
-                        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                        pending.swap(conn->handlers);
-                    }
-                    for (auto& [rid, h] : pending) {
-                        if (h.unary) {
-                            try {
-                                h.unary->promise->set_value(Result<Response>(e));
-                            } catch (const std::future_error& ex) {
-                                log_pool_debug("Promise already satisfied while completing handler",
-                                               ex);
-                            }
-                            if (h.unary->notify_timer) {
-                                h.unary->notify_timer->cancel();
-                            }
-                        }
-                        if (h.streaming) {
-                            h.streaming->onError(e);
-                            try {
-                                h.streaming->done_promise->set_value(Result<void>(e));
-                            } catch (const std::future_error& ex) {
-                                log_pool_debug("Promise already satisfied while completing handler",
-                                               ex);
-                            }
-                            if (h.streaming->notify_timer) {
-                                h.streaming->notify_timer->cancel();
-                            }
-                        }
-                    }
-                    conn->alive = false;
-                    conn->streaming_started.store(false, std::memory_order_relaxed);
-                    if (auto pool = weak_pool.lock()) {
-                        pool->retire_connection(conn, e.message.c_str());
-                    } else {
-                        conn->cancel();
-                    }
-                    co_return;
-                }
-                MessageFramer::FrameHeader netHeader;
-                std::memcpy(&netHeader, hres.value().data(), sizeof(netHeader));
-                auto header = netHeader;
-                header.from_network();
 
-                std::vector<uint8_t> payload;
-                if (header.payload_size > 0) {
-                    auto pres = co_await async_read_exact(*conn->socket, header.payload_size,
-                                                          conn->opts.bodyTimeout);
-                    if (!pres) {
-                        // If connection was cancelled, exit immediately without cleanup
+                    MessageFramer::FrameHeader netHeader;
+                    std::memcpy(&netHeader, hres.value().data(), sizeof(netHeader));
+                    auto header = netHeader;
+                    header.from_network();
+
+                    std::vector<uint8_t> payload;
+                    if (header.payload_size > 0) {
+                        auto pres = co_await async_read_exact(*conn->socket, header.payload_size,
+                                                              conn->opts.bodyTimeout);
+                        if (!pres) {
+                            if (!conn->alive.load(std::memory_order_acquire) ||
+                                pres.error().code == ErrorCode::OperationCancelled) {
+                                co_return;
+                            }
+                            failAllHandlersAndRetire(conn, weak_pool,
+                                                     classifyReadError(pres.error()));
+                            co_return;
+                        }
+                        payload = std::move(pres.value());
+                    }
+
+                    std::vector<uint8_t> frame;
+                    frame.reserve(sizeof(MessageFramer::FrameHeader) + payload.size());
+                    frame.insert(frame.end(), hres.value().begin(), hres.value().end());
+                    frame.insert(frame.end(), payload.begin(), payload.end());
+
+                    auto msgRes = framer.parse_frame(frame);
+                    if (!msgRes) {
                         if (!conn->alive.load(std::memory_order_acquire)) {
                             co_return;
                         }
-
-                        Error e = pres.error();
-                        if (e.code == ErrorCode::OperationCancelled) {
-                            co_return;
-                        }
-                        // Preserve stable IPC classification when available.
-                        if (!parseIpcFailureKind(e.message)) {
-                            if (e.message == "Read timeout") {
-                                e.message = formatIpcFailure(IpcFailureKind::Timeout, e.message);
-                            } else if (e.message.find("End of file") != std::string::npos) {
-                                e.message = formatIpcFailure(IpcFailureKind::Eof, e.message);
-                            }
-                        }
-                        // Drain handlers under handlers_mutex, then notify outside the lock.
-                        std::unordered_map<uint64_t, AsioConnection::Handler> pending;
-                        {
-                            std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                            pending.swap(conn->handlers);
-                        }
-                        for (auto& [rid, h] : pending) {
-                            if (h.unary) {
-                                try {
-                                    h.unary->promise->set_value(Result<Response>(e));
-                                } catch (const std::future_error& ex) {
-                                    log_pool_debug(
-                                        "Promise already satisfied while completing handler", ex);
-                                }
-                                if (h.unary->notify_timer) {
-                                    h.unary->notify_timer->cancel();
-                                }
-                            }
-                            if (h.streaming) {
-                                h.streaming->onError(e);
-                                try {
-                                    h.streaming->done_promise->set_value(Result<void>(e));
-                                } catch (const std::future_error& ex) {
-                                    log_pool_debug(
-                                        "Promise already satisfied while completing handler", ex);
-                                }
-                                if (h.streaming->notify_timer) {
-                                    h.streaming->notify_timer->cancel();
-                                }
-                            }
-                        }
-                        conn->alive = false;
-                        conn->streaming_started.store(false, std::memory_order_relaxed);
-                        if (auto pool = weak_pool.lock()) {
-                            pool->retire_connection(conn, e.message.c_str());
-                        } else {
-                            conn->cancel();
-                        }
+                        failAllHandlersAndRetire(
+                            conn, weak_pool,
+                            Error{ErrorCode::InvalidData, "Failed to parse daemon response frame"});
                         co_return;
                     }
-                    payload = std::move(pres.value());
-                }
+                    auto& msg = msgRes.value();
+                    static std::atomic<bool> warned{false};
+                    if (!warned.load()) {
+                        try {
+                            if (msg.version < PROTOCOL_VERSION) {
+                                spdlog::warn(
+                                    "Daemon protocol v{} < client v{}; consider upgrading daemon",
+                                    msg.version, PROTOCOL_VERSION);
+                                warned.store(true);
+                            } else if (msg.version > PROTOCOL_VERSION) {
+                                spdlog::warn(
+                                    "Daemon protocol v{} > client v{}; consider upgrading client",
+                                    msg.version, PROTOCOL_VERSION);
+                                warned.store(true);
+                            }
+                        } catch (const std::exception& e) {
+                            log_pool_debug("Failed to emit protocol version warning", e);
+                        } catch (...) {
+                            log_pool_debug("Failed to emit protocol version warning");
+                        }
+                    }
+                    uint64_t reqId = msg.requestId;
 
-                std::vector<uint8_t> frame;
-                frame.reserve(sizeof(MessageFramer::FrameHeader) + payload.size());
-                frame.insert(frame.end(), hres.value().begin(), hres.value().end());
-                frame.insert(frame.end(), payload.begin(), payload.end());
-
-                auto msgRes = framer.parse_frame(frame);
-                if (!msgRes) {
-                    // If connection was cancelled, exit immediately without cleanup
                     if (!conn->alive.load(std::memory_order_acquire)) {
                         co_return;
                     }
 
-                    Error e{ErrorCode::InvalidData, "Failed to parse daemon response frame"};
-                    // Drain handlers under handlers_mutex, then notify outside the lock.
-                    std::unordered_map<uint64_t, AsioConnection::Handler> pending;
+                    bool isChunked = header.is_chunked();
+                    bool isHeaderOnly = header.is_header_only();
+                    bool isLast = header.is_last_chunk();
+
+                    std::optional<AsioConnection::Handler> extractedHandler;
+                    bool wasTimedOut = false;
                     {
                         std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                        pending.swap(conn->handlers);
-                    }
-                    for (auto& [rid, h] : pending) {
-                        if (h.unary) {
-                            try {
-                                h.unary->promise->set_value(Result<Response>(e));
-                            } catch (const std::future_error& ex) {
-                                log_pool_debug("Promise already satisfied while completing handler",
-                                               ex);
+                        if (auto it = conn->handlers.find(reqId); it != conn->handlers.end()) {
+                            if (!isChunked) {
+                                if (it->second.streaming && it->second.streaming->stream_counted) {
+                                    it->second.streaming->stream_counted = false;
+                                    decrementActiveStreams(*conn);
+                                }
+                                extractedHandler.emplace(std::move(it->second));
+                                conn->handlers.erase(it);
+                            } else {
+                                if (isHeaderOnly && it->second.streaming &&
+                                    !it->second.streaming->stream_counted) {
+                                    it->second.streaming->stream_counted = true;
+                                    conn->active_streams.fetch_add(1, std::memory_order_acq_rel);
+                                }
+                                // Copy streaming callbacks/promise out so callbacks never execute
+                                // under handlers_mutex.
+                                extractedHandler.emplace(it->second);
                             }
-                            if (h.unary->notify_timer) {
-                                h.unary->notify_timer->cancel();
-                            }
-                        }
-                        if (h.streaming) {
-                            h.streaming->onError(e);
-                            try {
-                                h.streaming->done_promise->set_value(Result<void>(e));
-                            } catch (const std::future_error& ex) {
-                                log_pool_debug("Promise already satisfied while completing handler",
-                                               ex);
-                            }
-                            if (h.streaming->notify_timer) {
-                                h.streaming->notify_timer->cancel();
-                            }
+                        } else if (auto tit = conn->timed_out_requests.find(reqId);
+                                   tit != conn->timed_out_requests.end()) {
+                            wasTimedOut = true;
+                            conn->timed_out_requests.erase(tit);
                         }
                     }
-                    conn->alive = false;
-                    conn->streaming_started.store(false, std::memory_order_relaxed);
-                    if (auto pool = weak_pool.lock()) {
-                        pool->retire_connection(conn, e.message.c_str());
-                    } else {
-                        conn->cancel();
-                    }
-                    co_return;
-                }
-                auto& msg = msgRes.value();
-                static std::atomic<bool> warned{false};
-                if (!warned.load()) {
-                    try {
-                        if (msg.version < PROTOCOL_VERSION) {
-                            spdlog::warn(
-                                "Daemon protocol v{} < client v{}; consider upgrading daemon",
-                                msg.version, PROTOCOL_VERSION);
-                            warned.store(true);
-                        } else if (msg.version > PROTOCOL_VERSION) {
-                            spdlog::warn(
-                                "Daemon protocol v{} > client v{}; consider upgrading client",
-                                msg.version, PROTOCOL_VERSION);
-                            warned.store(true);
-                        }
-                    } catch (const std::exception& e) {
-                        log_pool_debug("Failed to emit protocol version warning", e);
-                    } catch (...) {
-                        log_pool_debug("Failed to emit protocol version warning");
-                    }
-                }
-                uint64_t reqId = msg.requestId;
 
-                // Check if connection was cancelled before trying strand dispatch
-                if (!conn->alive.load(std::memory_order_acquire)) {
-                    co_return;
-                }
-
-                bool isChunked = header.is_chunked();
-                bool isHeaderOnly = header.is_header_only();
-                bool isLast = header.is_last_chunk();
-
-                std::optional<AsioConnection::Handler> extractedHandler;
-                bool wasTimedOut = false;
-                {
-                    std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                    if (auto it = conn->handlers.find(reqId); it != conn->handlers.end()) {
-                        if (!isChunked) {
-                            extractedHandler.emplace(std::move(it->second));
-                            conn->handlers.erase(it);
-                        } else {
-                            // Copy streaming callbacks/promise out so callbacks never execute
-                            // under handlers_mutex.
-                            extractedHandler.emplace(it->second);
-                        }
-                    } else if (auto tit = conn->timed_out_requests.find(reqId);
-                               tit != conn->timed_out_requests.end()) {
-                        wasTimedOut = true;
-                        conn->timed_out_requests.erase(tit);
-                    }
-                }
-
-                if (!extractedHandler) {
-                    try {
-                        if (wasTimedOut) {
-                            spdlog::debug("ASIO read loop: late daemon response after timeout "
-                                          "(request id {})",
-                                          reqId);
-                        } else {
-                            spdlog::warn(
-                                "ASIO read loop: no handler for daemon response with request "
-                                "id {}. This may indicate a response was already received or "
-                                "the request timed out.",
-                                reqId);
-                        }
-                    } catch (const std::exception& e) {
-                        log_pool_debug("Failed to log missing handler response", e);
-                    } catch (...) {
-                        log_pool_debug("Failed to log missing handler response");
-                    }
-                    continue;
-                }
-
-                // Move the response to avoid copying large vectors (e.g., DeleteResponse with
-                // many results)
-                Response r = std::move(std::get<Response>(msg.payload));
-                if (!isChunked) {
-                    if (extractedHandler->unary) {
+                    if (!extractedHandler) {
                         try {
-                            extractedHandler->unary->promise->set_value(
-                                Result<Response>(std::move(r)));
-                        } catch (const std::future_error& e) {
-                            log_pool_debug("Promise already satisfied while completing handler", e);
-                        }
-                        if (extractedHandler->unary->notify_timer) {
-                            extractedHandler->unary->notify_timer->cancel();
-                        }
-                    } else if (extractedHandler->streaming) {
-                        extractedHandler->streaming->onHeader(r);
-                        extractedHandler->streaming->onComplete();
-                        try {
-                            extractedHandler->streaming->done_promise->set_value(Result<void>());
-                        } catch (const std::future_error& e) {
-                            log_pool_debug("Promise already satisfied while completing handler", e);
-                        }
-                        if (extractedHandler->streaming->notify_timer) {
-                            extractedHandler->streaming->notify_timer->cancel();
-                        }
-                        conn->streaming_started.store(false, std::memory_order_relaxed);
-                    }
-                    continue;
-                }
-
-                if (extractedHandler->streaming) {
-                    if (isHeaderOnly) {
-                        conn->streaming_started.store(true, std::memory_order_relaxed);
-                        extractedHandler->streaming->onHeader(r);
-                    } else {
-                        bool cont = extractedHandler->streaming->onChunk(r, isLast);
-                        if (!cont || isLast) {
-                            {
-                                std::lock_guard<std::mutex> lk(conn->handlers_mutex);
-                                conn->handlers.erase(reqId);
+                            if (wasTimedOut) {
+                                spdlog::debug("ASIO read loop: late daemon response after timeout "
+                                              "(request id {})",
+                                              reqId);
+                            } else {
+                                spdlog::warn(
+                                    "ASIO read loop: no handler for daemon response with request "
+                                    "id {}. This may indicate a response was already received or "
+                                    "the request timed out.",
+                                    reqId);
                             }
+                        } catch (const std::exception& e) {
+                            log_pool_debug("Failed to log missing handler response", e);
+                        } catch (...) {
+                            log_pool_debug("Failed to log missing handler response");
+                        }
+                        continue;
+                    }
+
+                    Response r = std::move(std::get<Response>(msg.payload));
+                    if (!isChunked) {
+                        if (extractedHandler->unary) {
+                            try {
+                                extractedHandler->unary->promise->set_value(
+                                    Result<Response>(std::move(r)));
+                            } catch (const std::future_error& e) {
+                                log_pool_debug("Promise already satisfied while completing handler",
+                                               e);
+                            }
+                        } else if (extractedHandler->streaming) {
+                            extractedHandler->streaming->onHeader(r);
                             extractedHandler->streaming->onComplete();
                             try {
                                 extractedHandler->streaming->done_promise->set_value(
@@ -1302,16 +1127,43 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                                 log_pool_debug("Promise already satisfied while completing handler",
                                                e);
                             }
-                            if (extractedHandler->streaming->notify_timer) {
-                                extractedHandler->streaming->notify_timer->cancel();
+                        }
+                        continue;
+                    }
+
+                    if (extractedHandler->streaming) {
+                        if (isHeaderOnly) {
+                            extractedHandler->streaming->onHeader(r);
+                        } else {
+                            bool cont = extractedHandler->streaming->onChunk(r, isLast);
+                            if (!cont || isLast) {
+                                {
+                                    std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+                                    if (auto it = conn->handlers.find(reqId);
+                                        it != conn->handlers.end()) {
+                                        if (it->second.streaming &&
+                                            it->second.streaming->stream_counted) {
+                                            it->second.streaming->stream_counted = false;
+                                            decrementActiveStreams(*conn);
+                                        }
+                                        conn->handlers.erase(it);
+                                    }
+                                }
+                                extractedHandler->streaming->onComplete();
+                                try {
+                                    extractedHandler->streaming->done_promise->set_value(
+                                        Result<void>());
+                                } catch (const std::future_error& e) {
+                                    log_pool_debug(
+                                        "Promise already satisfied while completing handler", e);
+                                }
                             }
-                            conn->streaming_started.store(false, std::memory_order_relaxed);
                         }
                     }
                 }
-            }
-        },
-        boost::asio::use_future);
+            },
+            boost::asio::use_future);
+    }
     co_return;
 }
 
