@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.27.0 (2026-12-26)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+
+
+**Full Changelog**: https://github.com/trvon/yams/compare/v0.26.2...v0.27.0
+
 ## 0.26.2 (2026-12-25)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->

@@ -1,5 +1,5 @@
 project('yams', ['cpp', 'c'],
-  version: '0.26.2', # x-release-please-version
+  version: '0.27.0', # x-release-please-version
   default_options: [
     'buildtype=release',
     'b_pie=true',
