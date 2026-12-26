@@ -3491,7 +3491,8 @@ Result<storage::CorpusStats> MetadataRepository::getCorpusStats() {
                 return *cachedCorpusStats_;
             }
 
-            if (countersPrimedForOverlay && age < kCorpusStatsOverlayTtl) {
+            if (countersPrimedForOverlay && age < kCorpusStatsOverlayTtl &&
+                (isStale || !docCountUnchanged)) {
                 // When the cache is explicitly stale, refresh KG entity counters
                 // from the DB before merging — in-memory atomics may have drifted
                 // from direct DB writes (e.g., addDocEntities via WriteBatch).
@@ -3500,10 +3501,7 @@ Result<storage::CorpusStats> MetadataRepository::getCorpusStats() {
                         kgStoreSnap->initializeEntityCountSnapshot();
                     }
                 }
-                auto merged = mergeOnlineOverlay(*cachedCorpusStats_);
-                if (isStale || !docCountUnchanged) {
-                    return merged;
-                }
+                return mergeOnlineOverlay(*cachedCorpusStats_);
             }
         }
     }
