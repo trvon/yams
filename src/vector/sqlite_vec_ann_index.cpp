@@ -214,9 +214,6 @@ bool SqliteVecBackend::Impl::hasCurrentSimeonPqStateUnlocked(size_t dim) const {
     if (it == simeon_pq_indices_.end() || !it->second) {
         return false;
     }
-    if (it->second->exact_fallback) {
-        return true;
-    }
     std::uint64_t currentGeneration = 0;
     return loadCurrentGenerationUnlocked(currentGeneration) &&
            currentGeneration == it->second->source_generation;

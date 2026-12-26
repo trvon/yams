@@ -381,10 +381,18 @@ void PostIngestQueue::start() {
         spdlog::warn("[PostIngestQueue] Cannot start without WorkCoordinator");
         return;
     }
-    stop_.store(false, std::memory_order_release);
-    if (contentIndexWriter_) {
-        // ContentIndexWriter is ready immediately after construction.
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        const auto state = lifecycle_.load(std::memory_order_acquire);
+        if (state == QueueLifecycle::Stopping) {
+            return;
+        }
+        if (state == QueueLifecycle::Idle || state == QueueLifecycle::Stopped) {
+            stop_.store(false, std::memory_order_release);
+            lifecycle_.store(QueueLifecycle::Running, std::memory_order_release);
+        }
     }
+    refreshStageAvailability();
 
     auto launch = [this](Stage stage, auto loopFn) {
         const auto idx = static_cast<std::size_t>(stage);
@@ -434,8 +442,14 @@ void PostIngestQueue::notifyLifecycle() {
 }
 
 void PostIngestQueue::stop() {
-    if (stop_.exchange(true, std::memory_order_acq_rel)) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        const auto state = lifecycle_.load(std::memory_order_acquire);
+        if (state == QueueLifecycle::Stopping || state == QueueLifecycle::Stopped) {
+            return;
+        }
+        lifecycle_.store(QueueLifecycle::Stopping, std::memory_order_release);
+        stop_.store(true, std::memory_order_release);
     }
     for (std::size_t i = 0; i < kStageCount; ++i) {
         publishStageActivity(i, false);
@@ -465,6 +479,7 @@ void PostIngestQueue::stop() {
                 break;
             }
         }
+        lifecycle_.store(QueueLifecycle::Stopped, std::memory_order_release);
     }
     if (contentIndexWriter_) {
         // ContentIndexWriter has no background thread to stop.
@@ -539,10 +554,11 @@ void PostIngestQueue::resumeAll() {
 }
 
 void PostIngestQueue::refreshStageAvailability() {
-    const bool extractionActive = !stagePaused_[0].load(std::memory_order_acquire);
+    const bool running = lifecycle_.load(std::memory_order_acquire) == QueueLifecycle::Running;
+    const bool extractionActive = running && !stagePaused_[0].load(std::memory_order_acquire);
     publishStageActivity(0, extractionActive);
 
-    const bool kgActive = graphComponent_ != nullptr &&
+    const bool kgActive = running && graphComponent_ != nullptr &&
                           knowledgeGraphEnabled_.load(std::memory_order_acquire) &&
                           !stagePaused_[1].load(std::memory_order_acquire);
     publishStageActivity(1, kgActive);
@@ -555,11 +571,12 @@ void PostIngestQueue::refreshStageAvailability() {
         std::lock_guard<std::mutex> lock(configMutex_);
         entityCapable = !entityProviders_.empty();
     }
-    const bool entityActive = entityCapable && !stagePaused_[3].load(std::memory_order_acquire);
+    const bool entityActive =
+        running && entityCapable && !stagePaused_[3].load(std::memory_order_acquire);
     publishStageActivity(3, entityActive);
 
     const bool titleActive =
-        hasTitleExtractor() && !stagePaused_[4].load(std::memory_order_acquire);
+        running && hasTitleExtractor() && !stagePaused_[4].load(std::memory_order_acquire);
     publishStageActivity(4, titleActive);
 }
 
@@ -572,7 +589,8 @@ void PostIngestQueue::setEntityProviders(
         hasProviders = !entityProviders_.empty();
     }
     refreshStageAvailability();
-    if (hasProviders && coordinator_ && !stop_.load(std::memory_order_acquire) &&
+    if (hasProviders && coordinator_ &&
+        lifecycle_.load(std::memory_order_acquire) == QueueLifecycle::Running &&
         !stageStarted_[static_cast<std::size_t>(Stage::Entity)].load(std::memory_order_acquire) &&
         anyStageStarted()) {
         start();
@@ -590,7 +608,8 @@ void PostIngestQueue::setTitleExtractor(search::EntityExtractionFunc extractor) 
         hasExtractor = static_cast<bool>(titleExtractor_);
     }
     refreshStageAvailability();
-    if (hasExtractor && coordinator_ && !stop_.load(std::memory_order_acquire) &&
+    if (hasExtractor && coordinator_ &&
+        lifecycle_.load(std::memory_order_acquire) == QueueLifecycle::Running &&
         !stageStarted_[static_cast<std::size_t>(Stage::Title)].load(std::memory_order_acquire) &&
         anyStageStarted()) {
         start();

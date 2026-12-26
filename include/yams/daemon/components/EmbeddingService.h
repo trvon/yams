@@ -1,6 +1,7 @@
 #pragma once
 
 #include <yams/core/cpp23_features.hpp>
+#include <yams/core/fsm_helpers.h>
 
 #include <atomic>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <vector>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <yams/daemon/components/embedding_service_config.h>
 #include <yams/daemon/components/IComponent.h>
@@ -196,15 +198,21 @@ private:
     std::vector<std::string> semanticBackfillUnreported_;
     static constexpr std::size_t kSemanticBackfillReportThreshold{4096};
 
-    std::atomic<bool> stop_{false};
-    std::mutex stageActivityMutex_;
-    bool stageActivityPublished_{false};
+    enum class LifecycleState : std::uint8_t { Idle, Running, Stopping, Stopped };
+
+    [[nodiscard]] bool isStopping() const noexcept {
+        const auto s = lifecycle_.load(std::memory_order_acquire);
+        return s == LifecycleState::Stopping || s == LifecycleState::Stopped;
+    }
+
+    yams::core::AtomicFsm<LifecycleState> lifecycle_{LifecycleState::Idle};
     std::uint64_t stageActivityToken_{0};
+    bool pollerActive_{false};
+    std::shared_ptr<boost::asio::steady_timer> pollerWakeTimer_;
     std::atomic<std::size_t> processed_{0};
     std::atomic<std::uint64_t>* repairEmbeddedCounter_{nullptr};
     std::atomic<std::size_t> failed_{0};
     std::atomic<std::size_t> inFlight_{0}; // PBI-05b: parallel job tracking
-    std::atomic<bool> pollerRunning_{false};
     // pendingJobs_ is owned by the channelPoller coroutine; expose an approximate size
     // for status/benchmarks without cross-thread container access.
     std::atomic<std::size_t> pendingApprox_{0};

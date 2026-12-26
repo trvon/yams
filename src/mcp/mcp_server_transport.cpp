@@ -771,10 +771,10 @@ void MCPServer::sendResponse(const nlohmann::json& message) {
     spdlog::debug("MCP server sending response: {}", payload);
 
     // HTTP publish path (notifications). Do not short-circuit stdio delivery.
-    if (!tlsSessionId_.empty() && httpPublisher_) {
+    if (!tlsSessionId_.empty() && tlsHttpPublisher_) {
         try {
             if (message.is_object() && message.contains("method")) {
-                httpPublisher_(tlsSessionId_, message);
+                tlsHttpPublisher_(tlsSessionId_, message);
             }
         } catch (const std::exception& error) {
             spdlog::debug("MCP HTTP notification publish failed: {}", error.what());
@@ -894,7 +894,7 @@ void MCPServer::finishActiveRequest(const std::string& idKey,
 
 void MCPServer::dispatchToolCallSupervised(const nlohmann::json& request,
                                            const nlohmann::json& params) {
-    if (stopping_.load(std::memory_order_acquire)) {
+    if (isStopping()) {
         return;
     }
     const auto toolName = params.value("name", "");
@@ -913,7 +913,7 @@ void MCPServer::dispatchToolCallSupervised(const nlohmann::json& request,
     auto slot = std::make_shared<ActiveRequestSlot>(exec);
     {
         std::lock_guard<std::mutex> lk(cancelMutex_);
-        if (stopping_.load(std::memory_order_acquire)) {
+        if (isStopping()) {
             return;
         }
         activeRequestSlots_[idKey] = slot;
@@ -1089,9 +1089,8 @@ std::shared_ptr<app::services::IDocumentService> MCPServer::ensureLocalDocumentS
 MCPServer::MCPServer(std::unique_ptr<ITransport> transport, std::atomic<bool>* externalShutdown,
                      std::filesystem::path overrideSocket,
                      const std::optional<boost::asio::any_io_executor>& executor)
-    : transport_(std::move(transport)), externalShutdown_(externalShutdown), exitRequested_{false},
-      shutdownRequested_{false}, strictProtocol_(false), limitToolResultDup_(true),
-      daemonSocketOverride_(std::move(overrideSocket)) {
+    : transport_(std::move(transport)), externalShutdown_(externalShutdown), strictProtocol_(false),
+      limitToolResultDup_(true), daemonSocketOverride_(std::move(overrideSocket)) {
     (void)executor; // Reserved for future use
     // Generate unique instance ID for this MCP server connection
     instanceId_ = yams::core::generateUUID();
@@ -1272,10 +1271,13 @@ MCPServer::~MCPServer() {
 }
 
 void MCPServer::start() {
-    if (running_.exchange(true)) {
-        return; // Already running
+    if (!lifecycle_.transitionIf(
+            [](LifecycleState s) {
+                return s == LifecycleState::Idle || s == LifecycleState::Stopped;
+            },
+            LifecycleState::Running)) {
+        return; // Already running or stopping
     }
-    stopping_.store(false, std::memory_order_release);
 
     // Ensure stdout is not buffered for real-time communication
     std::cout.setf(std::ios::unitbuf);
@@ -1285,11 +1287,10 @@ void MCPServer::start() {
     // Main message loop with modern error handling
     try {
         int loopCount = 0;
-        while (running_ && (externalShutdown_ == nullptr || *externalShutdown_)) {
+        while (isRunning() && (externalShutdown_ == nullptr || *externalShutdown_)) {
             loopCount++;
             if (loopCount <= 5 || loopCount % 100 == 0) {
-                spdlog::debug("MCP server loop iteration {}, running={}", loopCount,
-                              running_.load());
+                spdlog::debug("MCP server loop iteration {}, running={}", loopCount, isRunning());
             }
 
             auto messageResult = transport_->receive();
@@ -1308,7 +1309,7 @@ void MCPServer::start() {
                         if (error.message.find("EOF") != std::string::npos ||
                             error.message.find("Disconnected") != std::string::npos) {
                             spdlog::info("Transport closed permanently: {}", error.message);
-                            running_ = false;
+                            lifecycle_.store(LifecycleState::Stopping, std::memory_order_release);
                         }
                         break;
 
@@ -1476,7 +1477,7 @@ void MCPServer::start() {
         spdlog::critical("Fatal unknown exception in MCPServer::start");
     }
 
-    running_ = false;
+    lifecycle_.store(LifecycleState::Stopped, std::memory_order_release);
     spdlog::info("MCP server stopped");
 }
 
@@ -1487,8 +1488,7 @@ boost::asio::awaitable<void> MCPServer::startAsync() {
 }
 
 void MCPServer::stop() {
-    running_.store(false, std::memory_order_release);
-    stopping_.store(true, std::memory_order_release);
+    lifecycle_.store(LifecycleState::Stopping, std::memory_order_release);
 
     if (transport_) {
         transport_->close();

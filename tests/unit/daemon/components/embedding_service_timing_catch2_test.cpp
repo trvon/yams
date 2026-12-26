@@ -298,7 +298,8 @@ public:
         service.recordPhaseTiming(phase, std::chrono::steady_clock::now() - 1ms);
     }
     static void requestStop(EmbeddingService& service) {
-        service.stop_.store(true, std::memory_order_release);
+        service.lifecycle_.store(EmbeddingService::LifecycleState::Stopping,
+                                 std::memory_order_release);
     }
 };
 

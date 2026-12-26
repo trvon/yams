@@ -17,7 +17,7 @@ include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw 
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
 include/yams/mcp/tool_registry.h:33:portability/env-read # reviewed raw environment read
-include/yams/metadata/connection_pool.h:330:portability/jthread # feature-test guarded std::jthread
+include/yams/metadata/connection_pool.h:331:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:101:portability/env-read # reviewed raw environment read
@@ -66,7 +66,7 @@ src/cli/commands/update_command.cpp:567:portability/env-read # reviewed raw envi
 src/daemon/components/DaemonMetrics.cpp:229:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1374:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1377:portability/env-read # reviewed raw environment read
-src/metadata/connection_pool.cpp:924:portability/jthread # feature-test guarded std::jthread
+src/metadata/connection_pool.cpp:931:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:433:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/migration.cpp:1615:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:122:portability/env-read # reviewed raw environment read

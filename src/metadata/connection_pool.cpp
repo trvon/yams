@@ -209,6 +209,9 @@ Result<void> ConnectionPool::initialize() {
     if (shutdown_) {
         return Error{ErrorCode::InvalidState, "Pool is shut down"};
     }
+    if (initialized_) {
+        return {};
+    }
     for (size_t i = 0; i < config_.minConnections; ++i) {
         auto connResult = createConnection();
         if (!connResult) {
@@ -224,6 +227,7 @@ Result<void> ConnectionPool::initialize() {
         available_.push(std::move(pooledConn));
         totalConnections_++;
     }
+    initialized_ = true;
     spdlog::debug("Connection pool initialized with {} connections", config_.minConnections);
 #if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
     startMaintenanceThread();
@@ -588,7 +592,10 @@ ConnectionPool::Stats ConnectionPool::getStats() const {
 }
 
 void ConnectionPool::interruptPendingAcquires() {
-    acquireInterrupted_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        acquireInterrupted_.store(true, std::memory_order_release);
+    }
     cv_.notify_all();
 }
 

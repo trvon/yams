@@ -1,6 +1,7 @@
 #pragma once
 
 #include <yams/app/services/session_service.hpp>
+#include <yams/core/fsm_helpers.h>
 #include <yams/core/repair_fsm.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/RepairTaskRegistry.h>
@@ -339,9 +340,9 @@ public:
     executeRepairAsync(const RepairRequest& request, ProgressFn progress,
                        std::atomic<bool>* cancelRequested = nullptr);
 
-    /// Returns true if an on-demand repair RPC is currently executing.
+    /// Returns true if an on-demand repair RPC or background maintenance batch holds the gate.
     bool isRepairInProgress() const noexcept {
-        return repairInProgress_.load(std::memory_order_acquire);
+        return repairGate_.load(std::memory_order_acquire) != RepairGateState::Idle;
     }
 
     // ── Live tuning hooks ──
@@ -381,10 +382,11 @@ public:
     }
     /// Hold or release the on-demand repair gate as an executing RPC repair would.
     bool testing_claimRepairGate() {
-        bool expected = false;
-        return repairInProgress_.compare_exchange_strong(expected, true);
+        return repairGate_.transition(RepairGateState::Idle, RepairGateState::OnDemand);
     }
-    void testing_releaseRepairGate() { repairInProgress_.store(false); }
+    void testing_releaseRepairGate() {
+        repairGate_.store(RepairGateState::Idle, std::memory_order_release);
+    }
     /// Run the on-demand path-tree repair (`yams repair --path-tree`).
     RepairOperationResult testing_rebuildPathTree(bool dryRun, const ProgressFn& progress,
                                                   std::atomic<bool>* cancelRequested) {
@@ -555,10 +557,11 @@ private:
     // Held for the duration of a background batch and of on-demand `repair --path-tree`, so
     // stop() can wait (bounded) for an in-flight batch. Never held across a co_await.
     std::timed_mutex pathTreeRepairMutex_;
-    // True while a background maintenance batch holds the on-demand repair gate
-    // (repairInProgress_); on-demand requests that find the gate taken say so.
-    std::atomic<bool> maintenanceHoldsRepairGate_{false};
-    // Claims repairInProgress_ for a background batch; false when an on-demand repair holds it.
+    // Explicit mutual-exclusion gate shared between on-demand `yams repair` RPCs and background
+    // path-tree maintenance batches. Replaces the 2-bool race between repairInProgress_ and
+    // maintenanceHoldsRepairGate_.
+    enum class RepairGateState : std::uint8_t { Idle, OnDemand, Maintenance };
+    // Claims repairGate_ for a background batch; false when an on-demand repair holds it.
     bool claimRepairGateForMaintenance() noexcept;
     void releaseRepairGateForMaintenance() noexcept;
     std::string repairBusyMessage() const;
@@ -702,11 +705,11 @@ private:
     std::shared_ptr<ShutdownState> shutdownState_;
     VectorIndexCoordinator* coordinator_{nullptr}; // not owned; injected via context
 
-    // On-demand repair serialization (only one RPC repair at a time).
-    // Serialization uses the atomic gate below (not a mutex) because the async
+    // On-demand repair serialization (only one RPC repair or maintenance batch at a time).
+    // Serialization uses the atomic FSM gate below (not a mutex) because the async
     // repair coroutine holds the guard across co_await points and may resume on a
     // different thread — a std::mutex unlocked off-thread aborts under MSVC.
-    std::atomic<bool> repairInProgress_{false};
+    yams::core::AtomicFsm<RepairGateState> repairGate_{RepairGateState::Idle};
     std::mutex activeRepairMutex_;
     std::condition_variable activeRepairCv_;
     std::uint32_t activeRepairExecutions_{0};
