@@ -143,17 +143,25 @@ void EmbeddingService::start() {
             TuneAdvisor::acquirePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed);
         pollerActive_ = true;
         lifecycle_.store(LifecycleState::Running, std::memory_order_release);
-        try {
-            coordinator_->spawnDetached(strand_, channelPoller());
-        } catch (...) {
-            TuneAdvisor::releasePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed,
-                                                        stageActivityToken_);
-            stageActivityToken_ = 0;
+    }
+    // Spawn outside lifecycleMutex_: Boost.Asio co_spawn may invoke the initial coroutine
+    // step inline when called from an io_context thread, and channelPoller() acquires
+    // lifecycleMutex_ to register pollerWakeTimer_.
+    try {
+        coordinator_->spawnDetached(strand_, channelPoller());
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(lifecycleMutex_);
+            if (stageActivityToken_ != 0) {
+                TuneAdvisor::releasePostIngestStageActivity(TuneAdvisor::PostIngestStage::Embed,
+                                                            stageActivityToken_);
+                stageActivityToken_ = 0;
+            }
             pollerActive_ = false;
             lifecycle_.store(LifecycleState::Stopped, std::memory_order_release);
-            lifecycleCv_.notify_all();
-            throw;
         }
+        lifecycleCv_.notify_all();
+        throw;
     }
     spdlog::info("EmbeddingService: started channel poller");
 }
@@ -1081,13 +1089,6 @@ Result<std::size_t> EmbeddingService::backfillSemanticNeighborGraph(const std::s
 }
 
 boost::asio::awaitable<void> EmbeddingService::channelPoller() {
-    auto timer =
-        std::make_shared<boost::asio::steady_timer>(co_await boost::asio::this_coro::executor);
-    {
-        std::lock_guard<std::mutex> lock(lifecycleMutex_);
-        pollerWakeTimer_ = timer;
-    }
-
     struct PollerExitGuard {
         EmbeddingService* self;
         ~PollerExitGuard() {
@@ -1100,6 +1101,16 @@ boost::asio::awaitable<void> EmbeddingService::channelPoller() {
             self->lifecycleCv_.notify_all();
         }
     } pollerExit{this};
+
+    auto timer =
+        std::make_shared<boost::asio::steady_timer>(co_await boost::asio::this_coro::executor);
+    {
+        std::lock_guard<std::mutex> lock(lifecycleMutex_);
+        if (isStopping()) {
+            co_return;
+        }
+        pollerWakeTimer_ = timer;
+    }
 
     auto idleDelay = std::chrono::milliseconds(5);
     auto maxIdleDelay = []() {
