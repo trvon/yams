@@ -1,8 +1,8 @@
 #include <yams/mcp/mcp_server.h>
 #include <yams/profiling.h>
 
-#include <chrono>
 #include <spdlog/spdlog.h>
+#include <chrono>
 
 namespace yams::mcp {
 
@@ -28,6 +28,11 @@ spdlog::level::level_enum parseMcpLogLevel(const std::string& level) {
 
 std::optional<MessageResult>
 MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const json& params) {
+    if (lifecycle_.load(std::memory_order_acquire) == LifecycleState::ShutdownRequested &&
+        method != "exit" && method != "notifications/cancelled") {
+        return MessageResult{createError(id, protocol::INVALID_REQUEST, "Server is shutting down")};
+    }
+
     if (method == "initialize") {
         spdlog::debug("MCP handling initialize request with params: {}", params.dump());
         auto initResult = initialize(params);
@@ -79,15 +84,21 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
 
     if (method == "shutdown") {
         spdlog::debug("Shutdown request received, preparing for exit");
-        shutdownRequested_ = true;
+        (void)lifecycle_.transitionIf(
+            [](LifecycleState s) {
+                return s == LifecycleState::Idle || s == LifecycleState::Running;
+            },
+            LifecycleState::ShutdownRequested);
         return MessageResult{createResponse(id, json::object())};
     }
 
     if (method == "exit") {
         spdlog::debug("Exit request received");
-        if (externalShutdown_)
-            *externalShutdown_ = true;
-        running_ = false;
+        if (externalShutdown_) {
+            // externalShutdown_ uses keep-running polarity (true = keep running, false = stop).
+            externalShutdown_->store(false, std::memory_order_release);
+        }
+        lifecycle_.store(LifecycleState::Stopping, std::memory_order_release);
         return MessageResult{Error{ErrorCode::Success, "notification"}};
     }
 

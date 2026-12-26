@@ -19,6 +19,7 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include <yams/core/fsm_helpers.h>
 #include <yams/core/types.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/client/transport_options.h>
@@ -68,22 +69,28 @@ struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
     // Get cancellation slot for binding to async operations
     boost::asio::cancellation_slot cancellation_slot() { return cancel_signal.slot(); }
 
+    enum class ReadLoopState : std::uint8_t { Stopped, Running, Exited };
+
+    [[nodiscard]] bool has_active_streams() const noexcept {
+        return active_streams.load(std::memory_order_acquire) > 0;
+    }
+
     TransportOptions opts;
     boost::asio::strand<boost::asio::any_io_executor> strand;
     boost::asio::cancellation_signal cancel_signal;
     std::unique_ptr<socket_t> socket;
-    std::atomic<bool> read_started{false};
+    yams::core::AtomicFsm<ReadLoopState> read_loop_state{ReadLoopState::Stopped};
     std::atomic<bool> alive{false};
-    std::atomic<bool> streaming_started{false};
+    std::atomic<uint32_t> active_streams{0};
     std::atomic<bool> in_use{false};
     std::atomic<int64_t> last_health_check_ns{0}; // steady_clock ns; reset on release
+    std::mutex read_loop_mutex;
     std::future<void> read_loop_future;
     std::mutex handlers_mutex;
     std::unordered_set<uint64_t> timed_out_requests;
 
     struct UnaryHandler {
         std::shared_ptr<response_promise_t> promise;
-        std::shared_ptr<boost::asio::steady_timer> notify_timer; // Cancelled when response arrives
     };
     struct StreamingHandler {
         using HeaderCallback = std::function<void(const Response&)>;
@@ -96,7 +103,7 @@ struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
         ErrorCallback onError;
         CompleteCallback onComplete;
         std::shared_ptr<void_promise_t> done_promise;
-        std::shared_ptr<boost::asio::steady_timer> notify_timer; // Cancelled when done
+        bool stream_counted{false};
 
         StreamingHandler() = default;
         StreamingHandler(HeaderCallback h, ChunkCallback c, ErrorCallback e, CompleteCallback comp)

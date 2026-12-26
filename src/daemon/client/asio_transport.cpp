@@ -2,8 +2,8 @@
 #include <yams/daemon/client/asio_transport.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/client/ipc_wait_config.h>
-#include <yams/daemon/ipc/fsm_metrics_registry.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
+#include <yams/daemon/ipc/message_framing.h>
 
 #include <yams/daemon/client/ipc_failure.h>
 
@@ -79,200 +79,14 @@ bool isExpectedDisconnectMessage(const std::string& message) {
            message.find("ECONNRESET") != std::string::npos;
 }
 
-void retire_connection(const std::shared_ptr<AsioConnection>& conn, const char* reason) {
-    if (!conn) {
-        return;
-    }
-    conn->alive.store(false, std::memory_order_release);
-    conn->streaming_started.store(false, std::memory_order_relaxed);
-    conn->in_use.store(false, std::memory_order_release);
-    conn->cancel();
-    if (reason && *reason) {
-        spdlog::debug("AsioTransportAdapter: retired connection ({})", reason);
-    }
-}
-
 } // namespace
 
-AsioTransportAdapter::AsioTransportAdapter(const Options& opts) : opts_(opts) {
-    fsm_.enable_metrics(FsmMetricsRegistry::instance().enabled());
-}
+AsioTransportAdapter::AsioTransportAdapter(const Options& opts) : opts_(opts) {}
 
 boost::asio::awaitable<Result<std::shared_ptr<AsioConnection>>>
 AsioTransportAdapter::get_or_create_connection(const Options& opts) {
     auto pool = AsioConnectionPool::get_or_create(opts);
     co_return co_await pool->acquire();
-}
-
-awaitable<Result<std::unique_ptr<boost::asio::local::stream_protocol::socket>>>
-AsioTransportAdapter::async_connect_with_timeout(const std::filesystem::path& path,
-                                                 std::chrono::milliseconds timeout) {
-    // Check cancellation before proceeding
-    auto cs = co_await this_coro::cancellation_state;
-    if (cs.cancelled() != boost::asio::cancellation_type::none) {
-        co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
-    }
-
-    auto executor = opts_.executor ? *opts_.executor
-                                   : GlobalIOContext::instance().get_io_context().get_executor();
-    auto socket = std::make_unique<boost::asio::local::stream_protocol::socket>(executor);
-    boost::asio::local::stream_protocol::endpoint endpoint(path.string());
-
-    // Use error_code overload to avoid exceptions on Windows for Unix sockets
-    std::error_code exists_ec;
-    if (!std::filesystem::exists(path, exists_ec)) {
-        std::string msg = "Daemon not started (socket not found at '" + path.string() +
-                          "'). Set YAMS_DAEMON_SOCKET or update config (daemon.socket_path).";
-        spdlog::debug("AsioTransportAdapter preflight: {}", msg);
-        co_return Error{ErrorCode::NetworkError,
-                        formatIpcFailure(IpcFailureKind::SocketMissing, std::move(msg))};
-    }
-#ifndef _WIN32
-    {
-        struct stat st;
-        if (::stat(path.c_str(), &st) == 0) {
-            if (!S_ISSOCK(st.st_mode)) {
-                std::string msg = "Path exists but is not a socket: '" + path.string() + "'";
-                spdlog::debug("AsioTransportAdapter preflight: {}", msg);
-                co_return Error{ErrorCode::NetworkError,
-                                formatIpcFailure(IpcFailureKind::PathNotSocket, std::move(msg))};
-            }
-        }
-    }
-#endif
-    // Race connect against timeout using async_initiate (no experimental APIs)
-    using ConnectResult = std::tuple<boost::system::error_code>;
-    using RaceResult = std::variant<ConnectResult, bool>; // ConnectResult or timedOut
-
-    auto connect_result = co_await boost::asio::async_initiate<
-        decltype(use_awaitable), void(std::exception_ptr, RaceResult)>(
-        [&socket, &endpoint, executor, timeout](auto handler) mutable {
-            auto completed = std::make_shared<std::atomic<bool>>(false);
-            auto timer = std::make_shared<boost::asio::steady_timer>(executor);
-            timer->expires_after(timeout);
-
-            using HandlerT = std::decay_t<decltype(handler)>;
-            auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-            auto completion_exec = boost::asio::get_associated_executor(*handlerPtr, executor);
-
-            timer->async_wait([completed, handlerPtr,
-                               completion_exec](const boost::system::error_code& ec) mutable {
-                if (ec == boost::asio::error::operation_aborted)
-                    return;
-                if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                    boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                        std::move(h)(std::exception_ptr{},
-                                     RaceResult(std::in_place_index<1>, true));
-                    });
-                }
-            });
-
-            socket->async_connect(endpoint, [timer, completed, handlerPtr, completion_exec](
-                                                const boost::system::error_code& ec) mutable {
-                if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                    timer->cancel();
-                    boost::asio::post(completion_exec, [h = std::move(*handlerPtr), ec]() mutable {
-                        std::move(h)(std::exception_ptr{},
-                                     RaceResult(std::in_place_index<0>, ConnectResult{ec}));
-                    });
-                }
-            });
-        },
-        use_awaitable);
-
-    if (connect_result.index() == 1) {
-        socket->close();
-        co_return Error{
-            ErrorCode::Timeout,
-            formatIpcFailure(IpcFailureKind::Timeout,
-                             yams::format("Connection timeout (socket='{}')", path.string()))};
-    }
-
-    auto& [ec] = std::get<0>(connect_result);
-    if (ec) {
-        if (ec == boost::asio::error::connection_refused ||
-            ec == make_error_code(boost::system::errc::connection_refused)) {
-            co_return Error{
-                ErrorCode::NetworkError,
-                formatIpcFailure(
-                    IpcFailureKind::Refused,
-                    yams::format("Connection refused (socket='{}'). Is the daemon running? "
-                                 "Try 'yams daemon start' or verify daemon.socket_path.",
-                                 path.string()))};
-        }
-        co_return Error{ErrorCode::NetworkError,
-                        formatIpcFailure(IpcFailureKind::Other,
-                                         yams::format("Connection failed: {}", ec.message()))};
-    }
-
-    co_return std::move(socket);
-}
-
-awaitable<Result<std::vector<uint8_t>>>
-AsioTransportAdapter::async_read_exact(boost::asio::local::stream_protocol::socket& socket,
-                                       size_t size, std::chrono::milliseconds timeout) {
-    // Check cancellation before proceeding
-    auto cs = co_await this_coro::cancellation_state;
-    if (cs.cancelled() != boost::asio::cancellation_type::none) {
-        co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
-    }
-
-    auto buffer = std::make_shared<std::vector<uint8_t>>(size);
-    auto executor = co_await this_coro::executor;
-
-    // Race read against timeout using async_initiate (no experimental APIs)
-    using ReadResult = std::tuple<boost::system::error_code, std::size_t>;
-    using RaceResult = std::variant<ReadResult, bool>;
-
-    auto read_result = co_await boost::asio::async_initiate<decltype(use_awaitable),
-                                                            void(std::exception_ptr, RaceResult)>(
-        [&socket, buffer, executor, timeout](auto handler) mutable {
-            auto completed = std::make_shared<std::atomic<bool>>(false);
-            auto timer = std::make_shared<boost::asio::steady_timer>(executor);
-            timer->expires_after(timeout);
-
-            using HandlerT = std::decay_t<decltype(handler)>;
-            auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-            auto completion_exec = boost::asio::get_associated_executor(*handlerPtr, executor);
-
-            timer->async_wait([completed, handlerPtr,
-                               completion_exec](const boost::system::error_code& ec) mutable {
-                if (ec == boost::asio::error::operation_aborted)
-                    return;
-                if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                    boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                        std::move(h)(std::exception_ptr{},
-                                     RaceResult(std::in_place_index<1>, true));
-                    });
-                }
-            });
-
-            boost::asio::async_read(
-                socket, boost::asio::buffer(*buffer),
-                [timer, completed, handlerPtr, completion_exec,
-                 buffer](const boost::system::error_code& ec, std::size_t bytes) mutable {
-                    if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                        timer->cancel();
-                        boost::asio::post(completion_exec, [h = std::move(*handlerPtr), ec,
-                                                            bytes]() mutable {
-                            std::move(h)(std::exception_ptr{},
-                                         RaceResult(std::in_place_index<0>, ReadResult{ec, bytes}));
-                        });
-                    }
-                });
-        },
-        use_awaitable);
-
-    if (read_result.index() == 1) {
-        co_return Error{ErrorCode::Timeout, "Read timeout"};
-    }
-
-    auto& [ec, bytes_read] = std::get<0>(read_result);
-    if (ec) {
-        co_return Error{ErrorCode::NetworkError, "Read failed: " + detail::describeReadError(ec)};
-    }
-
-    co_return std::move(*buffer);
 }
 
 namespace {
@@ -299,7 +113,15 @@ public:
     ~InflightRequest() {
         {
             std::lock_guard<std::mutex> lk(conn_->handlers_mutex);
-            if (conn_->handlers.erase(id_) > 0) {
+            if (auto it = conn_->handlers.find(id_); it != conn_->handlers.end()) {
+                if (it->second.streaming && it->second.streaming->stream_counted) {
+                    auto prev = conn_->active_streams.load(std::memory_order_relaxed);
+                    while (prev > 0 && !conn_->active_streams.compare_exchange_weak(
+                                           prev, prev - 1, std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+                    }
+                }
+                conn_->handlers.erase(it);
                 // Unanswered: let the read loop recognize a late response.
                 if (conn_->timed_out_requests.size() >= 256) {
                     conn_->timed_out_requests.clear();
@@ -458,7 +280,7 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
         if (response_future.wait_for(0ms) == std::future_status::ready) {
             auto result = response_future.get();
             if (!opts_.poolEnabled) {
-                retire_connection(conn, "single-use request complete");
+                pool->retire_connection(conn, "single-use request complete");
             }
             if (ipc_wait_trace_enabled()) {
                 const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -477,7 +299,7 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
     }
 
     if (!opts_.poolEnabled) {
-        retire_connection(conn, "single-use request timeout");
+        pool->retire_connection(conn, "single-use request timeout");
     }
     if (ipc_wait_trace_enabled()) {
         const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -624,11 +446,7 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
 
         auto wres = co_await conn->async_write_frame(std::move(frame));
         if (!wres) {
-            if (pool) {
-                pool->retire_connection(conn, wres.error().message.c_str());
-            } else {
-                retire_connection(conn, wres.error().message.c_str());
-            }
+            pool->retire_connection(conn, wres.error().message.c_str());
             forwardAttemptError();
             co_return wres.error();
         }
@@ -660,11 +478,7 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
             if (done_future.wait_for(0ms) == std::future_status::ready) {
                 auto result = done_future.get();
                 if (!opts_.poolEnabled) {
-                    if (pool) {
-                        pool->retire_connection(conn, "single-use streaming request complete");
-                    } else {
-                        retire_connection(conn, "single-use streaming request complete");
-                    }
+                    pool->retire_connection(conn, "single-use streaming request complete");
                 }
                 if (ipc_wait_trace_enabled()) {
                     const auto elapsed_ms =
@@ -686,11 +500,7 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
                                         err_msg.find("Connection closed") != std::string::npos;
 
                     if (is_eof_error) {
-                        if (pool) {
-                            pool->retire_connection(conn, err_msg.c_str());
-                        } else {
-                            retire_connection(conn, err_msg.c_str());
-                        }
+                        pool->retire_connection(conn, err_msg.c_str());
                         spdlog::debug("Connection error detected, retrying with fresh connection");
                         break;
                     }
@@ -705,11 +515,7 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
         }
 
         if (is_timed_out()) {
-            if (pool) {
-                pool->retire_connection(conn, "Streaming request timeout");
-            } else {
-                retire_connection(conn, "Streaming request timeout");
-            }
+            pool->retire_connection(conn, "Streaming request timeout");
             if (ipc_wait_trace_enabled()) {
                 const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                             std::chrono::steady_clock::now() - stream_wait_start)

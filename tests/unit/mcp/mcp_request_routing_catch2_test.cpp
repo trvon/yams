@@ -6,8 +6,8 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
-#include <yams/mcp/mcp_server.h>
 #include "../../common/test_helpers_catch2.h"
+#include <yams/mcp/mcp_server.h>
 
 #include <cstdlib>
 
@@ -110,5 +110,30 @@ TEST_CASE("MCP routing logging/setLevel honors extension gating",
         REQUIRE(out["error"]["message"].is_string());
         CHECK(out["error"]["message"].get<std::string>().find("extensions disabled") !=
               std::string::npos);
+    }
+
+    SECTION("shutdown enforces ShutdownRequested and exit clears keep-running flag") {
+        std::atomic<bool> keepRunning{true};
+        auto serverWithFlag =
+            std::make_shared<MCPServer>(std::make_unique<NullTransport>(), &keepRunning);
+
+        json shutdownReq = {{"jsonrpc", "2.0"}, {"id", 20}, {"method", "shutdown"}};
+        auto shutdownRes = serverWithFlag->handleRequestPublic(shutdownReq);
+        REQUIRE(shutdownRes.has_value());
+        CHECK(shutdownRes.value().contains("result"));
+
+        // Non-exit requests after shutdown must be rejected with INVALID_REQUEST (-32600).
+        json postShutdownPing = {{"jsonrpc", "2.0"}, {"id", 21}, {"method", "ping"}};
+        auto pingRes = serverWithFlag->handleRequestPublic(postShutdownPing);
+        REQUIRE(pingRes.has_value());
+        REQUIRE(pingRes.value().contains("error"));
+        CHECK(pingRes.value()["error"]["code"] == -32600);
+
+        // Exit notification must clear externalShutdown_ (keep-running polarity -> false).
+        json exitReq = {{"jsonrpc", "2.0"}, {"method", "exit"}};
+        auto exitRes = serverWithFlag->handleRequestPublic(exitReq);
+        CHECK_FALSE(exitRes.has_value());
+        CHECK_FALSE(keepRunning.load(std::memory_order_acquire));
+        CHECK_FALSE(serverWithFlag->isRunning());
     }
 }

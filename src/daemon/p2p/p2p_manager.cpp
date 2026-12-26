@@ -648,6 +648,14 @@ public:
         if (started_) {
             return Result<void>();
         }
+        // If stop() was triggered from reconnectThread_ or an inbound handler thread, it deferred
+        // joining/teardown to an external thread. Refuse to overwrite a live listener/joinable
+        // thread (which would invoke std::terminate()) until external stop() drains them.
+        if (reconnectThread_.joinable() || listener_) {
+            return Error{ErrorCode::InvalidState,
+                         "p2p manager stop is pending; call stop() from an external thread before "
+                         "restarting"};
+        }
         cancelSignal_->store(false, std::memory_order_release);
         if (!isClientOnly()) {
             auto identity = TlsIdentity::fromPrivateKeyPem(options_.nodeId, options_.privateKeyPem);

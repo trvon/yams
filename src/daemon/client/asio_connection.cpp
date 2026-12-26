@@ -17,6 +17,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include "async_timeout.hpp"
 #include "transport_disconnect.h"
 
 namespace yams::daemon {
@@ -250,58 +251,22 @@ boost::asio::awaitable<Result<void>> AsioConnection::async_write_frame(std::vect
         spdlog::debug("AsioConnection::async_write_frame: writing {} frames, {} bytes total",
                       frames, batched);
 
-        // Race write against timeout using async_initiate (no experimental APIs)
+        // Race write against timeout via shared asyncWithTimeout helper.
         // Note: After this co_await, we are no longer on the strand! The next loop iteration
         // will re-acquire it before accessing write_queue.
         auto executor = co_await this_coro::executor;
-        auto timeout = opts.requestTimeout;
-
         using WriteResult = std::tuple<boost::system::error_code, std::size_t>;
-        using RaceResult = std::variant<WriteResult, bool>; // WriteResult or timedOut
-
-        auto write_result = co_await boost::asio::async_initiate<
-            decltype(use_awaitable), void(std::exception_ptr, RaceResult)>(
-            [this, buffers, frames_batch, executor, timeout](auto handler) mutable {
-                auto completed = std::make_shared<std::atomic<bool>>(false);
-                auto timer = std::make_shared<boost::asio::steady_timer>(executor);
-                timer->expires_after(timeout);
-
-                using HandlerT = std::decay_t<decltype(handler)>;
-                auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-                auto completion_exec = boost::asio::get_associated_executor(*handlerPtr, executor);
-
-                // Timer handler
-                timer->async_wait([completed, handlerPtr,
-                                   completion_exec](const boost::system::error_code& ec) mutable {
-                    if (ec == boost::asio::error::operation_aborted)
-                        return;
-                    if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                        boost::asio::post(completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                            std::move(h)(std::exception_ptr{},
-                                         RaceResult(std::in_place_index<1>, true));
-                        });
-                    }
-                });
-
-                // Write handler
+        auto write_result = co_await detail::asyncWithTimeout<WriteResult>(
+            executor, opts.requestTimeout, [this, buffers, frames_batch](auto complete) mutable {
                 boost::asio::async_write(
                     *socket, *buffers,
-                    [timer, completed, handlerPtr, completion_exec, buffers,
+                    [complete = std::move(complete), buffers,
                      frames_batch](const boost::system::error_code& ec, std::size_t bytes) mutable {
-                        if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                            timer->cancel();
-                            boost::asio::post(completion_exec,
-                                              [h = std::move(*handlerPtr), ec, bytes]() mutable {
-                                                  std::move(h)(std::exception_ptr{},
-                                                               RaceResult(std::in_place_index<0>,
-                                                                          WriteResult{ec, bytes}));
-                                              });
-                        }
+                        complete(WriteResult{ec, bytes});
                     });
-            },
-            use_awaitable);
+            });
 
-        if (write_result.index() == 1) {
+        if (!write_result.has_value()) {
             spdlog::error("AsioConnection::async_write_frame: write timeout after {}ms",
                           opts.requestTimeout.count());
             {
@@ -313,7 +278,7 @@ boost::asio::awaitable<Result<void>> AsioConnection::async_write_frame(std::vect
             co_return Error{ErrorCode::Timeout, "Write timeout"};
         }
 
-        auto& [write_ec, result] = std::get<0>(write_result);
+        auto& [write_ec, result] = *write_result;
         if (write_ec) {
             if (detail::isExpectedDisconnectError(write_ec)) {
                 spdlog::debug(

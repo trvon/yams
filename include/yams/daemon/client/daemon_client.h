@@ -253,7 +253,7 @@ private:
     // Internal implementation
     class Impl;
     std::shared_ptr<Impl> pImpl;
-    ClientConfig config_;
+    const ClientConfig& clientConfig() const;
 
     // Generic request sending
     boost::asio::awaitable<Result<Response>> sendRequest(const Request& req);

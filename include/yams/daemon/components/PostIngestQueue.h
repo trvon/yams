@@ -24,6 +24,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <yams/core/fsm_helpers.h>
 #include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/ExtractionRouter.h>
 #include <yams/daemon/components/InternalEventBus.h>
@@ -500,9 +501,12 @@ private:
     DrainCallback drainCallback_ YAMS_GUARDED_BY(configMutex_);
     LexicalDeltaCommittedCallback lexicalDeltaCommittedCallback_ YAMS_GUARDED_BY(configMutex_);
 
+    enum class QueueLifecycle : std::uint8_t { Idle, Running, Stopping, Stopped };
+
     // Lifecycle & stage state
     mutable std::mutex lifecycleMutex_;
     std::condition_variable lifecycleCv_;
+    yams::core::AtomicFsm<QueueLifecycle> lifecycle_{QueueLifecycle::Idle};
     std::atomic<bool> stop_{false};
     std::atomic<bool> knowledgeGraphEnabled_{true};
     std::atomic<bool> wasActive_{false};

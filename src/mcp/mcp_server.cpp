@@ -189,6 +189,11 @@ MessageResult MCPServer::handleRequest(const json& request) {
 #endif
     auto id = request.value("id", json{});
     registerCancelable(id);
+    struct CancelableGuard {
+        MCPServer* server;
+        const json* idPtr;
+        ~CancelableGuard() { server->unregisterCancelable(*idPtr); }
+    } cancelGuard{this, &id};
     try {
         // Extract method and params
         std::string method = request.value("method", "");
@@ -218,6 +223,11 @@ boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& 
 #endif
     auto id = request.value("id", json{});
     registerCancelable(id);
+    struct CancelableGuard {
+        MCPServer* server;
+        const json* idPtr;
+        ~CancelableGuard() { server->unregisterCancelable(*idPtr); }
+    } cancelGuard{this, &id};
     try {
         std::string method = request.value("method", "");
         json params = request.value("params", json::object());
