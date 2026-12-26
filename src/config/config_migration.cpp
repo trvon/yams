@@ -211,9 +211,16 @@ Result<void> ConfigMigrator::migrateToLatest(const fs::path& configPath, bool cr
     auto writeResult = writeTomlConfig(configPath, mergedConfig, latest);
     if (!writeResult) {
         // Restore backup if write failed
-        if (!backupPath.empty() && fs::exists(backupPath)) {
-            fs::copy(backupPath, configPath, fs::copy_options::overwrite_existing);
-            spdlog::error("Migration failed, restored backup");
+        std::error_code existsEc;
+        if (!backupPath.empty() && fs::exists(backupPath, existsEc) && !existsEc) {
+            std::error_code copyEc;
+            fs::copy(backupPath, configPath, fs::copy_options::overwrite_existing, copyEc);
+            if (copyEc) {
+                spdlog::error("Migration failed and backup restore also failed: {}",
+                              copyEc.message());
+            } else {
+                spdlog::error("Migration failed, restored backup");
+            }
         }
         return writeResult;
     }
