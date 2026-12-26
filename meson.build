@@ -303,12 +303,16 @@ else
 endif
 
 if host_machine.system() == 'linux'
-  # Read-only relocations and immediate binding
+  # Read-only relocations, immediate binding, and explicit non-executable stack
+  # (lld/mold omit PT_GNU_STACK unless -z noexecstack is passed explicitly).
   if cpp.has_link_argument('-Wl,-z,relro')
     hardening_link_args += '-Wl,-z,relro'
   endif
   if cpp.has_link_argument('-Wl,-z,now')
     hardening_link_args += '-Wl,-z,now'
+  endif
+  if cpp.has_link_argument('-Wl,-z,noexecstack')
+    hardening_link_args += '-Wl,-z,noexecstack'
   endif
 endif
 
