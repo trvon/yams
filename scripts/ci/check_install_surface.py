@@ -177,7 +177,8 @@ class ElfInspector:
         phdrs = run([self.readelf, "-W", "-l", str(path)], check=False)
         has_interp = re.search(r"^\s*INTERP\s", phdrs, re.M) is not None
         info.relro = re.search(r"^\s*GNU_RELRO\s", phdrs, re.M) is not None
-        stack = re.search(r"^\s*GNU_STACK\s.*\s(R?W?E?)\s+0x[0-9a-f]+\s*$", phdrs, re.M)
+        # GNU ld emits p_align=0x10 ("0x10"), whereas lld emits p_align=0 ("0").
+        stack = re.search(r"^\s*GNU_STACK\s.*\s(R?W?E?)\s+(?:0x)?[0-9a-fA-F]+\s*$", phdrs, re.M)
         info.nx = bool(stack) and "E" not in stack.group(1)
 
         dyn = run([self.readelf, "-W", "-d", str(path)], check=False)
