@@ -5,69 +5,33 @@
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
-#include <deque>
 #include <exception>
 #include <iostream>
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <thread>
-
-// Platform-specific includes for non-blocking I/O
-#if defined(_WIN32)
-#include <windows.h>
-#elif !defined(YAMS_WASI)
-#include <poll.h>
-#include <unistd.h>
-#endif
 
 namespace yams::mcp {
 
-// Non-blocking send: enqueue message for writer thread
+// Non-blocking send: writer thread retired; unified outbound path in MCPServer handles ordering
 void StdioTransport::sendAsync(json message) {
     if (state_.load() != TransportState::Connected) {
         return;
     }
-    // Writer thread retired; fall back to immediate framed send
     send(message);
 }
-
-// Dedicated writer thread: drains queue and writes framed messages to stdout
-void StdioTransport::writerLoop() { /* retired */ }
 
 StdioTransport::StdioTransport() {
     // Process-global standard-stream configuration belongs to the executable entry point.
     // A transport can be embedded with redirected streams, so construction must preserve
     // the caller's stream buffers and synchronization policy.
-
-    // Configure receive timeout from environment, enforce a sane minimum
-    if (const auto env = yams::config::getenv_nonempty("YAMS_MCP_RECV_TIMEOUT_MS")) {
-        try {
-            recvTimeoutMs_ = std::stoi(*env);
-            if (recvTimeoutMs_ < 50)
-                recvTimeoutMs_ = 50;
-        } catch (...) { // NOLINT(bugprone-empty-catch)
-            // ignore and keep default
-        }
-    }
     state_.store(TransportState::Connected);
-    // Writer thread retired; unified outbound path in MCPServer handles ordering
-    writerRunning_.store(false);
 }
 
 StdioTransport::~StdioTransport() {
     state_.store(TransportState::Closing);
-    queueCv_.notify_all();
-    if (writerThread_.joinable()) {
-        try {
-            writerThread_.join();
-        } catch (...) { // NOLINT(bugprone-empty-catch)
-            // swallow any join exceptions
-        }
-    }
 }
 
 void StdioTransport::send(const json& message) {
@@ -111,72 +75,6 @@ void StdioTransport::sendSerialized(const std::string& payload) {
     auto& out = std::cout;
     out << payload << "\n";
     out.flush();
-}
-
-bool StdioTransport::isInputAvailable(int timeoutMs) const {
-#if defined(_WIN32)
-    // Windows: Prefer PeekNamedPipe for pipes, fallback to console wait
-    HANDLE stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
-    if (stdinHandle == INVALID_HANDLE_VALUE || stdinHandle == nullptr) {
-        return false;
-    }
-    DWORD fileType = GetFileType(stdinHandle);
-    if (fileType == FILE_TYPE_PIPE) {
-        DWORD bytesAvail = 0;
-        if (PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &bytesAvail, nullptr)) {
-            if (bytesAvail > 0)
-                return true;
-            // Simple timed wait: sleep for the timeout and check again once
-            if (timeoutMs > 0) {
-                Sleep(static_cast<DWORD>(timeoutMs));
-                bytesAvail = 0;
-                if (PeekNamedPipe(stdinHandle, nullptr, 0, nullptr, &bytesAvail, nullptr)) {
-                    return bytesAvail > 0;
-                }
-            }
-            return false;
-        }
-        // If PeekNamedPipe fails, fall back to a short sleep
-        if (timeoutMs > 0)
-            Sleep(static_cast<DWORD>(timeoutMs));
-        return false;
-    }
-    // Console input or unknown: WaitForSingleObject is acceptable
-    DWORD waitResult = WaitForSingleObject(stdinHandle, static_cast<DWORD>(timeoutMs));
-    return waitResult == WAIT_OBJECT_0;
-#elif defined(YAMS_WASI)
-    // WASI: no poll/PeekNamedPipe. Treat input availability as unknown; allow receive() to try.
-    (void)timeoutMs;
-    return true;
-#else
-    // Unix/Linux/macOS implementation using poll
-    struct pollfd fds;
-    fds.fd = STDIN_FILENO;
-    fds.events = POLLIN | POLLHUP;
-    fds.revents = 0;
-
-    int result = poll(&fds, 1, timeoutMs);
-
-    if (result == -1) {
-        if (errno == EINTR) {
-            // Signal interrupted, check shutdown
-            if (externalShutdown_ && !*externalShutdown_) {
-                return false;
-            }
-        }
-        return false;
-    } else if (result == 0) {
-        // Timeout - check shutdown
-        if (externalShutdown_ && !*externalShutdown_) {
-            return false;
-        }
-    }
-
-    // Treat POLLHUP as readable too.
-    // Some stdio clients can close stdin after writing, and C++ iostreams may still have
-    // buffered bytes to consume even if the fd no longer reports POLLIN.
-    return result > 0 && ((fds.revents & POLLIN) || (fds.revents & POLLHUP));
-#endif
 }
 
 MessageResult StdioTransport::receive() {

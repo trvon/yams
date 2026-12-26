@@ -11,6 +11,8 @@
 namespace yams::mcp {
 
 thread_local std::string MCPServer::tlsSessionId_;
+thread_local std::function<void(const std::string&, const nlohmann::json&)>
+    MCPServer::tlsHttpPublisher_;
 
 namespace {
 std::string requestIdKey(const nlohmann::json& id) {
@@ -41,6 +43,16 @@ void MCPServer::registerCancelable(const nlohmann::json& id) {
     std::string key = requestIdKey(id);
     if (cancelTokens_.find(key) == cancelTokens_.end()) {
         cancelTokens_[key] = std::make_shared<std::atomic<bool>>(false);
+    }
+}
+
+void MCPServer::unregisterCancelable(const nlohmann::json& id) {
+    if (id.is_null())
+        return;
+    std::lock_guard<std::mutex> lk(cancelMutex_);
+    const std::string key = requestIdKey(id);
+    if (activeRequestSlots_.find(key) == activeRequestSlots_.end()) {
+        cancelTokens_.erase(key);
     }
 }
 
@@ -117,12 +129,12 @@ void MCPServer::beginSessionContext(
     std::string sessionId,
     std::function<void(const std::string&, const nlohmann::json&)> publisher) {
     tlsSessionId_ = std::move(sessionId);
-    httpPublisher_ = std::move(publisher);
+    tlsHttpPublisher_ = std::move(publisher);
 }
 
 void MCPServer::endSessionContext() {
     tlsSessionId_.clear();
-    httpPublisher_ = nullptr;
+    tlsHttpPublisher_ = nullptr;
 }
 
 void MCPServer::notifyToolsListChanged() {

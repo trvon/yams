@@ -316,6 +316,7 @@ private:
     std::atomic<size_t> totalAcquired_{0};
     std::atomic<size_t> totalReleased_{0};
     std::atomic<size_t> failedAcquisitions_{0};
+    bool initialized_{false};
     std::atomic<bool> shutdown_{false};
     std::atomic<bool> acquireInterrupted_{false};
     std::atomic<uint64_t> currentGeneration_{0}; // PBI-079: Incremented on refreshAll()
