@@ -1,6 +1,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <yams/common/fs_utils.h>
+#include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/checked_arithmetic.h>
 #include <yams/crypto/hasher.h>
@@ -510,10 +511,8 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
 
     // Write to a unique sibling temp file and atomically rename on full success so a mid-stream
     // chunk failure or I/O error never leaves a truncated/corrupt file at outputPath.
-    static std::atomic<uint64_t> tempCounter{0};
-    const auto tempName = outputPath.filename().string() + ".yams_reconstruct_" +
-                          std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed)) +
-                          ".tmp";
+    const auto tempName = "." + outputPath.filename().string() + ".yams_reconstruct_" +
+                          common::detail::randomTempSuffixHex() + ".tmp";
     const auto tempPath = outputPath.parent_path() / tempName;
 
     struct TempFileGuard {
@@ -633,6 +632,8 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
                                               manifest.fileSize, totalWritten)});
     }
 
+#ifndef _WIN32
+    (void)common::fsyncFile(tempPath);
     std::error_code renameEc;
     std::filesystem::rename(tempPath, outputPath, renameEc);
     if (renameEc) {
@@ -640,6 +641,16 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
                                                              outputPath.string() + ": " +
                                                              renameEc.message()});
     }
+#else
+    DWORD winErr = 0;
+    const auto srcW = tempPath.wstring();
+    const auto dstW = outputPath.wstring();
+    if (!common::detail::moveFileReplaceWithRetryWin32(srcW.c_str(), dstW.c_str(), winErr)) {
+        return Result<void>(Error{ErrorCode::WriteError,
+                                  "Failed to publish reconstructed file " + outputPath.string() +
+                                      " (win32 err=" + std::to_string(winErr) + ")"});
+    }
+#endif
     tempGuard.active = false;
 
     spdlog::debug("Successfully reconstructed file {} ({} bytes)", manifest.fileHash.substr(0, 8),

@@ -791,12 +791,22 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
     // Double-check after acquiring lock. Never trust a 0-byte truncated existing object for
     // non-empty data, and when verifyReads is enabled heal bit-rotted existing objects on re-store.
     bool healExisting = false;
-    if (std::filesystem::exists(objectPath)) {
+    uint64_t existingSize = 0;
+    std::error_code existsEc;
+    const bool pathExists = std::filesystem::exists(objectPath, existsEc);
+    if (existsEc) {
+        pImpl->stats.failedOperations.fetch_add(1);
+        return Error{ErrorCode::IOError, "Failed to check object path: " + existsEc.message()};
+    }
+    if (pathExists) {
         std::error_code szEc;
-        const auto existingSize = std::filesystem::file_size(objectPath, szEc);
+        existingSize = std::filesystem::file_size(objectPath, szEc);
         if (szEc || (existingSize == 0 && !data.empty())) {
             spdlog::warn("Healing truncated/unreadable CAS object {} (existingSize={}, newSize={})",
                          hash, existingSize, data.size());
+            if (szEc) {
+                existingSize = 0;
+            }
             healExisting = true;
         } else if (pImpl->config.verifyReads && !hash.ends_with(".manifest")) {
             std::ifstream existingFile(objectPath, std::ios::binary);
@@ -824,9 +834,15 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
     auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/!healExisting);
 
     if (result) {
-        // Update statistics
-        pImpl->stats.totalObjects.fetch_add(1);
-        pImpl->stats.totalBytes.fetch_add(data.size());
+        // Update statistics without double-counting totalObjects when healing an existing file.
+        if (!healExisting) {
+            pImpl->stats.totalObjects.fetch_add(1);
+            pImpl->stats.totalBytes.fetch_add(data.size());
+        } else if (data.size() >= existingSize) {
+            pImpl->stats.totalBytes.fetch_add(data.size() - existingSize);
+        } else {
+            pImpl->stats.totalBytes.fetch_sub(existingSize - data.size());
+        }
         pImpl->stats.writeOperations.fetch_add(1);
         spdlog::debug("Stored object {} ({} bytes)", hash, data.size());
     } else {
