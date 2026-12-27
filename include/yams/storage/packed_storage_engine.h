@@ -40,6 +40,9 @@ struct PackedStorageConfig {
     bool verifyReads = false;
     /// Dead-byte fraction threshold for segment compaction in `compact()`.
     double compactionDeadRatio = 0.35;
+    /// When true, open without mutating disk (no mkdir, no torn-tail truncation, no writer fd,
+    /// no background WAL thread). Write/remove/compact calls return PermissionDenied.
+    bool readOnly = false;
 };
 
 struct PackedStorageMetrics {
@@ -76,6 +79,7 @@ public:
     Result<bool> exists(std::string_view hash) const noexcept override;
     Result<void> remove(std::string_view hash) override;
     Result<uint64_t> getBlockSize(std::string_view hash) const override;
+    Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const override;
 
     std::future<Result<void>> storeAsync(std::string_view hash,
                                          std::span<const std::byte> data) override;
@@ -99,6 +103,7 @@ public:
 
     Result<void> verifyStorage() const override;
     Result<void> compactStorage() override;
+    bool supportsPackedSegments() const noexcept override { return true; }
     bool isVerifyReadsEnabled() const noexcept override;
     std::optional<std::filesystem::path> storageBasePath() const override;
 

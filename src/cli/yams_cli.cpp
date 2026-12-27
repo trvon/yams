@@ -1320,6 +1320,9 @@ Result<void> YamsCLI::initializeStorage() {
         api::ContentStoreBuilder builder;
         builder.withStoragePath(dataPath_ / "storage").withChunkSize(DEFAULT_CHUNK_SIZE);
         auto compressionConfig = loadCompressionConfig();
+        daemon::DaemonConfig packedCfg;
+        packedCfg.configFilePath = getConfigPath();
+        daemon::ConfigResolver::resolveStoragePackedPolicy(packedCfg);
 
         if (storageDecision.value().storageEngineOverride) {
             builder.withStorageEngine(storageDecision.value().storageEngineOverride)
@@ -1329,10 +1332,13 @@ Result<void> YamsCLI::initializeStorage() {
                 .withDeduplication(true)
                 .withIntegrityChecks(true);
         } else {
-            // Load compression settings from config
+            // Load compression and opt-in packed storage settings from config
             builder.withCompression(compressionConfig.enable)
                 .withCompressionType(compressionConfig.algorithm)
                 .withCompressionLevel(compressionConfig.level)
+                .withPackedStorage(packedCfg.packedStorage.enabled)
+                .withPackMaxObjectBytes(packedCfg.packedStorage.maxObjectBytes)
+                .withPackSegmentBytes(packedCfg.packedStorage.segmentBytes)
                 .withDeduplication(true)
                 .withIntegrityChecks(true);
         }

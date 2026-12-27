@@ -3,6 +3,7 @@
 #include <yams/compression/compression_header.h>
 #include <yams/storage/block_reference_repair.h>
 #include <yams/storage/reference_counter.h>
+#include <yams/storage/storage_engine.h>
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
@@ -263,7 +264,7 @@ Result<BlockRefsRepairResult> repairBlockReferences(const fs::path& objectsPath,
     BlockRefsRepairResult result;
 
     std::error_code ec;
-    if (!fs::exists(objectsPath, ec)) {
+    if (options.storageEngine == nullptr && !fs::exists(objectsPath, ec)) {
         return Error{ErrorCode::NotFound, "Objects directory not found: " + objectsPath.string()};
     }
     if (!fs::exists(refsDbPath, ec)) {
@@ -274,8 +275,12 @@ Result<BlockRefsRepairResult> repairBlockReferences(const fs::path& objectsPath,
             result.rebuilt = true;
             return result;
         }
-        auto rebuildRes = rebuildReferenceDatabase(refsDbPath, objectsPath, options.manifestsPath,
-                                                   options.metadataDbPath);
+        auto rebuildRes =
+            options.storageEngine != nullptr
+                ? rebuildReferenceDatabase(refsDbPath, *options.storageEngine,
+                                           options.metadataDbPath)
+                : rebuildReferenceDatabase(refsDbPath, objectsPath, options.manifestsPath,
+                                           options.metadataDbPath);
         if (!rebuildRes) {
             return rebuildRes.error();
         }
@@ -374,108 +379,80 @@ Result<BlockRefsRepairResult> repairBlockReferences(const fs::path& objectsPath,
         return failBatch(r.error());
     }
 
-    std::vector<std::byte> headerBuffer(compression::CompressionHeader::SIZE);
-    const fs::directory_iterator end;
-
-    // StorageEngine writes each object to <storage>/temp and fsync+renames it into
-    // objects/<prefix>/<suffix>, so every file under objects/ is complete. Only names that are
-    // not storage keys (strays, editor files, interrupted foreign copies) need to be filtered.
-    auto shards = fs::directory_iterator(objectsPath, ec);
-    if (ec) {
-        return failBatch(Error{ErrorCode::IOError, "Failed to list objects directory " +
-                                                       objectsPath.string() + ": " + ec.message()});
-    }
-    for (; shards != end; shards.increment(ec)) {
-        if (ec) {
-            break;
-        }
-        const fs::path shardPath = shards->path();
-        std::error_code shardEc;
-        if (!shards->is_directory(shardEc) || shardEc) {
-            result.entriesIgnored++;
-            continue;
-        }
-
-        auto files = fs::directory_iterator(shardPath, shardEc);
-        if (shardEc) {
-            // The shard vanished (or became unreadable) after it was listed.
-            result.entriesIgnored++;
-            continue;
-        }
-        for (; files != end; files.increment(shardEc)) {
-            if (shardEc) {
+    auto recordRowOutcome = [&](RowOutcome outcome) {
+        switch (outcome) {
+            case RowOutcome::Updated:
+                result.blocksUpdated++;
+                if (!dryRun) {
+                    batchUpdated++;
+                }
                 break;
-            }
-            const fs::path objectPath = files->path();
-            std::error_code fileEc;
-            if (!files->is_regular_file(fileEc) || fileEc) {
-                result.entriesIgnored++;
-                continue;
-            }
-            const std::string blockHash = storageHashFromObjectPath(objectsPath, objectPath);
+            case RowOutcome::Unchanged:
+            case RowOutcome::NoRow:
+                result.blocksSkipped++;
+                break;
+            case RowOutcome::Rejected:
+                result.errors++;
+                break;
+        }
+    };
+
+    if (options.storageEngine != nullptr) {
+        auto keysRes = options.storageEngine->list();
+        if (!keysRes) {
+            return failBatch(keysRes.error());
+        }
+        for (const auto& blockHash : keysRes.value()) {
             if (!isValidStorageKey(blockHash) || isManifestKey(blockHash)) {
                 result.entriesIgnored++;
                 continue;
             }
-
-            const auto rawSize = fs::file_size(objectPath, fileEc);
-            if (fileEc) {
-                if (fileEc == std::errc::no_such_file_or_directory) {
-                    result.entriesIgnored++; // removed (e.g. by GC) after it was listed
+            auto sizesRes = options.storageEngine->getBlockSizes(blockHash);
+            if (!sizesRes) {
+                if (sizesRes.error().code == ErrorCode::ChunkNotFound) {
+                    result.entriesIgnored++;
                     continue;
                 }
                 result.blocksScanned++;
                 result.errors++;
-                spdlog::warn("Block refs repair: cannot get size for {}: {}",
-                             blockHash.substr(0, 8), fileEc.message());
+                spdlog::warn("Block refs repair: cannot probe sizes for {}: {}",
+                             blockHash.substr(0, 8), sizesRes.error().message);
             } else {
                 result.blocksScanned++;
-                const auto diskSize = static_cast<int64_t>(rawSize);
-                const auto readSize =
-                    uncompressedSizeOf(objectPath, diskSize, headerBuffer, result);
-                if (!readSize) {
-                    // Unreadable (permissions, I/O error): leave its row alone.
+                const auto& info = sizesRes.value();
+                constexpr uint64_t kMaxInt64 =
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+                if (info.storedBytes > kMaxInt64 || info.uncompressedBytes > kMaxInt64) {
                     result.errors++;
-                    spdlog::warn("Block refs repair: cannot read header of {}; row left unchanged",
-                                 blockHash.substr(0, 8));
-                    continue;
-                }
-                const int64_t uncompressedSize = *readSize;
-                result.totalDiskBytes += static_cast<uint64_t>(diskSize);
-                result.totalUncompressedBytes += static_cast<uint64_t>(uncompressedSize);
+                    spdlog::warn("Block refs repair: size overflow for {} (stored={}, uncomp={})",
+                                 blockHash.substr(0, 8), info.storedBytes, info.uncompressedBytes);
+                } else {
+                    if (info.compressed) {
+                        result.compressedBlocks++;
+                    } else {
+                        result.uncompressedBlocks++;
+                    }
+                    const auto diskSize = static_cast<int64_t>(info.storedBytes);
+                    const auto uncompressedSize = static_cast<int64_t>(info.uncompressedBytes);
+                    result.totalDiskBytes += info.storedBytes;
+                    result.totalUncompressedBytes += info.uncompressedBytes;
 
-                // Match rebuildReferenceDatabase()'s 1-byte sentinel for 0-byte objects so
-                // CHECK (block_size > 0) does not trigger SQLITE_CONSTRAINT.
-                const int64_t trackedDisk = std::max<int64_t>(1, diskSize);
-                const int64_t trackedUncompressed =
-                    std::max<int64_t>(trackedDisk, uncompressedSize);
+                    const int64_t trackedDisk = std::max<int64_t>(1, diskSize);
+                    const int64_t trackedUncompressed =
+                        std::max<int64_t>(trackedDisk, uncompressedSize);
 
-                auto outcome = reconcileRow(db.get(), select, updateStmt.get(), blockHash,
-                                            trackedDisk, trackedUncompressed, delta);
-                if (!outcome) {
-                    return failBatch(outcome.error());
-                }
-                switch (outcome.value()) {
-                    case RowOutcome::Updated:
-                        result.blocksUpdated++;
-                        if (!dryRun) {
-                            batchUpdated++;
-                        }
-                        break;
-                    case RowOutcome::Unchanged:
-                    case RowOutcome::NoRow:
-                        result.blocksSkipped++;
-                        break;
-                    case RowOutcome::Rejected:
-                        result.errors++;
-                        break;
+                    auto outcome = reconcileRow(db.get(), select, updateStmt.get(), blockHash,
+                                                trackedDisk, trackedUncompressed, delta);
+                    if (!outcome) {
+                        return failBatch(outcome.error());
+                    }
+                    recordRowOutcome(outcome.value());
                 }
             }
 
             if (options.progress && result.blocksScanned % 1000 == 0) {
                 options.progress(result.blocksScanned, std::max(approxTotal, result.blocksScanned));
             }
-
             if (++inBatch < batchSize) {
                 continue;
             }
@@ -494,14 +471,126 @@ Result<BlockRefsRepairResult> repairBlockReferences(const fs::path& objectsPath,
                 return failBatch(r.error());
             }
         }
-        if (shardEc) {
-            // The shard vanished part way through its listing.
-            result.entriesIgnored++;
+    } else {
+        std::vector<std::byte> headerBuffer(compression::CompressionHeader::SIZE);
+        const fs::directory_iterator end;
+
+        // StorageEngine writes each object to <storage>/temp and fsync+renames it into
+        // objects/<prefix>/<suffix>, so every file under objects/ is complete. Only names that are
+        // not storage keys (strays, editor files, interrupted foreign copies) need to be filtered.
+        auto shards = fs::directory_iterator(objectsPath, ec);
+        if (ec) {
+            return failBatch(Error{ErrorCode::IOError, "Failed to list objects directory " +
+                                                           objectsPath.string() + ": " +
+                                                           ec.message()});
         }
-    }
-    if (ec) {
-        return failBatch(Error{ErrorCode::IOError, "Failed to list objects directory " +
-                                                       objectsPath.string() + ": " + ec.message()});
+        for (; shards != end; shards.increment(ec)) {
+            if (ec) {
+                break;
+            }
+            const fs::path shardPath = shards->path();
+            std::error_code shardEc;
+            if (!shards->is_directory(shardEc) || shardEc) {
+                result.entriesIgnored++;
+                continue;
+            }
+
+            auto files = fs::directory_iterator(shardPath, shardEc);
+            if (shardEc) {
+                // The shard vanished (or became unreadable) after it was listed.
+                result.entriesIgnored++;
+                continue;
+            }
+            for (; files != end; files.increment(shardEc)) {
+                if (shardEc) {
+                    break;
+                }
+                const fs::path objectPath = files->path();
+                std::error_code fileEc;
+                if (!files->is_regular_file(fileEc) || fileEc) {
+                    result.entriesIgnored++;
+                    continue;
+                }
+                const std::string blockHash = storageHashFromObjectPath(objectsPath, objectPath);
+                if (!isValidStorageKey(blockHash) || isManifestKey(blockHash)) {
+                    result.entriesIgnored++;
+                    continue;
+                }
+
+                const auto rawSize = fs::file_size(objectPath, fileEc);
+                if (fileEc) {
+                    if (fileEc == std::errc::no_such_file_or_directory) {
+                        result.entriesIgnored++; // removed (e.g. by GC) after it was listed
+                        continue;
+                    }
+                    result.blocksScanned++;
+                    result.errors++;
+                    spdlog::warn("Block refs repair: cannot get size for {}: {}",
+                                 blockHash.substr(0, 8), fileEc.message());
+                } else {
+                    result.blocksScanned++;
+                    const auto diskSize = static_cast<int64_t>(rawSize);
+                    const auto readSize =
+                        uncompressedSizeOf(objectPath, diskSize, headerBuffer, result);
+                    if (!readSize) {
+                        // Unreadable (permissions, I/O error): leave its row alone.
+                        result.errors++;
+                        spdlog::warn(
+                            "Block refs repair: cannot read header of {}; row left unchanged",
+                            blockHash.substr(0, 8));
+                        continue;
+                    }
+                    const int64_t uncompressedSize = *readSize;
+                    result.totalDiskBytes += static_cast<uint64_t>(diskSize);
+                    result.totalUncompressedBytes += static_cast<uint64_t>(uncompressedSize);
+
+                    // Match rebuildReferenceDatabase()'s 1-byte sentinel for 0-byte objects so
+                    // CHECK (block_size > 0) does not trigger SQLITE_CONSTRAINT.
+                    const int64_t trackedDisk = std::max<int64_t>(1, diskSize);
+                    const int64_t trackedUncompressed =
+                        std::max<int64_t>(trackedDisk, uncompressedSize);
+
+                    auto outcome = reconcileRow(db.get(), select, updateStmt.get(), blockHash,
+                                                trackedDisk, trackedUncompressed, delta);
+                    if (!outcome) {
+                        return failBatch(outcome.error());
+                    }
+                    recordRowOutcome(outcome.value());
+                }
+
+                if (options.progress && result.blocksScanned % 1000 == 0) {
+                    options.progress(result.blocksScanned,
+                                     std::max(approxTotal, result.blocksScanned));
+                }
+
+                if (++inBatch < batchSize) {
+                    continue;
+                }
+                inBatch = 0;
+                const bool cancel = options.shouldContinue && !options.shouldContinue();
+                if (auto r = commitBatch(/*last=*/cancel); !r) {
+                    return failBatch(r.error());
+                }
+                if (cancel) {
+                    return Error{ErrorCode::OperationCancelled,
+                                 "Block refs repair canceled after scanning " +
+                                     std::to_string(result.blocksScanned) + " blocks; " +
+                                     std::to_string(committedUpdated) + " updates committed"};
+                }
+                if (auto r = beginBatch(); !r) {
+                    return failBatch(r.error());
+                }
+            }
+            if (shardEc) {
+                // The shard vanished part way through its listing.
+                result.entriesIgnored++;
+            }
+        }
+        if (ec) {
+            return failBatch(Error{ErrorCode::IOError, "Failed to list objects directory " +
+                                                           objectsPath.string() + ": " +
+                                                           ec.message()});
+        }
     }
 
     if (auto r = commitBatch(/*last=*/true); !r) {

@@ -2423,3 +2423,125 @@ TEST_CASE("Mobile C ABI hardening: dual views, non-UTF-8 JSON, UINT32_MAX paging
 
     yams_mobile_context_destroy(ctx);
 }
+
+TEST_CASE("mobile_context_packed_storage_flag_contract", "[mobile][packed]") {
+    namespace fs = std::filesystem;
+
+    SECTION("rejects unsupported flags and rejects packed flag in daemon mode") {
+        TempDirGuard guard(make_unique_temp_dir());
+        yams_mobile_context_t* ctx = nullptr;
+
+        auto cfg = yams_mobile_context_config_default();
+        cfg.working_directory = guard.path.c_str();
+        cfg.flags = (1U << 1U);
+        CHECK(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(ctx == nullptr);
+
+        cfg.flags = YAMS_MOBILE_FLAG_PACKED_STORAGE | (1U << 1U);
+        CHECK(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(ctx == nullptr);
+
+        cfg.backend_mode = YAMS_MOBILE_BACKEND_DAEMON;
+        cfg.flags = YAMS_MOBILE_FLAG_PACKED_STORAGE;
+        CHECK(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_INVALID_ARGUMENT);
+        CHECK(ctx == nullptr);
+    }
+
+    SECTION("default flags=0 stays loose CAS and packed flag reads legacy loose + writes .ypk") {
+        TempDirGuard guard(make_unique_temp_dir());
+        const fs::path looseNote = fs::path(guard.path) / "loose.txt";
+        const fs::path packedNote = fs::path(guard.path) / "packed.txt";
+        const std::string looseBody = "legacy loose mobile document body\n";
+        const std::string packedBody = "packed mobile document body with zstd\n";
+        {
+            std::ofstream out(looseNote, std::ios::binary | std::ios::trunc);
+            out << looseBody;
+        }
+        {
+            std::ofstream out(packedNote, std::ios::binary | std::ios::trunc);
+            out << packedBody;
+        }
+
+        // 1. Default flags = 0 must keep loose CAS (no storage/packs/ created).
+        std::string looseHash;
+        {
+            auto cfg = yams_mobile_context_config_default();
+            cfg.working_directory = guard.path.c_str();
+            cfg.flags = 0U;
+            yams_mobile_context_t* ctx = nullptr;
+            REQUIRE(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_OK);
+            REQUIRE(ctx != nullptr);
+
+            yams_mobile_document_store_request req{};
+            req.header = yams_mobile_request_header_default();
+            req.path = looseNote.c_str();
+            yams_mobile_string_view hashView{};
+            REQUIRE(yams_mobile_store_document(ctx, &req, &hashView) == YAMS_MOBILE_STATUS_OK);
+            looseHash.assign(hashView.data, hashView.length);
+            yams_mobile_string_view_destroy(&hashView);
+
+            yams_mobile_context_destroy(ctx);
+        }
+        CHECK_FALSE(fs::exists(fs::path(guard.path) / "storage" / "packs"));
+
+        // 2. Reopen with YAMS_MOBILE_FLAG_PACKED_STORAGE: writes .ypk and reads legacy loose.
+        std::string packedHash;
+        {
+            auto cfg = yams_mobile_context_config_default();
+            cfg.working_directory = guard.path.c_str();
+            cfg.flags = YAMS_MOBILE_FLAG_PACKED_STORAGE;
+            yams_mobile_context_t* ctx = nullptr;
+            REQUIRE(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_OK);
+            REQUIRE(ctx != nullptr);
+
+            yams_mobile_document_store_request req{};
+            req.header = yams_mobile_request_header_default();
+            req.path = packedNote.c_str();
+            yams_mobile_string_view hashView{};
+            REQUIRE(yams_mobile_store_document(ctx, &req, &hashView) == YAMS_MOBILE_STATUS_OK);
+            packedHash.assign(hashView.data, hashView.length);
+            yams_mobile_string_view_destroy(&hashView);
+
+            yams_mobile_context_destroy(ctx);
+        }
+
+        const fs::path packsDir = fs::path(guard.path) / "storage" / "packs";
+        REQUIRE(fs::exists(packsDir));
+        bool foundYpk = false;
+        for (const auto& entry : fs::directory_iterator(packsDir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".ypk") {
+                foundYpk = true;
+                break;
+            }
+        }
+        CHECK(foundYpk);
+
+        // 3. Reopen again with YAMS_MOBILE_FLAG_PACKED_STORAGE and verify both documents hydrate.
+        {
+            auto cfg = yams_mobile_context_config_default();
+            cfg.working_directory = guard.path.c_str();
+            cfg.flags = YAMS_MOBILE_FLAG_PACKED_STORAGE;
+            yams_mobile_context_t* ctx = nullptr;
+            REQUIRE(yams_mobile_context_create(&cfg, &ctx) == YAMS_MOBILE_STATUS_OK);
+            REQUIRE(ctx != nullptr);
+
+            auto verifyDoc = [&](const std::string& hash, const std::string& expected) {
+                yams_mobile_document_get_request getReq{};
+                getReq.header = yams_mobile_request_header_default();
+                getReq.document_hash = hash.c_str();
+                getReq.include_content = 1;
+                yams_mobile_document_get_result_t* res = nullptr;
+                REQUIRE(yams_mobile_get_document(ctx, &getReq, &res) == YAMS_MOBILE_STATUS_OK);
+                REQUIRE(res != nullptr);
+                const auto bodyView = yams_mobile_document_get_result_content(res);
+                REQUIRE(bodyView.data != nullptr);
+                CHECK(std::string(bodyView.data, bodyView.length) == expected);
+                yams_mobile_document_get_result_destroy(res);
+            };
+            verifyDoc(looseHash, looseBody);
+            verifyDoc(packedHash, packedBody);
+
+            yams_mobile_context_destroy(ctx);
+        }
+    }
+}

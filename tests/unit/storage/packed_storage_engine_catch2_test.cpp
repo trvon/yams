@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit, integrity, crash-recovery, and concurrency tests for PackedStorageEngine.
 
+#include <sqlite3.h>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -23,8 +24,10 @@
 #include <yams/api/content_store_builder.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/crypto/hasher.h>
+#include <yams/storage/block_reference_repair.h>
 #include <yams/storage/compressed_storage_engine.h>
 #include <yams/storage/packed_storage_engine.h>
+#include <yams/storage/reference_counter.h>
 #include <yams/storage/storage_engine.h>
 
 #include "../../common/test_helpers_catch2.h"
@@ -557,3 +560,298 @@ TEST_CASE("PackedStorageEngine: POSIX SIGKILL mid-write preserves 100% of commit
     }
 }
 #endif
+
+TEST_CASE("PackedStorageEngine: readOnly mode never mutates disk and rejects writes",
+          "[storage][packed][readonly][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_ro_");
+
+    // 1. Opening read-only on an empty directory must NOT create packs/ or any .ypk file.
+    {
+        PackedStorageConfig roCfg;
+        roCfg.basePath = tmp.path();
+        roCfg.readOnly = true;
+        PackedStorageEngine ro(roCfg);
+        CHECK_FALSE(std::filesystem::exists(tmp.path() / "packs"));
+        CHECK(ro.list().value().empty());
+        const auto data = makeBytes(64, 1);
+        const auto key = crypto::SHA256Hasher::hash(data);
+        auto storeRes = ro.store(key, data);
+        REQUIRE_FALSE(storeRes.has_value());
+        CHECK(storeRes.error().code == ErrorCode::PermissionDenied);
+        auto rmRes = ro.remove(key);
+        REQUIRE_FALSE(rmRes.has_value());
+        CHECK(rmRes.error().code == ErrorCode::PermissionDenied);
+        auto compRes = ro.compact();
+        REQUIRE_FALSE(compRes.has_value());
+        CHECK(compRes.error().code == ErrorCode::PermissionDenied);
+    }
+
+    // 2. Write a valid record, append torn trailing bytes, open read-only: file size must stay
+    //    untouched while the valid record remains readable.
+    const auto payload = makeBytes(512, 42);
+    const auto key = crypto::SHA256Hasher::hash(payload);
+    {
+        PackedStorageConfig rwCfg;
+        rwCfg.basePath = tmp.path();
+        rwCfg.fsyncOnCommit = true;
+        PackedStorageEngine rw(rwCfg);
+        REQUIRE(rw.store(key, payload).has_value());
+    }
+    const auto segPath = tmp.path() / "packs" / "pack_00000001.ypk";
+    {
+        std::ofstream out(segPath, std::ios::binary | std::ios::app);
+        const char garbage[19] = {'T', 'O', 'R', 'N', '_', 'T', 'A', 'I', 'L', 0};
+        out.write(garbage, sizeof(garbage));
+    }
+    const auto tornSize = std::filesystem::file_size(segPath);
+    {
+        PackedStorageConfig roCfg;
+        roCfg.basePath = tmp.path();
+        roCfg.readOnly = true;
+        PackedStorageEngine ro(roCfg);
+        CHECK(std::filesystem::file_size(segPath) == tornSize);
+        CHECK(ro.exists(key).value());
+        CHECK(ro.retrieve(key).value() == payload);
+        CHECK(ro.supportsPackedSegments());
+        // Read-only recovery must still populate stats & packed metrics from recovered index.
+        const auto roStats = ro.getStats();
+        CHECK(roStats.totalObjects.load() == 1u);
+        CHECK(roStats.totalBytes.load() == payload.size());
+        const auto roMetrics = ro.getPackedMetrics();
+        CHECK(roMetrics.packedObjects == 1u);
+        CHECK(roMetrics.packedBytes == payload.size());
+    }
+
+    // 3. StorageConfig::readOnly must not create directories and must reject mutations.
+    {
+        yams::test::TempDirGuard roLooseTmp("yams_loose_ro_");
+        const auto roBase = roLooseTmp.path() / "nonexistent_storage";
+        StorageConfig looseRoCfg;
+        looseRoCfg.basePath = roBase;
+        looseRoCfg.readOnly = true;
+        StorageEngine looseRo(looseRoCfg);
+        CHECK_FALSE(looseRo.supportsPackedSegments());
+        CHECK_FALSE(std::filesystem::exists(roBase));
+        auto stRes = looseRo.store(key, payload);
+        REQUIRE_FALSE(stRes.has_value());
+        CHECK(stRes.error().code == ErrorCode::PermissionDenied);
+        auto repRes = looseRo.replaceIfExists(key, payload);
+        REQUIRE_FALSE(repRes.has_value());
+        CHECK(repRes.error().code == ErrorCode::PermissionDenied);
+        auto cpRes = looseRo.compact();
+        REQUIRE_FALSE(cpRes.has_value());
+        CHECK(cpRes.error().code == ErrorCode::PermissionDenied);
+    }
+}
+
+TEST_CASE("PackedStorageEngine: getBlockSizes, combined getStats, and IContentStore accessor",
+          "[storage][packed][stats][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_sizes_stats_");
+    const auto storageDir = tmp.path() / "storage";
+
+    // Pre-populate a legacy loose object before enabling packed storage.
+    const auto looseData = makeBytes(2048, 7);
+    const auto looseKey = crypto::SHA256Hasher::hash(looseData);
+    {
+        StorageConfig looseCfg{.basePath = storageDir};
+        auto loose = createStorageEngine(looseCfg);
+        REQUIRE(loose->store(looseKey, looseData).has_value());
+    }
+
+    api::ContentStoreConfig cfg;
+    cfg.storagePath = storageDir;
+    cfg.enableCompression = true;
+    cfg.enablePackedStorage = true;
+    cfg.packMaxObjectBytes = 64 * 1024;
+    cfg.packSegmentBytes = 256 * 1024;
+    auto storeRes = api::ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(storeRes.has_value());
+    auto store = std::move(storeRes).value();
+
+    auto engine = store->getStorageEngine();
+    REQUIRE(engine != nullptr);
+
+    // Highly compressible small payload stored into pack tier through CompressedStorageEngine.
+    std::vector<std::byte> compressible(8192, std::byte{'A'});
+    auto packedRes = store->storeBytes(compressible, api::ContentMetadata{.name = "comp.txt"});
+    REQUIRE(packedRes.has_value());
+
+    // Header-only size probe on compressed packed object: stored < uncompressed.
+    auto packedSizes = engine->getBlockSizes(packedRes.value().contentHash);
+    REQUIRE(packedSizes.has_value());
+    CHECK(packedSizes.value().compressed);
+    CHECK(packedSizes.value().uncompressedBytes == compressible.size());
+    CHECK(packedSizes.value().storedBytes < compressible.size());
+
+    // Header-only size probe on uncompressed fallback loose object: stored == uncompressed.
+    auto looseSizes = engine->getBlockSizes(looseKey);
+    REQUIRE(looseSizes.has_value());
+    CHECK_FALSE(looseSizes.value().compressed);
+    CHECK(looseSizes.value().storedBytes == looseData.size());
+    CHECK(looseSizes.value().uncompressedBytes == looseData.size());
+
+    // Store an oversized incompressible object directly into the fallback tier in this session
+    // so combined getStats() reflects both packed and fallback session writes.
+    const auto oversized = makeBytes(96 * 1024, 123);
+    const auto oversizedKey = crypto::SHA256Hasher::hash(oversized);
+    REQUIRE(engine->store(oversizedKey, oversized).has_value());
+
+    // Combined stats must include both packed objects and fallback loose objects.
+    const auto stats = engine->getStats();
+    CHECK(stats.totalObjects.load() >= 2u);
+    CHECK(engine->supportsPackedSegments());
+
+    // Header classification edge cases: truncated CNRK, algorithm==None, and u64 wraparound.
+    {
+        compression::CompressionHeader hdr{};
+        hdr.algorithm = static_cast<uint8_t>(compression::CompressionAlgorithm::Zstandard);
+        hdr.uncompressedSize = 4096;
+        hdr.compressedSize = 200; // Claim 200 bytes when stored is only 80 (truncated).
+        auto hdrBytes = hdr.serialize();
+        auto truncRes = IStorageEngine::classifyBlockSizes(80, hdrBytes);
+        REQUIRE_FALSE(truncRes.has_value());
+        CHECK(truncRes.error().code == ErrorCode::CorruptedData);
+
+        // Overflow guard: UINT64_MAX - 16 compressedSize must never wrap SIZE + compressedSize
+        // into a false compressed match (parse() either rejects it as non-CNRK or fails closed).
+        hdr.uncompressedSize = std::numeric_limits<uint64_t>::max();
+        hdr.compressedSize = std::numeric_limits<uint64_t>::max() - 16;
+        hdrBytes = hdr.serialize();
+        auto wrapRes = IStorageEngine::classifyBlockSizes(64, hdrBytes);
+        if (wrapRes.has_value()) {
+            CHECK_FALSE(wrapRes.value().compressed);
+        } else {
+            CHECK(wrapRes.error().code == ErrorCode::CorruptedData);
+        }
+
+        // algorithm == None is treated as uncompressed (matches parseExactCompressionHeader).
+        hdr.algorithm = static_cast<uint8_t>(compression::CompressionAlgorithm::None);
+        hdr.compressedSize = 0;
+        hdrBytes = hdr.serialize();
+        auto noneRes = IStorageEngine::classifyBlockSizes(128, hdrBytes);
+        REQUIRE(noneRes.has_value());
+        CHECK_FALSE(noneRes.value().compressed);
+        CHECK(noneRes.value().storedBytes == 128u);
+        CHECK(noneRes.value().uncompressedBytes == 128u);
+    }
+}
+
+TEST_CASE("Pack-aware rebuildReferenceDatabase and repairBlockReferences handle packed + loose",
+          "[storage][packed][repair][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_refs_repair_");
+    const auto storageDir = tmp.path() / "storage";
+    const auto refsDbPath = storageDir / "refs.db";
+    const auto metaDbPath = tmp.path() / "yams.db";
+
+    api::ContentStoreConfig cfg;
+    cfg.storagePath = storageDir;
+    cfg.chunkSize = 65536;
+    cfg.enableCompression = true;
+    cfg.enableDeduplication = true;
+    cfg.enablePackedStorage = true;
+    cfg.packMaxObjectBytes = 64 * 1024;
+    cfg.packSegmentBytes = 512 * 1024;
+
+    auto storeRes = api::ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(storeRes.has_value());
+    auto store = std::move(storeRes).value();
+    auto engine = store->getStorageEngine();
+    REQUIRE(engine != nullptr);
+
+    // 1. Small compressible packed doc (stored in .ypk).
+    std::vector<std::byte> smallDoc(4096, std::byte{'S'});
+    auto rSmall = store->storeBytes(smallDoc, api::ContentMetadata{.name = "small.txt"});
+    REQUIRE(rSmall.has_value());
+
+    // 2. Multi-chunk doc (manifest + chunks in .ypk).
+    const auto chunkedDoc = makeBytes(196608, 41);
+    auto rChunked = store->storeBytes(chunkedDoc, api::ContentMetadata{.name = "chunked.bin"});
+    REQUIRE(rChunked.has_value());
+
+    // 3. Oversized incompressible object stored directly into loose fallback tier (> 64 KiB).
+    std::vector<std::byte> looseOversized(96 * 1024);
+    uint64_t rngState = 0x9e3779b97f4a7c15ULL;
+    for (auto& b : looseOversized) {
+        rngState ^= rngState >> 12;
+        rngState ^= rngState << 25;
+        rngState ^= rngState >> 27;
+        b = static_cast<std::byte>((rngState * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+    const auto looseOversizedKey = crypto::SHA256Hasher::hash(looseOversized);
+    REQUIRE(engine->store(looseOversizedKey, looseOversized).has_value());
+    REQUIRE(std::filesystem::exists(storageDir / "objects" / looseOversizedKey.substr(0, 2) /
+                                    looseOversizedKey.substr(2)));
+
+    // Create a minimal yams.db referencing smallDoc and looseOversized so scannedMetadataDb ==
+    // true.
+    {
+        sqlite3* mdb = nullptr;
+        REQUIRE(sqlite3_open(metaDbPath.string().c_str(), &mdb) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(mdb,
+                             "CREATE TABLE documents (id INTEGER PRIMARY KEY, sha256_hash TEXT);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        const std::string sql = "INSERT INTO documents (sha256_hash) VALUES ('" +
+                                rSmall.value().contentHash + "'), ('" + looseOversizedKey + "');";
+        REQUIRE(sqlite3_exec(mdb, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(mdb);
+    }
+
+    // Delete refs.db and rebuild it purely through IStorageEngine (packed manifests + packed &
+    // loose blocks).
+    store.reset();
+    std::filesystem::remove(refsDbPath);
+    REQUIRE_FALSE(std::filesystem::exists(refsDbPath));
+
+    auto rebuildRes = rebuildReferenceDatabase(refsDbPath, *engine, metaDbPath);
+    REQUIRE(rebuildRes.has_value());
+    REQUIRE(std::filesystem::exists(refsDbPath));
+
+    // Verify rebuilt ref_counts for packed doc and loose oversized doc, then introduce drift on
+    // uncompressed_size so repairBlockReferences() must actually update it.
+    {
+        sqlite3* rdb = nullptr;
+        REQUIRE(sqlite3_open(refsDbPath.string().c_str(), &rdb) == SQLITE_OK);
+        auto queryRefCount = [&](const std::string& h) -> int64_t {
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(
+                        rdb, "SELECT ref_count FROM block_references WHERE block_hash = ?", -1, &st,
+                        nullptr) == SQLITE_OK);
+            sqlite3_bind_text(st, 1, h.c_str(), static_cast<int>(h.size()), SQLITE_TRANSIENT);
+            int64_t rcVal = -1;
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                rcVal = sqlite3_column_int64(st, 0);
+            }
+            sqlite3_finalize(st);
+            return rcVal;
+        };
+        CHECK(queryRefCount(rSmall.value().contentHash) == 1);
+        CHECK(queryRefCount(looseOversizedKey) == 1);
+
+        // Drift block_size & uncompressed_size on smallDoc to 1 so repairBlockReferences must fix
+        // it.
+        const std::string driftSql = "UPDATE block_references SET block_size = 1, "
+                                     "uncompressed_size = 1 WHERE block_hash = '" +
+                                     rSmall.value().contentHash + "';";
+        REQUIRE(sqlite3_exec(rdb, driftSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(rdb);
+    }
+
+    // Re-run repairBlockReferences via IStorageEngine over the drifted refs.db.
+    BlockRefsRepairOptions opts;
+    opts.storageEngine = engine.get();
+    opts.rebuildIfMissing = true;
+    auto repairRes = repairBlockReferences(storageDir / "objects", refsDbPath, opts);
+    REQUIRE(repairRes.has_value());
+    CHECK(repairRes.value().blocksScanned >= 3u);
+    CHECK(repairRes.value().blocksUpdated >= 1u);
+    CHECK(repairRes.value().errors == 0u);
+    CHECK(repairRes.value().compressedBlocks >= 1u);
+
+    // Fail-closed: corrupting a packed manifest must cause rebuildReferenceDatabase to fail.
+    const std::string badManifestKey = rSmall.value().contentHash + ".manifest";
+    const auto garbage = makeBytes(64, 0xAB);
+    REQUIRE(engine->replace(badManifestKey, garbage).has_value());
+    auto failRes = rebuildReferenceDatabase(refsDbPath, *engine, metaDbPath);
+    REQUIRE_FALSE(failRes.has_value());
+    CHECK(failRes.error().code == ErrorCode::CorruptedData);
+}

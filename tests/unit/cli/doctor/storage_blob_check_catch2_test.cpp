@@ -1,6 +1,7 @@
 // Unit tests for StorageBlobCheck — blob integrity verification
 #include <catch2/catch_test_macros.hpp>
 
+#include <yams/api/content_store_builder.h>
 #include <yams/cli/doctor/checks/storage_blob_check.h>
 #include <yams/cli/doctor/doctor_context.h>
 #include <yams/cli/yams_cli.h>
@@ -387,4 +388,65 @@ TEST_CASE("StorageBlobCheck - deep verification catches bit-flipped plain and CN
     CHECK(deep.corruptedBlobs == 2);
     CHECK(deep.corruptedBlobDetails.size() == 2);
     CHECK(deep.ok == false);
+}
+
+TEST_CASE("StorageBlobCheck - verifies packed .ypk + loose objects strictly read-only",
+          "[doctor][storage][packed]") {
+    DoctorTestEnv env;
+    const auto storageDir = env.dataDir / "storage";
+
+    yams::api::ContentStoreConfig cfg;
+    cfg.storagePath = storageDir;
+    cfg.enableCompression = true;
+    cfg.enableDeduplication = true;
+    cfg.enablePackedStorage = true;
+    cfg.packMaxObjectBytes = 64 * 1024;
+    cfg.packSegmentBytes = 256 * 1024;
+    auto storeRes = yams::api::ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(storeRes.has_value());
+    auto store = std::move(storeRes).value();
+
+    const auto packedPayload = bytesOf(std::string(4096, 'P'));
+    auto rPacked = store->storeBytes(packedPayload, yams::api::ContentMetadata{.name = "p.txt"});
+    REQUIRE(rPacked.has_value());
+
+    std::vector<std::byte> loosePayload(96 * 1024);
+    uint64_t rngState = 0x9e3779b97f4a7c15ULL;
+    for (auto& b : loosePayload) {
+        rngState ^= rngState >> 12;
+        rngState ^= rngState << 25;
+        rngState ^= rngState >> 27;
+        b = static_cast<std::byte>((rngState * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+    const auto looseHash = yams::crypto::SHA256Hasher::hash(loosePayload);
+    REQUIRE(store->getStorageEngine()->store(looseHash, loosePayload).has_value());
+    REQUIRE(fs::exists(storageDir / "objects" / looseHash.substr(0, 2) / looseHash.substr(2)));
+    store.reset();
+
+    // Remove storage/temp to prove read-only doctor does not recreate it.
+    std::error_code rmEc;
+    fs::remove_all(storageDir / "temp", rmEc);
+    REQUIRE_FALSE(fs::exists(storageDir / "temp"));
+
+    const auto segPath = storageDir / "packs" / "pack_00000001.ypk";
+    REQUIRE(fs::exists(segPath));
+    const auto segSizeBefore = fs::file_size(segPath);
+
+    createDocumentsDb(env.dataDir / "yams.db",
+                      {{"/tmp/p.txt", rPacked.value().contentHash}, {"/tmp/l.bin", looseHash}});
+
+    auto cli = env.makeCli();
+    REQUIRE(cli->ensureMetadataInitialized().has_value());
+    DoctorContext ctx(cli.get());
+    StorageBlobCheck check;
+
+    auto res = check.execute(ctx, /*verifyHashes=*/true);
+    CHECK(res.storageObjects == 2);
+    CHECK(res.storageBytes > 0);
+    CHECK(res.verifiedBlobs == 2);
+    CHECK(res.missingBlobs == 0);
+    CHECK(res.corruptedBlobs == 0);
+    CHECK(res.ok == true);
+    CHECK(fs::file_size(segPath) == segSizeBefore);
+    CHECK_FALSE(fs::exists(storageDir / "temp"));
 }
