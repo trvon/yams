@@ -3610,7 +3610,15 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     {
         std::error_code metaEc;
         const fs::path metadataDbPath = cfg_.dataDir / "yams.db";
-        if (fs::exists(metadataDbPath, metaEc) && !metaEc) {
+        const bool metaExists = fs::exists(metadataDbPath, metaEc);
+        if (metaEc) {
+            sqlite3_close(db);
+            result.failed = 1;
+            result.message =
+                "Refused: could not stat yams.db (" + metaEc.message() + "); no chunks deleted";
+            return result;
+        }
+        if (metaExists) {
             sqlite3* metaDb = nullptr;
             int mrc = sqlite3_open_v2(metadataDbPath.string().c_str(), &metaDb,
                                       SQLITE_OPEN_READONLY, nullptr);

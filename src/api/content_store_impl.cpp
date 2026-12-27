@@ -640,6 +640,18 @@ public:
             if (refCounter_) {
                 const size_t trackedSize = std::max<size_t>(1, data.size());
                 storage::RefTransactionBatch refBatch;
+                // If the blob already existed on disk with a drifted/missing refs.db row (ref=0),
+                // seed it to 2 (matching preexisting manifest seeding) so a subsequent metadata
+                // rollback removing this call's +1 cannot delete a live legacy direct blob.
+                if (existed) {
+                    auto rcRes = refCounter_->getRefCount(dataHash);
+                    if (rcRes && rcRes.value() == 0) {
+                        refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
+                                                       .blockHash = dataHash,
+                                                       .compressedSize = trackedSize,
+                                                       .uncompressedSize = trackedSize});
+                    }
+                }
                 refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                                .blockHash = dataHash,
                                                .compressedSize = trackedSize,
