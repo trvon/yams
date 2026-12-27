@@ -229,26 +229,8 @@ public:
 
         // Verify chunked bytes still match fileSize and fileHash (guards against TOCTOU source
         // mutation between hashFile/stat and chunkFile, or stale precomputed hash hints).
-        {
-            uint64_t chunkedBytes = 0;
-            auto verifyHasher = crypto::createSHA256Hasher();
-            verifyHasher->init();
-            for (const auto& c : chunks) {
-                chunkedBytes += c.data.size();
-                if (!c.data.empty()) {
-                    verifyHasher->update(std::span<const std::byte>(c.data.data(), c.data.size()));
-                }
-            }
-            const std::string chunkedHash = verifyHasher->finalize();
-            if (chunkedBytes != fileSize || chunkedHash != fileHash) {
-                spdlog::warn(
-                    "ContentStore::store TOCTOU mismatch for {}: expected size={} hash={}, "
-                    "chunked size={} hash={}",
-                    path.string(), fileSize, fileHash, chunkedBytes, chunkedHash);
-                return Result<StoreResult>(
-                    Error{ErrorCode::InvalidState,
-                          "Source file changed during ingestion (hash/size mismatch)"});
-            }
+        if (auto match = verifyChunkedContentMatches(path, fileSize, fileHash, chunks); !match) {
+            return Result<StoreResult>(match.error());
         }
 
         auto result = storeChunkedContent(
@@ -645,7 +627,10 @@ public:
                 // rollback removing this call's +1 cannot delete a live legacy direct blob.
                 if (existed) {
                     auto rcRes = refCounter_->getRefCount(dataHash);
-                    if (rcRes && rcRes.value() == 0) {
+                    if (!rcRes) {
+                        return Result<StoreResult>(rcRes.error());
+                    }
+                    if (rcRes.value() == 0) {
                         refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                                        .blockHash = dataHash,
                                                        .compressedSize = trackedSize,
@@ -1452,8 +1437,8 @@ public:
             spdlog::warn("Content store verification failed: {}", message);
         };
 
-        if (auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get())) {
-            auto storageVerify = concreteStorage->verify();
+        if (storage_) {
+            auto storageVerify = storage_->verifyStorage();
             if (!storageVerify && storageVerify.error().code != ErrorCode::NotSupported) {
                 fail("storage engine object verification failed: " + storageVerify.error().message);
             }
@@ -1598,9 +1583,8 @@ public:
     Result<void> compact([[maybe_unused]] ProgressCallback progress) override {
         spdlog::info("Starting content store compaction");
 
-        // Delegate to storage engine (cast to concrete type)
-        if (auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get())) {
-            return concreteStorage->compact();
+        if (storage_) {
+            return storage_->compactStorage();
         }
 
         return Result<void>(
@@ -1611,13 +1595,11 @@ public:
     Result<void> garbageCollect([[maybe_unused]] ProgressCallback progress) override {
         spdlog::debug("Starting garbage collection");
 
-        // Cast to concrete types for GarbageCollector access
         auto* concreteRefCounter = dynamic_cast<storage::ReferenceCounter*>(refCounter_.get());
-        auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get());
 
-        if (!concreteRefCounter || !concreteStorage) {
+        if (!concreteRefCounter || !storage_) {
             spdlog::warn("Garbage collection not supported: requires concrete ReferenceCounter and "
-                         "StorageEngine implementations");
+                         "storage engine");
             return Result<void>();
         }
 
@@ -1638,7 +1620,7 @@ public:
             };
         }
 
-        auto gc = storage::createGarbageCollector(*concreteRefCounter, *concreteStorage);
+        auto gc = storage::createGarbageCollector(*concreteRefCounter, *storage_);
         auto result = gc->collect(gcOptions);
 
         if (!result) {
@@ -1808,6 +1790,11 @@ private:
             } catch (...) {
                 return Error{ErrorCode::InternalError, "failed to chunk file: unknown error"};
             }
+            if (auto match = verifyChunkedContentMatches(path, prepared.fileSize, prepared.fileHash,
+                                                         prepared.chunks);
+                !match) {
+                return match.error();
+            }
         }
 
         FileInfo fileInfo{.hash = prepared.fileHash,
@@ -1823,6 +1810,30 @@ private:
         prepared.manifestHash = prepared.fileHash + ".manifest";
         prepared.manifestData = std::move(manifest).value();
         prepared.refBatch.operations.reserve(prepared.chunks.size());
+        return {};
+    }
+
+    static Result<void> verifyChunkedContentMatches(const std::filesystem::path& path,
+                                                    uint64_t expectedSize,
+                                                    const std::string& expectedHash,
+                                                    std::span<const chunking::Chunk> chunks) {
+        uint64_t chunkedBytes = 0;
+        auto verifyHasher = crypto::createSHA256Hasher();
+        verifyHasher->init();
+        for (const auto& c : chunks) {
+            chunkedBytes += c.data.size();
+            if (!c.data.empty()) {
+                verifyHasher->update(std::span<const std::byte>(c.data.data(), c.data.size()));
+            }
+        }
+        const std::string chunkedHash = verifyHasher->finalize();
+        if (chunkedBytes != expectedSize || chunkedHash != expectedHash) {
+            spdlog::warn("ContentStore::store TOCTOU mismatch for {}: expected size={} hash={}, "
+                         "chunked size={} hash={}",
+                         path.string(), expectedSize, expectedHash, chunkedBytes, chunkedHash);
+            return Error{ErrorCode::InvalidState,
+                         "Source file changed during ingestion (hash/size mismatch)"};
+        }
         return {};
     }
 
@@ -1946,25 +1957,80 @@ private:
         refBatch.operations.reserve(chunks.size() + 1);
 
         const auto chunkStoreStart = std::chrono::steady_clock::now();
-        for (const auto& chunk : chunks) {
+        // Identify unique chunks missing from storage so multi-chunk files use parallel
+        // storeBatchWithSizes() instead of serial per-chunk fsyncs + extra getBlockSize() stats.
+        std::vector<std::size_t> missingIndices;
+        std::unordered_map<std::string, size_t> storedSizes;
+        std::unordered_set<std::string> seenMissing;
+        std::unordered_set<std::string> seenExisting;
+        missingIndices.reserve(chunks.size());
+        storedSizes.reserve(chunks.size());
+
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            const auto& chunk = chunks[i];
+            if (seenMissing.contains(chunk.hash) || seenExisting.contains(chunk.hash)) {
+                bytesDeduped += chunk.size;
+                continue;
+            }
             auto existsResult = storage_->exists(chunk.hash);
             if (!existsResult) {
                 return Result<StoreResult>(existsResult.error());
             }
-
             if (existsResult.value()) {
+                seenExisting.insert(chunk.hash);
                 bytesDeduped += chunk.size;
             } else {
+                seenMissing.insert(chunk.hash);
+                missingIndices.push_back(i);
+                bytesStored += chunk.size;
+            }
+        }
+
+        // Parallelize across BatchWritePool only when a file has >= 4 missing chunks so small
+        // 1-3 chunk files avoid worker wakeups and vector copy overhead.
+        if (missingIndices.size() < 4) {
+            for (const std::size_t idx : missingIndices) {
+                const auto& chunk = chunks[idx];
                 auto storeResult = storage_->store(chunk.hash, chunkBytes(chunk));
                 if (!storeResult) {
                     return Result<StoreResult>(storeResult.error());
                 }
-                bytesStored += chunk.size;
             }
+        } else {
+            std::vector<std::pair<std::string, std::vector<std::byte>>> pendingWrites;
+            pendingWrites.reserve(missingIndices.size());
+            for (const std::size_t idx : missingIndices) {
+                const auto& chunk = chunks[idx];
+                auto span = chunkBytes(chunk);
+                pendingWrites.emplace_back(chunk.hash,
+                                           std::vector<std::byte>(span.begin(), span.end()));
+            }
+            auto batchResults = storage_->storeBatchWithSizes(pendingWrites);
+            if (batchResults.size() != pendingWrites.size()) {
+                return Result<StoreResult>(
+                    Error{ErrorCode::InternalError,
+                          "storeBatchWithSizes returned mismatched result count"});
+            }
+            for (std::size_t i = 0; i < pendingWrites.size(); ++i) {
+                if (!batchResults[i]) {
+                    return Result<StoreResult>(batchResults[i].error());
+                }
+                storedSizes.emplace(pendingWrites[i].first,
+                                    static_cast<size_t>(batchResults[i].value()));
+            }
+        }
 
-            auto blockSizeResult = storage_->getBlockSize(chunk.hash);
-            const size_t compressedSize =
-                blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
+        for (const auto& chunk : chunks) {
+            size_t compressedSize = chunk.size;
+            if (auto it = storedSizes.find(chunk.hash); it != storedSizes.end()) {
+                compressedSize = it->second;
+            } else {
+                auto blockSizeResult = storage_->getBlockSize(chunk.hash);
+                if (blockSizeResult) {
+                    compressedSize = static_cast<size_t>(blockSizeResult.value());
+                }
+                storedSizes.emplace(chunk.hash, compressedSize);
+            }
             refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                            .blockHash = chunk.hash,
                                            .compressedSize = compressedSize,

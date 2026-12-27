@@ -55,7 +55,7 @@ void recordCollectionStatistics(ReferenceCounter& refCounter, const GCOptions& o
 // Implementation details
 struct GarbageCollector::Impl {
     ReferenceCounter& refCounter;
-    StorageEngine& storageEngine;
+    IStorageEngine& storageEngine;
 
     // Scheduling state
     std::thread schedulerThread;
@@ -68,7 +68,7 @@ struct GarbageCollector::Impl {
     mutable std::mutex statsMutex;
     GCStats lastStats;
 
-    Impl(ReferenceCounter& rc, StorageEngine& se) : refCounter(rc), storageEngine(se) {}
+    Impl(ReferenceCounter& rc, IStorageEngine& se) : refCounter(rc), storageEngine(se) {}
 
     ~Impl() { stopScheduledCollection(); }
 
@@ -86,7 +86,7 @@ struct GarbageCollector::Impl {
 
 namespace {
 
-void processCollectibleBlock(ReferenceCounter& refCounter, StorageEngine& storageEngine,
+void processCollectibleBlock(ReferenceCounter& refCounter, IStorageEngine& storageEngine,
                              const GCOptions& options, const std::string& blockHash,
                              GCStats& stats) {
     const auto blockSizeResult = storageEngine.getBlockSize(blockHash);
@@ -120,7 +120,7 @@ void processCollectibleBlock(ReferenceCounter& refCounter, StorageEngine& storag
 } // namespace
 
 // Constructor
-GarbageCollector::GarbageCollector(ReferenceCounter& refCounter, StorageEngine& storageEngine)
+GarbageCollector::GarbageCollector(ReferenceCounter& refCounter, IStorageEngine& storageEngine)
     : pImpl(std::make_unique<Impl>(refCounter, storageEngine)) {}
 
 // Destructor
@@ -282,7 +282,7 @@ GCStats GarbageCollector::getLastStats() const {
 
 // Factory function
 std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCounter,
-                                                         StorageEngine& storageEngine) {
+                                                         IStorageEngine& storageEngine) {
     return std::make_unique<GarbageCollector>(refCounter, storageEngine);
 }
 

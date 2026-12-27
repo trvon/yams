@@ -3518,6 +3518,24 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
         return result;
     }
 
+    // Fail closed if packed storage segments (.ypk) exist: loose-only manifest scanning would
+    // miss manifests stored inside pack segments and could delete live oversized/legacy chunks.
+    {
+        std::error_code packEc;
+        const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
+        if (fs::exists(packsDir, packEc) && fs::is_directory(packsDir, packEc)) {
+            for (const auto& entry : fs::directory_iterator(packsDir, packEc)) {
+                if (entry.is_regular_file(packEc) && entry.path().extension() == ".ypk") {
+                    result.skipped = 1;
+                    result.message = "Skipped: packed storage segments (.ypk) present; "
+                                     "loose-only chunk cleanup disabled to prevent data loss";
+                    spdlog::info("RepairService: {}", result.message);
+                    return result;
+                }
+            }
+        }
+    }
+
     GovernedCorpusScan scan("chunks", [this] { return isShuttingDown(); }, governance, progress);
     if (!scan.admit(result)) {
         return result;
@@ -3861,6 +3879,25 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     if (!fs::exists(objectsPath)) {
         result.message = "No objects directory";
         return result;
+    }
+
+    // Fail closed if packed storage segments (.ypk) exist until block_reference_repair enumerates
+    // packed manifests and objects via IStorageEngine.
+    {
+        std::error_code packEc;
+        const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
+        if (fs::exists(packsDir, packEc) && fs::is_directory(packsDir, packEc)) {
+            for (const auto& entry : fs::directory_iterator(packsDir, packEc)) {
+                if (entry.is_regular_file(packEc) && entry.path().extension() == ".ypk") {
+                    result.skipped = 1;
+                    result.message =
+                        "Skipped: packed storage segments (.ypk) present; "
+                        "loose-only block-ref repair disabled to prevent refcount drift";
+                    spdlog::info("RepairService: {}", result.message);
+                    return result;
+                }
+            }
+        }
     }
 
     GovernedCorpusScan scan(

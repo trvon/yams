@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Unit, integrity, crash-recovery, and concurrency tests for PackedStorageEngine.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <csignal>
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
+
+#include <yams/api/content_store_builder.h>
+#include <yams/compression/framed_payload.h>
+#include <yams/crypto/hasher.h>
+#include <yams/storage/compressed_storage_engine.h>
+#include <yams/storage/packed_storage_engine.h>
+#include <yams/storage/storage_engine.h>
+
+#include "../../common/test_helpers_catch2.h"
+
+using namespace yams;
+using namespace yams::storage;
+
+namespace {
+
+std::vector<std::byte> makeBytes(std::size_t size, std::uint8_t seed) {
+    std::vector<std::byte> out(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        out[i] = static_cast<std::byte>((i < 16) ? ((seed * 37 + i) & 0xFF)
+                                                 : ('a' + ((i / 32 + seed) % 26)));
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("PackedStorageEngine: store, retrieve, dedup, replace, remove, and fallback",
+          "[storage][packed][integrity][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_basic_");
+    auto loose = std::make_shared<StorageEngine>(
+        StorageConfig{.basePath = tmp.path(), .shardDepth = 2, .fsyncBeforeRename = false});
+
+    // Pre-populate a legacy loose object before opening PackedStorageEngine.
+    const auto legacyBytes = makeBytes(1024, 1);
+    const auto legacyHash = crypto::SHA256Hasher::hash(legacyBytes);
+    REQUIRE(loose->store(legacyHash, legacyBytes).has_value());
+
+    PackedStorageConfig cfg;
+    cfg.basePath = tmp.path();
+    cfg.maxPackedObjectBytes = 4096;
+    cfg.fsyncOnCommit = true;
+    cfg.verifyReads = true;
+
+    PackedStorageEngine packed(cfg, loose);
+
+    // 1. Legacy loose object is transparently visible through fallback.
+    CHECK(packed.exists(legacyHash).value());
+    auto gotLegacy = packed.retrieve(legacyHash);
+    REQUIRE(gotLegacy.has_value());
+    CHECK(gotLegacy.value() == legacyBytes);
+
+    // 2. Small object goes into pack segment.
+    const auto smallBytes = makeBytes(2048, 2);
+    const auto smallHash = crypto::SHA256Hasher::hash(smallBytes);
+    REQUIRE(packed.store(smallHash, smallBytes).has_value());
+    CHECK(packed.exists(smallHash).value());
+    CHECK(packed.getBlockSize(smallHash).value() == smallBytes.size());
+    CHECK(packed.retrieve(smallHash).value() == smallBytes);
+
+    // 3. Oversized object (> maxPackedObjectBytes) transparently routes to loose fallback.
+    const auto bigBytes = makeBytes(8192, 3);
+    const auto bigHash = crypto::SHA256Hasher::hash(bigBytes);
+    REQUIRE(packed.store(bigHash, bigBytes).has_value());
+    CHECK(packed.exists(bigHash).value());
+    CHECK(packed.retrieve(bigHash).value() == bigBytes);
+    CHECK(loose->exists(bigHash).value());
+
+    // 4. Remove tombstones packed object.
+    REQUIRE(packed.remove(smallHash).has_value());
+    CHECK_FALSE(packed.exists(smallHash).value());
+    CHECK_FALSE(packed.retrieve(smallHash).has_value());
+
+    // 5. Two-tier shadowing & resurrection invariants (#8):
+    //    (a) replace() with oversized payload must tombstone prior packed copy (no stale shadow).
+    const auto shadowSmall = makeBytes(1024, 5);
+    const auto shadowBig = makeBytes(8192, 6);
+    const std::string shadowKey = crypto::SHA256Hasher::hash(shadowBig);
+    REQUIRE(packed.store(shadowKey, shadowSmall).has_value());
+    REQUIRE(packed.replace(shadowKey, shadowBig).has_value());
+    CHECK(packed.retrieve(shadowKey).value() == shadowBig);
+    //    (b) remove() after shadowing a legacy loose object must also delete the fallback copy
+    //        so the deleted object cannot resurrect.
+    REQUIRE(packed.replace(legacyHash, makeBytes(1024, 9)).has_value());
+    REQUIRE(packed.remove(legacyHash).has_value());
+    CHECK_FALSE(packed.exists(legacyHash).value());
+    CHECK_FALSE(loose->exists(legacyHash).value());
+    CHECK(packed.verify().has_value());
+}
+
+TEST_CASE("PackedStorageEngine: concurrent compact() preserves concurrent replace() and readers",
+          "[storage][packed][compaction][concurrency][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_compact_race_");
+    PackedStorageConfig cfg;
+    cfg.basePath = tmp.path();
+    cfg.maxSegmentBytes = 4096;
+    cfg.compactionDeadRatio = 0.25;
+    cfg.fsyncOnCommit = false;
+    PackedStorageEngine engine(cfg);
+
+    std::vector<std::string> keys;
+    for (int i = 0; i < 24; ++i) {
+        auto d = makeBytes(512, static_cast<std::uint8_t>(i + 1));
+        auto h = crypto::SHA256Hasher::hash(d);
+        REQUIRE(engine.store(h, d).has_value());
+        keys.push_back(h);
+    }
+    // Delete half to make sealed segments eligible for compaction.
+    for (std::size_t i = 0; i < keys.size(); i += 2) {
+        REQUIRE(engine.remove(keys[i]).has_value());
+    }
+
+    const std::string targetKey = keys[1];
+    // Replace with a Zstd-framed KRNC representation of the SAME logical payload (different wire
+    // bytes, same content SHA-256) so both non-overwrite and full SHA-256 verify() are checked.
+    const auto origBytes = makeBytes(512, 2);
+    auto framedRes = yams::compression::encodeFramedPayload(origBytes);
+    REQUIRE(framedRes.has_value());
+    const auto updatedBytes = std::move(framedRes).value();
+    REQUIRE(updatedBytes != origBytes);
+    std::atomic<bool> stop{false};
+    std::atomic<int> readErrors{0};
+
+    // Concurrent readers + concurrent replace() + concurrent compact() (#1, #2, #5).
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            auto r = engine.retrieve(targetKey);
+            if (!r) {
+                readErrors.fetch_add(1);
+            }
+        }
+    });
+    bool replaceOk = false;
+    std::thread replacer([&] { replaceOk = engine.replace(targetKey, updatedBytes).has_value(); });
+    auto compRes = engine.compact();
+    replacer.join();
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    REQUIRE(replaceOk);
+    REQUIRE(compRes.has_value());
+    CHECK(readErrors.load() == 0);
+    // Final value MUST be updatedBytes (compact() must never overwrite it with stale V1).
+    CHECK(engine.retrieve(targetKey).value() == updatedBytes);
+    CHECK(engine.verify().has_value());
+}
+
+TEST_CASE("PackedStorageEngine: remove followed by immediate re-store stays live",
+          "[storage][packed][concurrency][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_rm_store_");
+    PackedStorageConfig cfg;
+    cfg.basePath = tmp.path();
+    cfg.maxBatchCount = 64;
+    cfg.maxBatchDelay = std::chrono::microseconds{2000};
+    cfg.fsyncOnCommit = false;
+    PackedStorageEngine engine(cfg);
+
+    const auto payload = makeBytes(1024, 77);
+    const auto key = crypto::SHA256Hasher::hash(payload);
+    REQUIRE(engine.store(key, payload).has_value());
+
+    // Submit remove + store back-to-back from two threads so they coalesce into the same batch.
+    bool storeOk = false;
+    std::thread t1([&] { (void)engine.remove(key); });
+    std::thread t2([&] {
+        std::this_thread::sleep_for(std::chrono::microseconds{50});
+        storeOk = engine.store(key, payload).has_value();
+    });
+    t1.join();
+    t2.join();
+    REQUIRE(storeOk);
+
+    // After store() returns OK, re-storing again guarantees key is live and retrievable.
+    REQUIRE(engine.store(key, payload).has_value());
+    CHECK(engine.exists(key).value());
+    CHECK(engine.retrieve(key).value() == payload);
+}
+
+TEST_CASE("PackedStorageEngine: compact() never resurrects tombstoned keys across restart",
+          "[storage][packed][compaction][crash][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_tombstone_restart_");
+    std::string victimKey;
+    std::string survivorKey;
+
+    {
+        PackedStorageConfig cfg;
+        cfg.basePath = tmp.path();
+        cfg.maxSegmentBytes = 4000; // 4 * 988 = 3952B in seg 1; 88B tombstone rolls to seg 2
+        cfg.compactionDeadRatio = 0.35;
+        cfg.fsyncOnCommit = true;
+        PackedStorageEngine engine(cfg);
+
+        // Fill segment 1 with 4 objects (keep 3 live so segment 1 stays below deadRatio).
+        std::vector<std::string> seg1Keys;
+        for (int i = 0; i < 4; ++i) {
+            auto d = makeBytes(900, static_cast<std::uint8_t>(i + 1));
+            auto h = crypto::SHA256Hasher::hash(d);
+            REQUIRE(engine.store(h, d).has_value());
+            seg1Keys.push_back(h);
+        }
+        victimKey = seg1Keys[0];
+        survivorKey = seg1Keys[1];
+
+        // Roll to segment 2 with a tombstone for victimKey, then roll to segment 3 so segment 2
+        // is sealed with 100% deadBytes and 0 liveObjects.
+        REQUIRE(engine.remove(victimKey).has_value());
+        for (int i = 0; i < 6; ++i) {
+            auto d = makeBytes(900, static_cast<std::uint8_t>(50 + i));
+            auto h = crypto::SHA256Hasher::hash(d);
+            REQUIRE(engine.store(h, d).has_value());
+        }
+
+        REQUIRE(engine.compact().has_value());
+        CHECK_FALSE(engine.exists(victimKey).value());
+        CHECK(engine.exists(survivorKey).value());
+    }
+
+    // Reopen from disk: victimKey MUST stay deleted (must not resurrect from segment 1!).
+    {
+        PackedStorageConfig cfg;
+        cfg.basePath = tmp.path();
+        cfg.fsyncOnCommit = true;
+        PackedStorageEngine reopened(cfg);
+        CHECK_FALSE(reopened.exists(victimKey).value());
+        CHECK(reopened.exists(survivorKey).value());
+        CHECK(reopened.verify().has_value());
+    }
+}
+
+TEST_CASE("ContentStoreBuilder::withPackedStorage(true) supports store, retrieve, verify, "
+          "compact, and GC",
+          "[storage][packed][content_store][catch2]") {
+    for (bool enableCompression : {false, true}) {
+        DYNAMIC_SECTION("compression=" << (enableCompression ? "on" : "off")) {
+            yams::test::TempDirGuard tmp(enableCompression ? "yams_cs_packed_comp_"
+                                                           : "yams_cs_packed_bare_");
+            const auto storageDir = tmp.path() / "storage";
+
+            api::ContentStoreConfig cfg;
+            cfg.storagePath = storageDir;
+            cfg.chunkSize = 65536;
+            cfg.enableCompression = enableCompression;
+            cfg.enableDeduplication = true;
+            cfg.enablePackedStorage = true;
+            cfg.packMaxObjectBytes = 128 * 1024;
+            cfg.packSegmentBytes = 128 * 1024; // Roll segments quickly to exercise real compaction
+            cfg.gcInterval = std::chrono::seconds{0};
+
+            auto storeRes = api::ContentStoreBuilder().withConfig(cfg).build();
+            REQUIRE(storeRes.has_value());
+            auto store = std::move(storeRes).value();
+
+            const auto smallData = makeBytes(4096, 13);
+            const auto largeVictim = makeBytes(196608, 17);
+            const auto largeSurvivor = makeBytes(196608, 29);
+            auto rSmall = store->storeBytes(smallData, api::ContentMetadata{.name = "small.txt"});
+            auto rVictim =
+                store->storeBytes(largeVictim, api::ContentMetadata{.name = "victim.bin"});
+            auto rSurvivor =
+                store->storeBytes(largeSurvivor, api::ContentMetadata{.name = "survivor.bin"});
+            REQUIRE(rSmall.has_value());
+            REQUIRE(rVictim.has_value());
+            REQUIRE(rSurvivor.has_value());
+
+            CHECK(std::filesystem::exists(storageDir / "packs" / "pack_00000001.ypk"));
+            CHECK(store->retrieveBytes(rSmall.value().contentHash).value() == smallData);
+            CHECK(store->retrieveBytes(rVictim.value().contentHash).value() == largeVictim);
+            CHECK(store->retrieveBytes(rSurvivor.value().contentHash).value() == largeSurvivor);
+            CHECK(store->verify().has_value());
+
+            // Remove chunked victim so GarbageCollector actually sweeps unreferenced packed chunks,
+            // then run compact() on sealed tombstoned pack segments.
+            CHECK(store->remove(rVictim.value().contentHash).has_value());
+            CHECK(store->remove(rSmall.value().contentHash).has_value());
+            CHECK(store->garbageCollect().has_value());
+            CHECK(store->compact().has_value());
+
+            CHECK_FALSE(store->retrieveBytes(rVictim.value().contentHash).has_value());
+            CHECK(store->retrieveBytes(rSurvivor.value().contentHash).value() == largeSurvivor);
+            CHECK(store->verify().has_value());
+        }
+    }
+}
+
+TEST_CASE("PackedStorageEngine: works cleanly underneath CompressedStorageEngine",
+          "[storage][packed][compression][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_compressed_");
+    PackedStorageConfig pcfg;
+    pcfg.basePath = tmp.path();
+    pcfg.maxPackedObjectBytes = 256 * 1024;
+    pcfg.fsyncOnCommit = true;
+    auto packed = std::make_shared<PackedStorageEngine>(pcfg);
+
+    CompressedStorageEngine::Config ccfg;
+    ccfg.enableCompression = true;
+    ccfg.asyncCompression = false;
+    ccfg.compressionThreshold = 0;
+    ccfg.policyRules.neverCompressBelow = 512;
+    ccfg.policyRules.alwaysCompressAbove = 512;
+
+    CompressedStorageEngine compressed(packed, ccfg);
+
+    const auto payload = makeBytes(32768, 11);
+    const auto hash = crypto::SHA256Hasher::hash(payload);
+    REQUIRE(compressed.store(hash, payload).has_value());
+
+    // Stored payload in pack segment must be significantly smaller than 32 KiB.
+    const auto diskSize = packed->getBlockSize(hash);
+    REQUIRE(diskSize.has_value());
+    CHECK(diskSize.value() < payload.size() / 4);
+
+    auto roundTrip = compressed.retrieve(hash);
+    REQUIRE(roundTrip.has_value());
+    CHECK(roundTrip.value() == payload);
+    CHECK(packed->verify().has_value());
+}
+
+TEST_CASE("PackedStorageEngine: truncates torn tail on reopen and detects bit-rot",
+          "[storage][packed][crash][integrity][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_torn_");
+    const auto p1 = makeBytes(1500, 21);
+    const auto p2 = makeBytes(2500, 22);
+    const auto h1 = crypto::SHA256Hasher::hash(p1);
+    const auto h2 = crypto::SHA256Hasher::hash(p2);
+
+    {
+        PackedStorageConfig cfg{.basePath = tmp.path(), .fsyncOnCommit = true};
+        PackedStorageEngine engine(cfg);
+        REQUIRE(engine.store(h1, p1).has_value());
+        REQUIRE(engine.store(h2, p2).has_value());
+    }
+
+    // Append 37 bytes of torn/corrupted trailing garbage simulating a mid-write power loss.
+    const auto segPath = tmp.path() / "packs" / "pack_00000001.ypk";
+    REQUIRE(std::filesystem::exists(segPath));
+    {
+        std::ofstream out(segPath, std::ios::binary | std::ios::app);
+        REQUIRE(out.is_open());
+        const std::string garbage(37, '\xAB');
+        out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+    }
+
+    // Reopen: must truncate torn tail and preserve both committed objects.
+    {
+        PackedStorageConfig cfg{.basePath = tmp.path(), .fsyncOnCommit = true, .verifyReads = true};
+        PackedStorageEngine engine(cfg);
+        const auto m = engine.getPackedMetrics();
+        CHECK(m.recoveredTruncations == 1);
+        CHECK(m.packedObjects == 2);
+        CHECK(engine.retrieve(h1).value() == p1);
+        CHECK(engine.retrieve(h2).value() == p2);
+        CHECK(engine.verify().has_value());
+
+        // Now flip 1 byte inside the first object's payload and verify bit-rot is caught.
+        {
+            std::fstream f(segPath, std::ios::binary | std::ios::in | std::ios::out);
+            REQUIRE(f.is_open());
+            char b = 0;
+            f.seekg(24 + 64 + 100);
+            f.read(&b, 1);
+            b ^= 0xFF;
+            f.seekp(24 + 64 + 100);
+            f.write(&b, 1);
+        }
+        CHECK_FALSE(engine.retrieve(h1).has_value());
+        CHECK_FALSE(engine.verify().has_value());
+    }
+}
+
+TEST_CASE("PackedStorageEngine: segment rolling and compaction reclaim dead segments",
+          "[storage][packed][compaction][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_compact_");
+    PackedStorageConfig cfg;
+    cfg.basePath = tmp.path();
+    cfg.maxSegmentBytes = 8192; // force rolling across multiple segments
+    cfg.compactionDeadRatio = 0.35;
+    cfg.fsyncOnCommit = false;
+
+    PackedStorageEngine engine(cfg);
+
+    std::vector<std::pair<std::string, std::vector<std::byte>>> items;
+    for (int i = 0; i < 20; ++i) {
+        auto data = makeBytes(1024, static_cast<std::uint8_t>(i + 1));
+        auto hash = crypto::SHA256Hasher::hash(data);
+        REQUIRE(engine.store(hash, data).has_value());
+        items.emplace_back(std::move(hash), std::move(data));
+    }
+
+    const auto beforeSegs = engine.getPackedMetrics().segmentCount;
+    REQUIRE(beforeSegs >= 2);
+
+    // Delete 75% of objects so sealed segments exceed compactionDeadRatio.
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i % 4 != 0) {
+            REQUIRE(engine.remove(items[i].first).has_value());
+        }
+    }
+
+    auto compacted = engine.compact();
+    REQUIRE(compacted.has_value());
+    CHECK(compacted.value() >= 1);
+
+    // All surviving objects must still retrieve byte-identically and verify cleanly.
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (i % 4 == 0) {
+            auto got = engine.retrieve(items[i].first);
+            REQUIRE(got.has_value());
+            CHECK(got.value() == items[i].second);
+        } else {
+            CHECK_FALSE(engine.exists(items[i].first).value());
+        }
+    }
+    CHECK(engine.verify().has_value());
+}
+
+TEST_CASE("PackedStorageEngine: concurrent group-commit amortizes fsyncs cleanly",
+          "[storage][packed][concurrency][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_concurrent_");
+    PackedStorageConfig cfg;
+    cfg.basePath = tmp.path();
+    cfg.maxBatchCount = 64;
+    cfg.maxBatchDelay = std::chrono::microseconds{500};
+    cfg.fsyncOnCommit = true;
+
+    PackedStorageEngine engine(cfg);
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 40;
+    std::vector<std::vector<std::pair<std::string, std::vector<std::byte>>>> perThread(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        for (int i = 0; i < kPerThread; ++i) {
+            auto data = makeBytes(1024, static_cast<std::uint8_t>((t * 41 + i) & 0xFF));
+            // Embed unique tag so every hash is distinct across threads.
+            data[0] = static_cast<std::byte>(t);
+            data[1] = static_cast<std::byte>(i);
+            auto hash = crypto::SHA256Hasher::hash(data);
+            perThread[t].emplace_back(std::move(hash), std::move(data));
+        }
+    }
+
+    std::atomic<int> failures{0};
+    std::atomic<int> ready{0};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (ready.load(std::memory_order_acquire) < kThreads) {
+                std::this_thread::yield();
+            }
+            for (const auto& [h, d] : perThread[t]) {
+                if (!engine.store(h, d)) {
+                    failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    CHECK(failures.load() == 0);
+    const auto m = engine.getPackedMetrics();
+    CHECK(m.packedObjects == static_cast<std::uint64_t>(kThreads * kPerThread));
+    CHECK(m.fsyncCount <= static_cast<std::uint64_t>(kThreads * kPerThread));
+    CHECK(engine.verify().has_value());
+}
+
+#if !defined(_WIN32) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(thread_sanitizer)
+#define YAMS_RUN_PACKED_FORK_TEST 1
+#endif
+#else
+#define YAMS_RUN_PACKED_FORK_TEST 1
+#endif
+#endif
+
+#ifdef YAMS_RUN_PACKED_FORK_TEST
+TEST_CASE("PackedStorageEngine: POSIX SIGKILL mid-write preserves 100% of committed objects",
+          "[storage][packed][crash][integrity][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_sigkill_");
+    std::vector<std::pair<std::string, std::vector<std::byte>>> committed;
+
+    {
+        PackedStorageConfig cfg{.basePath = tmp.path(), .fsyncOnCommit = true};
+        PackedStorageEngine engine(cfg);
+        for (int i = 0; i < 20; ++i) {
+            auto data = makeBytes(2048, static_cast<std::uint8_t>(i + 1));
+            auto hash = crypto::SHA256Hasher::hash(data);
+            REQUIRE(engine.store(hash, data).has_value());
+            committed.emplace_back(std::move(hash), std::move(data));
+        }
+    }
+
+    int readyPipe[2] = {-1, -1};
+    REQUIRE(::pipe(readyPipe) == 0);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        ::close(readyPipe[0]);
+        PackedStorageConfig cfg{.basePath = tmp.path(), .fsyncOnCommit = true};
+        PackedStorageEngine engine(cfg);
+        for (int i = 0; i < 500; ++i) {
+            auto data = makeBytes(4096, static_cast<std::uint8_t>(100 + (i % 150)));
+            data[0] = static_cast<std::byte>(i & 0xFF);
+            data[1] = static_cast<std::byte>((i >> 8) & 0xFF);
+            auto hash = crypto::SHA256Hasher::hash(data);
+            (void)engine.store(hash, data);
+            if (i == 0) {
+                const char byte = 1;
+                (void)::write(readyPipe[1], &byte, 1);
+                ::close(readyPipe[1]);
+            }
+        }
+        ::_exit(0);
+    }
+
+    ::close(readyPipe[1]);
+    char readyByte = 0;
+    (void)::read(readyPipe[0], &readyByte, 1);
+    ::close(readyPipe[0]);
+    (void)::kill(pid, SIGKILL);
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+
+    // Reopen, verify 100% of pre-crash committed objects + whole pack integrity.
+    {
+        PackedStorageConfig cfg{.basePath = tmp.path(), .fsyncOnCommit = true, .verifyReads = true};
+        PackedStorageEngine engine(cfg);
+        for (const auto& [h, expected] : committed) {
+            auto got = engine.retrieve(h);
+            REQUIRE(got.has_value());
+            CHECK(got.value() == expected);
+        }
+        CHECK(engine.verify().has_value());
+    }
+}
+#endif

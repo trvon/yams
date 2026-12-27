@@ -34,6 +34,9 @@ public:
     ContentStoreBuilder& withCompressionLevel(size_t level);
     ContentStoreBuilder& withDeduplication(bool enable);
     ContentStoreBuilder& withIntegrityChecks(bool enable);
+    ContentStoreBuilder& withPackedStorage(bool enable);
+    ContentStoreBuilder& withPackMaxObjectBytes(size_t bytes);
+    ContentStoreBuilder& withPackSegmentBytes(uint64_t bytes);
     ContentStoreBuilder&
     withDiskPressurePolicy(const storage::DiskPressurePolicy& policy,
                            storage::DiskSpaceProbe probe = storage::probeDiskSpace);

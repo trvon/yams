@@ -1824,8 +1824,14 @@ Result<std::filesystem::path> ServiceManager::initializeDataDirAndContentStore()
     auto storeRes = init::record_duration(
         std::string(readiness::kContentStore),
         [&]() -> yams::Result<StorePtr> {
+            DaemonConfig resolvedPackedConfig = config_;
+            ConfigResolver::resolveStoragePackedPolicy(resolvedPackedConfig);
+            const auto& packedPolicy = resolvedPackedConfig.packedStorage;
             yams::api::ContentStoreConfig storeConfig;
             storeConfig.storagePath = storeRoot;
+            storeConfig.enablePackedStorage = packedPolicy.enabled;
+            storeConfig.packMaxObjectBytes = packedPolicy.maxObjectBytes;
+            storeConfig.packSegmentBytes = packedPolicy.segmentBytes;
             if (storageDecision.value().storageEngineOverride) {
                 yams::api::ContentStoreBuilder builder;
                 builder.withConfig(storeConfig)
