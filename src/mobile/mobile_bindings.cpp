@@ -252,6 +252,11 @@ yams_mobile_status validate_config_header(const yams_mobile_context_config* conf
         set_last_error("yams_mobile_context_config.backend_mode must be embedded or daemon");
         return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
     }
+    if (config->backend_mode == YAMS_MOBILE_BACKEND_DAEMON &&
+        (config->flags & YAMS_MOBILE_FLAG_PACKED_STORAGE) != 0U) {
+        set_last_error("YAMS_MOBILE_FLAG_PACKED_STORAGE is only supported in embedded mode");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
     return YAMS_MOBILE_STATUS_OK;
 }
 

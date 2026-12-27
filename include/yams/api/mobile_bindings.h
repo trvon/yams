@@ -66,8 +66,13 @@ typedef enum yams_mobile_backend_mode {
 } yams_mobile_backend_mode;
 
 /** Feature toggle bit for `yams_mobile_context_config.flags`: enable group-commit WAL `.ypk`
- * packed storage engine for small objects (falls back transparently to loose CAS). */
-#define YAMS_MOBILE_FLAG_PACKED_STORAGE (1u << 0)
+ * packed storage engine for small objects in `YAMS_MOBILE_BACKEND_EMBEDDED` mode.
+ *
+ * One-way compatibility: a packed context reads legacy loose CAS objects transparently, but once
+ * objects are written to `.ypk` packs under `working_directory/storage/packs/`, subsequent opens
+ * of that directory must continue passing `YAMS_MOBILE_FLAG_PACKED_STORAGE` (reopening with
+ * `flags = 0` uses loose-only CAS and will not see packed objects). Rejected in daemon mode. */
+#define YAMS_MOBILE_FLAG_PACKED_STORAGE ((uint32_t)1U << 0U)
 
 typedef struct yams_mobile_context_config {
     uint32_t struct_size; /**< Size of this struct for forward compatibility (set to sizeof). */
@@ -78,7 +83,7 @@ typedef struct yams_mobile_context_config {
     const char* telemetry_sink;     /**< Optional sink identifier ("console", "stderr", "noop", or
                                        "file:/path") */
     uint32_t max_worker_threads;    /**< 0 => auto */
-    uint32_t flags;                 /**< Reserved for future feature toggles */
+    uint32_t flags;                 /**< Bitmask of `YAMS_MOBILE_FLAG_*` toggles (0 => defaults) */
     uint32_t backend_mode;          /**< 0 => embedded (default), 1 => daemon */
     const char* daemon_socket_path; /**< Optional daemon socket override when backend_mode=daemon */
 } yams_mobile_context_config;
