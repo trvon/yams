@@ -57,6 +57,48 @@ build · compared against the tracked baseline in
 | `Hashing_SHA256_1MB` | 0.40 ms | **0.44 ms** (p50 0.42 ms) | 2,289 ops/s (~2.3 GB/s) | Parity |
 | `Hashing_SHA256_1KB` | 0.011 ms | **< 0.01 ms** | 919.5k ops/s | Faster |
 
+## Storage durability & packed segment engine (Loose vs. Packed)
+
+**Measured 2026-12-26** · Apple M4 Max (16-core), macOS, Release build · `fsync = ON`,
+Zstd L3 compression, **`RPO = 0`** (acknowledged writes are fsync-durable before
+publication, formally checked by `formal/tla/StorageDurability.tla` under TLC and
+verified with POSIX `SIGKILL` crash tests).
+
+`PackedStorageEngine` (opt-in via `[storage] packed_enabled = true`) coalesces
+small objects (`<= pack_max_object_bytes`, default `256 KiB`) into append-only
+`.ypk` pack segments with group-commit WAL fsync amortization, falling back to
+loose CAS files for oversized objects and pre-existing loose objects.
+
+### Storage microbenchmark (`packed_storage_scaling_bench`)
+
+| Workload (fsync ON, Zstd L3, RPO = 0) | Loose CAS | Packed (`.ypk` WAL) | Delta |
+|---|---:|---:|---:|
+| `1,000 × 1 KiB` (Batch-64) | 1,280.3 ms · 2,000 fsyncs · 20.4 µs read p50 | **20.7 ms** (48,286 obj/s) · **16 fsyncs** · **0.7 µs** read p50 | **61.8× write · 125× fewer fsyncs · 29× read** |
+| `1,000 × 1 KiB` (8 concurrent threads) | 1,225.5 ms · 2,000 fsyncs | **86.3 ms** (11,593 obj/s) · **125 fsyncs** | **14.2× write · 16× fewer fsyncs** |
+| `1,000 × 16 KiB` (Batch-64) | 828.1 ms (18.9 MB/s) · 2,000 fsyncs | **21.1 ms** (742.0 MB/s) · **16 fsyncs** · **4.0 µs** read p50 | **39.2× write · 125× fewer fsyncs** |
+| `10,000 × 2 KiB` (Batch-64, 20 MiB logical) | — | **123.2 ms** (81,136 obj/s, 158.5 MB/s) · **28 fsyncs** · **451.5 KiB** on disk · **0.9 µs** read p50 | **45× disk compression + 1 pack file** |
+
+### End-to-end daemon ingestion & restart replay (`ingestion_e2e_bench`)
+
+**Measured 2026-12-26** · `ingest_storage_compare` (3-repeat mean, `mixed_sizes`
+corpus: 100 documents spanning 512 B–1 MiB, full daemon directory ingestion +
+FTS5 + metadata + post-ingest & post-restart byte-for-byte SHA-256 content
+integrity oracle; vectors/KG/GLiNER off to isolate storage). `*` = Welch t-test
+significant at 95%.
+
+| Metric (`initial` cold-write phase, n = 3) | Loose CAS | Packed (`.ypk` WAL) | Delta |
+|---|---:|---:|---:|
+| E2E throughput (`docs_per_s`) | 175.1 docs/s | **254.6 docs/s** | **+45.4%*** |
+| E2E throughput (`mib_per_s`) | 13.07 MiB/s | **19.01 MiB/s** | **+45.4%*** |
+| Total E2E duration | 572.0 ms | **393.7 ms** | **-31.2%*** |
+| Byte-for-byte retrieval (100 docs, SHA-256 verified) | 21.33 ms | **15.33 ms** | **-28.1%*** |
+| Allocated disk footprint (`st_blocks × 512`) | 3.10 MiB (0.396×) | **2.26 MiB (0.289×)** | **-27.1%*** |
+| Storage files / inodes | 295 (194 loose) | **2 (1 `.ypk`)** | **-99.3%*** |
+| Content integrity (initial + post-restart replay) | 100/100 (0 mismatches) | **100/100 (0 mismatches)** | **0 DB lock errors** |
+
+See [Install and setup — Settings worth knowing](../install.md#settings-worth-knowing)
+for enabling `[storage] packed_enabled = true` in `config.toml`.
+
 ## Indexing, lexical scoring & grep microbenchmarks
 
 **Measured 2026-11-25** · Apple M4 Max, macOS, Release build (`fts5_indexing_bench`,
@@ -122,7 +164,19 @@ meson compile -C build/release \
   yams_search_benchmarks \
   yams_grep_benchmarks \
   simeon_lexical_score_bench \
-  fts5_indexing_bench
+  fts5_indexing_bench \
+  packed_storage_scaling_bench \
+  bench_ingestion_e2e
+
+# Storage scaling (Loose vs. Packed, fsync=ON, Zstd L3, RPO=0)
+build/release/tests/benchmarks/packed_storage_scaling_bench
+
+# E2E mixed-size ingestion + byte-for-byte integrity oracle (Loose vs. Packed)
+YAMS_TEST_SAFE_SINGLE_INSTANCE=1 YAMS_BENCH_CORPUS_SIZE=100 \
+  YAMS_BENCH_CORPUS_PROFILE=mixed_sizes YAMS_BENCH_INGEST_MODE=directory \
+  YAMS_DISABLE_VECTORS=1 YAMS_BENCH_DISABLE_KG=1 YAMS_DISABLE_GLINER_TITLES=1 \
+  YAMS_BENCH_PACKED_STORAGE=1 \
+  build/release/tests/benchmarks/ingestion_e2e_bench
 
 # The guard keeps the benchmark's isolated daemon from resetting shared IO state
 YAMS_TEST_SAFE_SINGLE_INSTANCE=1 YAMS_BENCH_DATASET=scifact \

@@ -20,9 +20,10 @@ editor and your coding agents.
   download and encodes about 9,000 documents a second through the daemon on a
   CPU. A MiniLM model manages about 460 on the same path
   ([details](newsletter.md#2026-04-25-simeon-is-now-the-default-embedding-backend)).
-- **Measured retrieval.** Default hybrid search reaches 67.3 nDCG@10 and 79.1
-  recall@10 on BEIR scifact. Every number on the [benchmarks](benchmarks/index.md)
-  page says how it was produced.
+- **Measured retrieval & durable storage.** Default hybrid search reaches 67.3
+  nDCG@10 and 79.1 recall@10 on BEIR scifact, and opt-in packed WAL storage cuts
+  on-disk storage files by 99% while keeping `RPO = 0` crash durability. Every
+  number on the [benchmarks](benchmarks/index.md) page says how it was produced.
 - **Keeps up with your work.** `yams watch` keeps a project indexed as you edit,
   and `yams grep` searches the stored text of every file you added.
 
