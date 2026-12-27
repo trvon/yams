@@ -1934,25 +1934,80 @@ private:
         refBatch.operations.reserve(chunks.size() + 1);
 
         const auto chunkStoreStart = std::chrono::steady_clock::now();
-        for (const auto& chunk : chunks) {
+        // Identify unique chunks missing from storage so multi-chunk files use parallel
+        // storeBatchWithSizes() instead of serial per-chunk fsyncs + extra getBlockSize() stats.
+        std::vector<std::size_t> missingIndices;
+        std::unordered_map<std::string, size_t> storedSizes;
+        std::unordered_set<std::string> seenMissing;
+        std::unordered_set<std::string> seenExisting;
+        missingIndices.reserve(chunks.size());
+        storedSizes.reserve(chunks.size());
+
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            const auto& chunk = chunks[i];
+            if (seenMissing.contains(chunk.hash) || seenExisting.contains(chunk.hash)) {
+                bytesDeduped += chunk.size;
+                continue;
+            }
             auto existsResult = storage_->exists(chunk.hash);
             if (!existsResult) {
                 return Result<StoreResult>(existsResult.error());
             }
-
             if (existsResult.value()) {
+                seenExisting.insert(chunk.hash);
                 bytesDeduped += chunk.size;
             } else {
+                seenMissing.insert(chunk.hash);
+                missingIndices.push_back(i);
+                bytesStored += chunk.size;
+            }
+        }
+
+        // Parallelize across BatchWritePool only when a file has >= 4 missing chunks so small
+        // 1-3 chunk files avoid worker wakeups and vector copy overhead.
+        if (missingIndices.size() < 4) {
+            for (const std::size_t idx : missingIndices) {
+                const auto& chunk = chunks[idx];
                 auto storeResult = storage_->store(chunk.hash, chunkBytes(chunk));
                 if (!storeResult) {
                     return Result<StoreResult>(storeResult.error());
                 }
-                bytesStored += chunk.size;
             }
+        } else {
+            std::vector<std::pair<std::string, std::vector<std::byte>>> pendingWrites;
+            pendingWrites.reserve(missingIndices.size());
+            for (const std::size_t idx : missingIndices) {
+                const auto& chunk = chunks[idx];
+                auto span = chunkBytes(chunk);
+                pendingWrites.emplace_back(chunk.hash,
+                                           std::vector<std::byte>(span.begin(), span.end()));
+            }
+            auto batchResults = storage_->storeBatchWithSizes(pendingWrites);
+            if (batchResults.size() != pendingWrites.size()) {
+                return Result<StoreResult>(
+                    Error{ErrorCode::InternalError,
+                          "storeBatchWithSizes returned mismatched result count"});
+            }
+            for (std::size_t i = 0; i < pendingWrites.size(); ++i) {
+                if (!batchResults[i]) {
+                    return Result<StoreResult>(batchResults[i].error());
+                }
+                storedSizes.emplace(pendingWrites[i].first,
+                                    static_cast<size_t>(batchResults[i].value()));
+            }
+        }
 
-            auto blockSizeResult = storage_->getBlockSize(chunk.hash);
-            const size_t compressedSize =
-                blockSizeResult ? static_cast<size_t>(blockSizeResult.value()) : chunk.size;
+        for (const auto& chunk : chunks) {
+            size_t compressedSize = chunk.size;
+            if (auto it = storedSizes.find(chunk.hash); it != storedSizes.end()) {
+                compressedSize = it->second;
+            } else {
+                auto blockSizeResult = storage_->getBlockSize(chunk.hash);
+                if (blockSizeResult) {
+                    compressedSize = static_cast<size_t>(blockSizeResult.value());
+                }
+                storedSizes.emplace(chunk.hash, compressedSize);
+            }
             refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                            .blockHash = chunk.hash,
                                            .compressedSize = compressedSize,
