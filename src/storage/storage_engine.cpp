@@ -788,18 +788,69 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
     auto& hashMutex = pImpl->writeMutexPool.getMutex(hash);
     std::lock_guard<std::mutex> lock(hashMutex);
 
-    // Double-check after acquiring lock
-    if (std::filesystem::exists(objectPath)) {
-        return {};
+    // Double-check after acquiring lock. Never trust a 0-byte truncated existing object for
+    // non-empty data, and when verifyReads is enabled heal bit-rotted existing objects on re-store.
+    bool healExisting = false;
+    uint64_t existingSize = 0;
+    std::error_code existsEc;
+    const bool pathExists = std::filesystem::exists(objectPath, existsEc);
+    if (existsEc) {
+        pImpl->stats.failedOperations.fetch_add(1);
+        return Error{ErrorCode::IOError, "Failed to check object path: " + existsEc.message()};
+    }
+    if (pathExists) {
+        std::error_code szEc;
+        existingSize = std::filesystem::file_size(objectPath, szEc);
+        if (szEc || (existingSize == 0 && !data.empty())) {
+            spdlog::warn("Healing truncated/unreadable CAS object {} (existingSize={}, newSize={})",
+                         hash, existingSize, data.size());
+            if (szEc) {
+                existingSize = 0;
+            }
+            healExisting = true;
+        } else if (pImpl->config.verifyReads && !hash.ends_with(".manifest")) {
+            std::ifstream existingFile(objectPath, std::ios::binary);
+            std::vector<std::byte> storedBytes(static_cast<size_t>(existingSize));
+            if (!existingFile || !existingFile.read(reinterpret_cast<char*>(storedBytes.data()),
+                                                    static_cast<std::streamsize>(existingSize))) {
+                spdlog::warn("Healing unreadable CAS object {}", hash);
+                healExisting = true;
+            } else {
+                auto contentBytes = bytesForContentHash(storedBytes);
+                if (!contentBytes ||
+                    crypto::SHA256Hasher::hash(std::span<const std::byte>(
+                        contentBytes.value().data(), contentBytes.value().size())) != hash) {
+                    spdlog::warn("Healing corrupted CAS object {} during store()", hash);
+                    healExisting = true;
+                }
+            }
+        }
+        if (!healExisting) {
+            return {};
+        }
     }
 
-    // Perform atomic write
-    auto result = atomicWrite(objectPath, data);
+    // Perform atomic write (overwrite when healing a damaged existing object)
+    auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/!healExisting);
 
     if (result) {
-        // Update statistics
-        pImpl->stats.totalObjects.fetch_add(1);
-        pImpl->stats.totalBytes.fetch_add(data.size());
+        // Update statistics without double-counting totalObjects when healing an existing file.
+        if (!healExisting) {
+            pImpl->stats.totalObjects.fetch_add(1);
+            pImpl->stats.totalBytes.fetch_add(data.size());
+        } else if (data.size() >= existingSize) {
+            pImpl->stats.totalBytes.fetch_add(data.size() - existingSize);
+        } else {
+            const uint64_t delta = existingSize - data.size();
+            uint64_t cur = pImpl->stats.totalBytes.load(std::memory_order_relaxed);
+            while (cur > 0) {
+                const uint64_t next = (cur > delta) ? (cur - delta) : 0;
+                if (pImpl->stats.totalBytes.compare_exchange_weak(cur, next,
+                                                                  std::memory_order_relaxed)) {
+                    break;
+                }
+            }
+        }
         pImpl->stats.writeOperations.fetch_add(1);
         spdlog::debug("Stored object {} ({} bytes)", hash, data.size());
     } else {
@@ -1213,6 +1264,11 @@ Result<void> StorageEngine::remove(std::string_view hash) {
             return Error{ErrorCode::PermissionDenied, "Failed to remove object: " + ec.message()};
         }
         return Error{ErrorCode::IOError, "Object was not removed"};
+    }
+    if (pImpl->config.fsyncBeforeRename) {
+        if (!fsyncDirectory(objectPath.parent_path())) {
+            spdlog::warn("Failed to fsync parent directory after removing {}", hash);
+        }
     }
 
     // Update statistics using saturating subtraction to prevent underflow

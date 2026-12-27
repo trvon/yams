@@ -3518,6 +3518,24 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
         return result;
     }
 
+    // Fail closed if packed storage segments (.ypk) exist: loose-only manifest scanning would
+    // miss manifests stored inside pack segments and could delete live oversized/legacy chunks.
+    {
+        std::error_code packEc;
+        const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
+        if (fs::exists(packsDir, packEc) && fs::is_directory(packsDir, packEc)) {
+            for (const auto& entry : fs::directory_iterator(packsDir, packEc)) {
+                if (entry.is_regular_file(packEc) && entry.path().extension() == ".ypk") {
+                    result.skipped = 1;
+                    result.message = "Skipped: packed storage segments (.ypk) present; "
+                                     "loose-only chunk cleanup disabled to prevent data loss";
+                    spdlog::info("RepairService: {}", result.message);
+                    return result;
+                }
+            }
+        }
+    }
+
     GovernedCorpusScan scan("chunks", [this] { return isShuttingDown(); }, governance, progress);
     if (!scan.admit(result)) {
         return result;
@@ -3602,6 +3620,57 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
         result.message = "Refused: " + std::to_string(manifestFailures) +
                          " manifest(s) could not be read; no chunks deleted";
         return result;
+    }
+
+    // Also include live document hashes from yams.db so unmanifested direct blobs (e.g.
+    // storeBytes() <= 64 KiB) are never deleted even if refs.db has drifted. Fail closed if
+    // yams.db exists and cannot be queried.
+    {
+        std::error_code metaEc;
+        const fs::path metadataDbPath = cfg_.dataDir / "yams.db";
+        const bool metaExists = fs::exists(metadataDbPath, metaEc);
+        if (metaEc) {
+            sqlite3_close(db);
+            result.failed = 1;
+            result.message =
+                "Refused: could not stat yams.db (" + metaEc.message() + "); no chunks deleted";
+            return result;
+        }
+        if (metaExists) {
+            sqlite3* metaDb = nullptr;
+            int mrc = sqlite3_open_v2(metadataDbPath.string().c_str(), &metaDb,
+                                      SQLITE_OPEN_READONLY, nullptr);
+            if (mrc != SQLITE_OK) {
+                if (metaDb)
+                    sqlite3_close(metaDb);
+                sqlite3_close(db);
+                result.failed = 1;
+                result.message = "Refused: could not open yams.db to verify live document "
+                                 "references; no chunks deleted";
+                return result;
+            }
+            sqlite3_busy_timeout(metaDb, 5000);
+            sqlite3_stmt* mstmt = nullptr;
+            const char* msql = "SELECT sha256_hash FROM documents "
+                               "WHERE sha256_hash IS NOT NULL AND sha256_hash != ''";
+            mrc = sqlite3_prepare_v2(metaDb, msql, -1, &mstmt, nullptr);
+            if (mrc == SQLITE_OK) {
+                while ((mrc = sqlite3_step(mstmt)) == SQLITE_ROW) {
+                    const char* hash = reinterpret_cast<const char*>(sqlite3_column_text(mstmt, 0));
+                    if (hash)
+                        referencedHashes.insert(hash);
+                }
+                sqlite3_finalize(mstmt);
+            }
+            sqlite3_close(metaDb);
+            if (mrc != SQLITE_DONE) {
+                sqlite3_close(db);
+                result.failed = 1;
+                result.message = "Refused: could not read live document hashes from yams.db; "
+                                 "no chunks deleted";
+                return result;
+            }
+        }
     }
 
     // Find orphaned chunks
@@ -3810,6 +3879,25 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     if (!fs::exists(objectsPath)) {
         result.message = "No objects directory";
         return result;
+    }
+
+    // Fail closed if packed storage segments (.ypk) exist until block_reference_repair enumerates
+    // packed manifests and objects via IStorageEngine.
+    {
+        std::error_code packEc;
+        const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
+        if (fs::exists(packsDir, packEc) && fs::is_directory(packsDir, packEc)) {
+            for (const auto& entry : fs::directory_iterator(packsDir, packEc)) {
+                if (entry.is_regular_file(packEc) && entry.path().extension() == ".ypk") {
+                    result.skipped = 1;
+                    result.message =
+                        "Skipped: packed storage segments (.ypk) present; "
+                        "loose-only block-ref repair disabled to prevent refcount drift";
+                    spdlog::info("RepairService: {}", result.message);
+                    return result;
+                }
+            }
+        }
     }
 
     GovernedCorpusScan scan(
