@@ -294,6 +294,9 @@ lists the full set; copy only the sections you change, because a copied
 | Setting | Default | What it does |
 |---|---|---|
 | `[core] data_dir` | platform data dir | Where the corpus lives. `yams init` writes it. |
+| `[storage] packed_enabled` | `false` | Opt-in append-only `.ypk` pack segments with group-commit WAL (`RPO = 0`) for objects `<= pack_max_object_bytes`. Falls back transparently to existing loose `objects/` and oversized objects. Loose-only orphan chunk cleanup fails closed while `.ypk` segments are present. |
+| `[storage] pack_max_object_bytes` | `262144` (256 KiB) | Maximum object size stored inline in `.ypk` pack segments; larger objects use loose CAS storage. |
+| `[storage] pack_segment_bytes` | `67108864` (64 MiB) | Target `.ypk` pack segment roll size (must be `>= pack_max_object_bytes`). |
 | `[daemon] log_level` | `info` | Daemon log verbosity. |
 | `[embeddings] enable` | `true` | Set `false` to run text and grep search without embeddings. |
 | `[daemon.maintenance] vector_vacuum_interval_hours` | `24` | How often idle maintenance checks whether `vectors.db` is worth compacting. `0` disables. |
