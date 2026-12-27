@@ -91,13 +91,37 @@ normal daemon shutdown, then runs `resume` over the retained partial fixture. Re
 partial startup counts and converge to the exact full document/vector fingerprints without drops,
 duplicates, lock errors, writer errors, or remnants.
 
+### Storage comparison & byte-for-byte content integrity oracle
+
+`ingestion_e2e_bench` also supports comparing loose CAS storage against opt-in
+`PackedStorageEngine` (`.ypk` WAL segments) across realistic object-size mixes:
+
+- `YAMS_BENCH_PACKED_STORAGE=0|1` writes `[storage] packed_enabled` into the isolated
+  `config.toml` and configures `DaemonConfig::packedStorage` (`YAMS_BENCH_PACK_MAX_OBJECT_BYTES`,
+  `YAMS_BENCH_PACK_SEGMENT_BYTES`).
+- `YAMS_BENCH_CORPUS_PROFILE=uniform|mixed_sizes` selects uniform documents (default) or a
+  deterministic mixed-size corpus (60% 512 B–4 KiB, 30% 16 KiB–64 KiB, 10% 256 KiB–1 MiB).
+- **Content integrity oracle**: after pipeline drain (and at `replay` startup before re-ingest),
+  every generated document is retrieved through the live daemon's `IContentStore::retrieveBytes()`
+  and verified for exact byte length and SHA-256 match (`content_integrity_complete`,
+  `content_integrity_checked`, `content_integrity_mismatches`, `content_retrieval_ms`,
+  `content_integrity_fingerprint`).
+- **Disk footprint KPIs**: after clean daemon shutdown, `captureDiskFootprint()` records
+  `storage_logical_bytes`, `storage_allocated_bytes` (`st_blocks * 512` on POSIX, 4 KiB cluster
+  rounded on Windows), `storage_file_count`, `pack_file_count`, `loose_object_file_count`, and
+  `space_amplification_ratio`.
+
+Maintainers with the optional local `xplan` harness can run `ingest_storage_compare` (3 repeats,
+`mixed_sizes`, `initial` + `replay` restart with `primary_phase: initial`).
+
 ## Required experiment identity
 
 Every run must record these fields in machine-readable output:
 
 - Git revision, dirty state, build type, compiler/architecture, and benchmark binary SHA-256;
-- corpus seed, corpus fingerprint, corpus size, document size, ingest mode/concurrency, coalesce
-  window, and batch size;
+- corpus seed, corpus profile, corpus fingerprint, corpus size, document size, storage packed
+  configuration (`storage_packed_enabled`, `storage_pack_max_object_bytes`,
+  `storage_pack_segment_bytes`), ingest mode/concurrency, coalesce window, and batch size;
 - embedding backend and model name;
 - provider name/version and model URI or artifact path;
 - embedding dimension and embedding-space/recipe identity;
