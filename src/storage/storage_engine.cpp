@@ -841,7 +841,15 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
         } else if (data.size() >= existingSize) {
             pImpl->stats.totalBytes.fetch_add(data.size() - existingSize);
         } else {
-            pImpl->stats.totalBytes.fetch_sub(existingSize - data.size());
+            const uint64_t delta = existingSize - data.size();
+            uint64_t cur = pImpl->stats.totalBytes.load(std::memory_order_relaxed);
+            while (cur > 0) {
+                const uint64_t next = (cur > delta) ? (cur - delta) : 0;
+                if (pImpl->stats.totalBytes.compare_exchange_weak(cur, next,
+                                                                  std::memory_order_relaxed)) {
+                    break;
+                }
+            }
         }
         pImpl->stats.writeOperations.fetch_add(1);
         spdlog::debug("Stored object {} ({} bytes)", hash, data.size());
