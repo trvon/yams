@@ -13,6 +13,7 @@
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/knowledge_graph_store.h>
 
+#include <yams/common/hash_predicates.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/config/config_helpers.h>
@@ -33,6 +34,7 @@
 #include <yams/metadata/query_helpers.h>
 #include <yams/repair/embedding_repair_util.h>
 #include <yams/storage/block_reference_repair.h>
+#include <yams/storage/storage_engine.h>
 #include <yams/vector/vector_database.h>
 
 #include <spdlog/spdlog.h>
@@ -3513,26 +3515,41 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
     const auto scanStartTime = fs::file_time_type::clock::now();
 
-    if (!fs::exists(refsDbPath) || !fs::exists(objectsPath)) {
+    const auto contentStore = ctx_.getContentStore ? ctx_.getContentStore() : nullptr;
+    const auto storage = contentStore ? contentStore->getStorageEngine() : nullptr;
+
+    if (!fs::exists(refsDbPath) || (!storage && !fs::exists(objectsPath))) {
         result.message = "No refs.db or objects directory found";
         return result;
     }
 
-    // Fail closed if packed storage segments (.ypk) exist: loose-only manifest scanning would
-    // miss manifests stored inside pack segments and could delete live oversized/legacy chunks.
-    {
+    // Fail closed if packed storage segments (.ypk) exist and we have no pack-capable live
+    // IStorageEngine: loose-only scanning would miss manifests stored inside pack segments and
+    // could delete live loose chunks referenced only by packed manifests.
+    const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
+    auto latestPackSegmentMtime = [&packsDir]() -> std::optional<fs::file_time_type> {
         std::error_code packEc;
-        const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
+        std::optional<fs::file_time_type> latest;
         if (fs::exists(packsDir, packEc) && fs::is_directory(packsDir, packEc)) {
             for (const auto& entry : fs::directory_iterator(packsDir, packEc)) {
                 if (entry.is_regular_file(packEc) && entry.path().extension() == ".ypk") {
-                    result.skipped = 1;
-                    result.message = "Skipped: packed storage segments (.ypk) present; "
-                                     "loose-only chunk cleanup disabled to prevent data loss";
-                    spdlog::info("RepairService: {}", result.message);
-                    return result;
+                    std::error_code mEc;
+                    const auto mt = entry.last_write_time(mEc);
+                    if (!mEc && (!latest || mt > *latest)) {
+                        latest = mt;
+                    }
                 }
             }
+        }
+        return latest;
+    };
+    if (!storage || !storage->supportsPackedSegments()) {
+        if (latestPackSegmentMtime().has_value()) {
+            result.skipped = 1;
+            result.message = "Skipped: packed storage segments (.ypk) present without "
+                             "pack-capable storage engine; loose-only chunk cleanup disabled";
+            spdlog::info("RepairService: {}", result.message);
+            return result;
         }
     }
 
@@ -3581,12 +3598,60 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
                            " referenced hashes, scanning manifests...");
 
     // Every manifest is a reference to its chunks (and to the whole-file object), even when
-    // refs.db has drifted. Manifests live under storage/manifests; older stores kept some next to
-    // the objects. Parse them with the real deserializer; if any cannot be read, the referenced
-    // set is unknown and nothing may be deleted.
+    // refs.db has drifted. When a live IStorageEngine is available, enumerate all keys (packed +
+    // loose manifests & objects) through it; otherwise fall back to loose filesystem walks.
     std::size_t manifestsRead = 0;
     std::size_t manifestFailures = 0;
-    {
+    std::vector<std::string> engineObjectKeys;
+    std::unordered_set<std::string> seenManifestKeys;
+
+    auto decodeManifestViaEngine = [&](manifest::ManifestManager& manifests,
+                                       const std::string& key) -> Result<manifest::Manifest> {
+        auto rawRes = storage->retrieve(key);
+        if (!rawRes) {
+            return rawRes.error();
+        }
+        auto decoded = yams::storage::bytesForContentHash(rawRes.value());
+        if (!decoded) {
+            return decoded.error();
+        }
+        auto parsed = manifests.deserialize(decoded.value());
+        if (!parsed || !parsed.value().isValid()) {
+            return Error{ErrorCode::CorruptedData, "Invalid manifest " + key};
+        }
+        return parsed;
+    };
+
+    if (storage) {
+        auto keysRes = storage->list();
+        if (!keysRes) {
+            sqlite3_close(db);
+            result.failed = 1;
+            result.message = "Refused: could not list storage keys (" + keysRes.error().message +
+                             "); no chunks deleted";
+            return result;
+        }
+        manifest::ManifestManager manifests(manifest::ManifestManager::Config{});
+        for (auto& key : keysRes.value()) {
+            if (key.size() > 9 && key.ends_with(".manifest")) {
+                seenManifestKeys.insert(key);
+                auto parsed = decodeManifestViaEngine(manifests, key);
+                if (!parsed) {
+                    ++manifestFailures;
+                    spdlog::warn("[RepairService] chunks: cannot read manifest {}: {}", key,
+                                 parsed.error().message);
+                    continue;
+                }
+                ++manifestsRead;
+                referencedHashes.insert(parsed.value().fileHash);
+                for (const auto& chunk : parsed.value().chunks) {
+                    referencedHashes.insert(chunk.hash);
+                }
+            } else if (yams::common::isSha256Hex(key)) {
+                engineObjectKeys.push_back(std::move(key));
+            }
+        }
+    } else {
         manifest::ManifestManager manifests(manifest::ManifestManager::Config{});
         const auto collect = [&](const fs::path& root) {
             std::error_code ec;
@@ -3677,7 +3742,43 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     std::vector<std::pair<std::string, fs::path>> orphanedChunks;
     size_t dirsScanned = 0;
     const auto nowFileTime = fs::file_time_type::clock::now();
-    if (fs::exists(objectsPath)) {
+
+    // Conservative latest mtime across pack segments (used for minAge when an object lives in
+    // .ypk).
+    std::optional<fs::file_time_type> latestPackMtime;
+    if (storage && minAge > std::chrono::seconds{0}) {
+        latestPackMtime = latestPackSegmentMtime();
+    }
+
+    if (storage) {
+        for (const auto& fullHash : engineObjectKeys) {
+            if (referencedHashes.find(fullHash) != referencedHashes.end()) {
+                continue;
+            }
+            fs::path loosePath;
+            if (fullHash.size() > 2) {
+                const fs::path candidate = objectsPath / fullHash.substr(0, 2) / fullHash.substr(2);
+                std::error_code exEc;
+                if (fs::exists(candidate, exEc) && !exEc) {
+                    loosePath = candidate;
+                }
+            }
+            if (minAge > std::chrono::seconds{0}) {
+                if (!loosePath.empty()) {
+                    std::error_code mtimeEc;
+                    const auto mtime = fs::last_write_time(loosePath, mtimeEc);
+                    if (mtimeEc || mtime + minAge > nowFileTime) {
+                        result.skipped++;
+                        continue;
+                    }
+                } else if (!latestPackMtime || *latestPackMtime + minAge > nowFileTime) {
+                    result.skipped++;
+                    continue;
+                }
+            }
+            orphanedChunks.emplace_back(fullHash, std::move(loosePath));
+        }
+    } else if (fs::exists(objectsPath)) {
         for (const auto& dirEntry : fs::directory_iterator(objectsPath)) {
             if (!fs::is_directory(dirEntry))
                 continue;
@@ -3730,34 +3831,59 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
     {
         manifest::ManifestManager manifests(manifest::ManifestManager::Config{});
         std::size_t refreshFailures = 0;
-        const auto refreshCutoff = scanStartTime - std::chrono::seconds{2};
-        const auto refreshRecent = [&](const fs::path& root) {
-            std::error_code ec;
-            if (!fs::exists(root, ec))
-                return;
-            for (fs::recursive_directory_iterator it(root, ec), endIt; !ec && it != endIt;
-                 it.increment(ec)) {
-                if (!it->is_regular_file(ec) || it->path().extension() != ".manifest")
-                    continue;
-                std::error_code mtimeEc;
-                const auto mtime = it->last_write_time(mtimeEc);
-                if (!mtimeEc && mtime < refreshCutoff) {
-                    continue;
-                }
-                auto parsed = decodeManifestFile(manifests, it->path());
-                if (!parsed) {
-                    ++refreshFailures;
-                    continue;
-                }
-                referencedHashes.insert(parsed.value().fileHash);
-                for (const auto& chunk : parsed.value().chunks)
-                    referencedHashes.insert(chunk.hash);
-            }
-            if (ec)
+        if (storage) {
+            auto keysRes = storage->list();
+            if (!keysRes) {
                 ++refreshFailures;
-        };
-        refreshRecent(cfg_.dataDir / "storage" / "manifests");
-        refreshRecent(objectsPath);
+            } else {
+                for (const auto& key : keysRes.value()) {
+                    if (key.size() <= 9 || !key.ends_with(".manifest")) {
+                        continue;
+                    }
+                    if (seenManifestKeys.find(key) != seenManifestKeys.end()) {
+                        continue;
+                    }
+                    auto parsed = decodeManifestViaEngine(manifests, key);
+                    if (!parsed) {
+                        ++refreshFailures;
+                        continue;
+                    }
+                    referencedHashes.insert(parsed.value().fileHash);
+                    for (const auto& chunk : parsed.value().chunks) {
+                        referencedHashes.insert(chunk.hash);
+                    }
+                }
+            }
+        } else {
+            const auto refreshCutoff = scanStartTime - std::chrono::seconds{2};
+            const auto refreshRecent = [&](const fs::path& root) {
+                std::error_code ec;
+                if (!fs::exists(root, ec))
+                    return;
+                for (fs::recursive_directory_iterator it(root, ec), endIt; !ec && it != endIt;
+                     it.increment(ec)) {
+                    if (!it->is_regular_file(ec) || it->path().extension() != ".manifest")
+                        continue;
+                    std::error_code mtimeEc;
+                    const auto mtime = it->last_write_time(mtimeEc);
+                    if (!mtimeEc && mtime < refreshCutoff) {
+                        continue;
+                    }
+                    auto parsed = decodeManifestFile(manifests, it->path());
+                    if (!parsed) {
+                        ++refreshFailures;
+                        continue;
+                    }
+                    referencedHashes.insert(parsed.value().fileHash);
+                    for (const auto& chunk : parsed.value().chunks)
+                        referencedHashes.insert(chunk.hash);
+                }
+                if (ec)
+                    ++refreshFailures;
+            };
+            refreshRecent(cfg_.dataDir / "storage" / "manifests");
+            refreshRecent(objectsPath);
+        }
         if (refreshFailures > 0) {
             sqlite3_close(db);
             result.failed = refreshFailures;
@@ -3820,21 +3946,35 @@ RepairOperationResult RepairService::cleanOrphanedChunks(bool dryRun, bool verbo
         }
 
         if (minAge > std::chrono::seconds{0}) {
-            std::error_code mtimeEc;
-            const auto mtime = fs::last_write_time(path, mtimeEc);
-            if (mtimeEc || mtime + minAge > fs::file_time_type::clock::now()) {
-                rollbackTxn();
-                result.skipped++;
-                continue;
+            if (!path.empty()) {
+                std::error_code mtimeEc;
+                const auto mtime = fs::last_write_time(path, mtimeEc);
+                if (mtimeEc || mtime + minAge > fs::file_time_type::clock::now()) {
+                    rollbackTxn();
+                    result.skipped++;
+                    continue;
+                }
+            } else {
+                const auto packMtime = latestPackSegmentMtime();
+                if (!packMtime || *packMtime + minAge > fs::file_time_type::clock::now()) {
+                    rollbackTxn();
+                    result.skipped++;
+                    continue;
+                }
             }
         }
 
         bool removed = false;
-        try {
-            fs::remove(path);
-            removed = true;
-        } catch (...) {
-            removed = false;
+        if (storage) {
+            auto rmRes = storage->remove(hash);
+            removed = static_cast<bool>(rmRes) || rmRes.error().code == ErrorCode::ChunkNotFound;
+        } else {
+            try {
+                fs::remove(path);
+                removed = true;
+            } catch (...) {
+                removed = false;
+            }
         }
         if (!removed) {
             rollbackTxn();
@@ -3876,14 +4016,17 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     fs::path objectsPath = cfg_.dataDir / "storage" / "objects";
     fs::path refsDbPath = cfg_.dataDir / "storage" / "refs.db";
 
-    if (!fs::exists(objectsPath)) {
+    const auto contentStore = ctx_.getContentStore ? ctx_.getContentStore() : nullptr;
+    const auto storage = contentStore ? contentStore->getStorageEngine() : nullptr;
+
+    if (!storage && !fs::exists(objectsPath)) {
         result.message = "No objects directory";
         return result;
     }
 
-    // Fail closed if packed storage segments (.ypk) exist until block_reference_repair enumerates
-    // packed manifests and objects via IStorageEngine.
-    {
+    // Fail closed if packed storage segments (.ypk) exist and no pack-capable live IStorageEngine
+    // is attached.
+    if (!storage || !storage->supportsPackedSegments()) {
         std::error_code packEc;
         const fs::path packsDir = cfg_.dataDir / "storage" / "packs";
         if (fs::exists(packsDir, packEc) && fs::is_directory(packsDir, packEc)) {
@@ -3891,8 +4034,8 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
                 if (entry.is_regular_file(packEc) && entry.path().extension() == ".ypk") {
                     result.skipped = 1;
                     result.message =
-                        "Skipped: packed storage segments (.ypk) present; "
-                        "loose-only block-ref repair disabled to prevent refcount drift";
+                        "Skipped: packed storage segments (.ypk) present without pack-capable "
+                        "storage engine; loose-only block-ref repair disabled";
                     spdlog::info("RepairService: {}", result.message);
                     return result;
                 }
@@ -3918,6 +4061,7 @@ RepairOperationResult RepairService::repairBlockReferences(bool dryRun, bool ver
     options.rebuildIfMissing = true;
     options.manifestsPath = cfg_.dataDir / "storage" / "manifests";
     options.metadataDbPath = cfg_.dataDir / "yams.db";
+    options.storageEngine = storage.get();
     options.progress = [&progress](uint64_t processed, uint64_t total) {
         emitRepairProgress(progress, "block_refs", "repairing", processed, total, 0, 0, 0,
                            "Scanning block references");
