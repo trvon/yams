@@ -142,10 +142,19 @@ public:
         return sized;
     }
 
-    // Statistics
+    // Statistics & maintenance hooks (polymorphic defaults avoid concrete StorageEngine downcasts)
     virtual StorageStats getStats() const noexcept = 0;
     virtual Result<uint64_t> getStorageSize() const = 0;
     virtual Result<std::vector<std::string>> list(std::string_view prefix = "") const = 0;
+
+    virtual Result<void> verifyStorage() const {
+        return Error{ErrorCode::NotSupported, "Verification not supported by storage engine"};
+    }
+    virtual Result<void> compactStorage() {
+        return Error{ErrorCode::NotSupported, "Compaction not supported by storage engine"};
+    }
+    virtual bool isVerifyReadsEnabled() const noexcept { return false; }
+    virtual std::optional<std::filesystem::path> storageBasePath() const { return std::nullopt; }
 };
 
 /// Logical bytes of a stored object: decompressed if it carries a compression header.
@@ -200,6 +209,11 @@ public:
     // empty shard directories. It does not rewrite live objects or replace garbage collection.
     virtual Result<void> compact();
     Result<void> cleanupTempFiles();
+
+    Result<void> verifyStorage() const override { return verify(); }
+    Result<void> compactStorage() override { return compact(); }
+    bool isVerifyReadsEnabled() const noexcept override { return verifyReadsEnabled(); }
+    std::optional<std::filesystem::path> storageBasePath() const override { return getBasePath(); }
 
 #ifdef YAMS_TESTING
     static void testing_setAtomicWriteFailureAfterBytes(size_t bytes);

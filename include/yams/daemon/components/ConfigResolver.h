@@ -352,6 +352,11 @@ public:
     /// explicitly supplied policy is invalid; config remains unchanged on failure.
     static bool applyStorageDiskPressure(const ConfigSections& sections, DaemonConfig& config);
 
+    /// Apply opt-in [storage] packed-storage settings (packed_enabled, pack_max_object_bytes,
+    /// pack_segment_bytes). Returns false when an explicitly supplied value is invalid.
+    static bool applyStoragePacked(const ConfigSections& sections, DaemonConfig& config);
+    static void resolveStoragePackedPolicy(DaemonConfig& config);
+
     /// Apply [daemon.maintenance] (idle repair-service maintenance). Invalid values are
     /// logged and leave the default in place; maintenance is never a reason to refuse startup.
     static void applyDaemonMaintenance(const ConfigSections& sections, DaemonConfig& config);
