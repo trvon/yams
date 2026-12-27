@@ -89,6 +89,12 @@ public:
         std::optional<compression::CompressionHeader> header;
     };
 
+    struct BlockSizeInfo {
+        uint64_t storedBytes{0};
+        uint64_t uncompressedBytes{0};
+        bool compressed{false};
+    };
+
     // Core operations
     virtual Result<void> store(std::string_view hash, std::span<const std::byte> data) = 0;
     virtual Result<void> replace(std::string_view hash, std::span<const std::byte> data) {
@@ -115,6 +121,23 @@ public:
 
     // Get on-disk size of a block (returns compressed size if compression is enabled)
     virtual Result<uint64_t> getBlockSize(std::string_view hash) const = 0;
+
+    // Header-only size probe returning both stored and uncompressed byte sizes without reading
+    // full payloads when overridden by local storage engines.
+    virtual Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const {
+        auto raw = retrieveRaw(hash);
+        if (!raw) {
+            return raw.error();
+        }
+        const uint64_t stored = static_cast<uint64_t>(raw.value().data.size());
+        BlockSizeInfo info{stored, stored, false};
+        if (raw.value().header.has_value() && raw.value().header->validate() &&
+            stored == compression::CompressionHeader::SIZE + raw.value().header->compressedSize) {
+            info.uncompressedBytes = raw.value().header->uncompressedSize;
+            info.compressed = true;
+        }
+        return info;
+    }
 
     // Async operations
     virtual std::future<Result<void>> storeAsync(std::string_view hash,
@@ -181,6 +204,7 @@ public:
     Result<bool> exists(std::string_view hash) const noexcept override;
     Result<void> remove(std::string_view hash) override;
     Result<uint64_t> getBlockSize(std::string_view hash) const override;
+    Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const override;
 
     // Async operations with C++20 coroutines
     std::future<Result<void>> storeAsync(std::string_view hash,

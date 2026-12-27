@@ -62,6 +62,7 @@ public:
 
     [[nodiscard]] Result<void> remove(std::string_view hash) override;
     [[nodiscard]] Result<uint64_t> getBlockSize(std::string_view hash) const override;
+    [[nodiscard]] Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const override;
 
     // Async operations
     std::future<Result<void>> storeAsync(std::string_view hash,

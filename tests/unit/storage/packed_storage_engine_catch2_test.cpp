@@ -557,3 +557,114 @@ TEST_CASE("PackedStorageEngine: POSIX SIGKILL mid-write preserves 100% of commit
     }
 }
 #endif
+
+TEST_CASE("PackedStorageEngine: readOnly mode never mutates disk and rejects writes",
+          "[storage][packed][readonly][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_ro_");
+
+    // 1. Opening read-only on an empty directory must NOT create packs/ or any .ypk file.
+    {
+        PackedStorageConfig roCfg;
+        roCfg.basePath = tmp.path();
+        roCfg.readOnly = true;
+        PackedStorageEngine ro(roCfg);
+        CHECK_FALSE(std::filesystem::exists(tmp.path() / "packs"));
+        CHECK(ro.list().value().empty());
+        const auto data = makeBytes(64, 1);
+        const auto key = crypto::SHA256Hasher::hash(data);
+        auto storeRes = ro.store(key, data);
+        REQUIRE_FALSE(storeRes.has_value());
+        CHECK(storeRes.error().code == ErrorCode::PermissionDenied);
+        auto rmRes = ro.remove(key);
+        REQUIRE_FALSE(rmRes.has_value());
+        CHECK(rmRes.error().code == ErrorCode::PermissionDenied);
+        auto compRes = ro.compact();
+        REQUIRE_FALSE(compRes.has_value());
+        CHECK(compRes.error().code == ErrorCode::PermissionDenied);
+    }
+
+    // 2. Write a valid record, append torn trailing bytes, open read-only: file size must stay
+    //    untouched while the valid record remains readable.
+    const auto payload = makeBytes(512, 42);
+    const auto key = crypto::SHA256Hasher::hash(payload);
+    {
+        PackedStorageConfig rwCfg;
+        rwCfg.basePath = tmp.path();
+        rwCfg.fsyncOnCommit = true;
+        PackedStorageEngine rw(rwCfg);
+        REQUIRE(rw.store(key, payload).has_value());
+    }
+    const auto segPath = tmp.path() / "packs" / "pack_00000001.ypk";
+    {
+        std::ofstream out(segPath, std::ios::binary | std::ios::app);
+        const char garbage[19] = {'T', 'O', 'R', 'N', '_', 'T', 'A', 'I', 'L', 0};
+        out.write(garbage, sizeof(garbage));
+    }
+    const auto tornSize = std::filesystem::file_size(segPath);
+    {
+        PackedStorageConfig roCfg;
+        roCfg.basePath = tmp.path();
+        roCfg.readOnly = true;
+        PackedStorageEngine ro(roCfg);
+        CHECK(std::filesystem::file_size(segPath) == tornSize);
+        CHECK(ro.exists(key).value());
+        CHECK(ro.retrieve(key).value() == payload);
+    }
+}
+
+TEST_CASE("PackedStorageEngine: getBlockSizes, combined getStats, and IContentStore accessor",
+          "[storage][packed][stats][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_sizes_stats_");
+    const auto storageDir = tmp.path() / "storage";
+
+    // Pre-populate a legacy loose object before enabling packed storage.
+    const auto looseData = makeBytes(2048, 7);
+    const auto looseKey = crypto::SHA256Hasher::hash(looseData);
+    {
+        StorageConfig looseCfg{.basePath = storageDir};
+        auto loose = createStorageEngine(looseCfg);
+        REQUIRE(loose->store(looseKey, looseData).has_value());
+    }
+
+    api::ContentStoreConfig cfg;
+    cfg.storagePath = storageDir;
+    cfg.enableCompression = true;
+    cfg.enablePackedStorage = true;
+    cfg.packMaxObjectBytes = 64 * 1024;
+    cfg.packSegmentBytes = 256 * 1024;
+    auto storeRes = api::ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(storeRes.has_value());
+    auto store = std::move(storeRes).value();
+
+    auto engine = store->getStorageEngine();
+    REQUIRE(engine != nullptr);
+
+    // Highly compressible small payload stored into pack tier through CompressedStorageEngine.
+    std::vector<std::byte> compressible(8192, std::byte{'A'});
+    auto packedRes = store->storeBytes(compressible, api::ContentMetadata{.name = "comp.txt"});
+    REQUIRE(packedRes.has_value());
+
+    // Header-only size probe on compressed packed object: stored < uncompressed.
+    auto packedSizes = engine->getBlockSizes(packedRes.value().contentHash);
+    REQUIRE(packedSizes.has_value());
+    CHECK(packedSizes.value().compressed);
+    CHECK(packedSizes.value().uncompressedBytes == compressible.size());
+    CHECK(packedSizes.value().storedBytes < compressible.size());
+
+    // Header-only size probe on uncompressed fallback loose object: stored == uncompressed.
+    auto looseSizes = engine->getBlockSizes(looseKey);
+    REQUIRE(looseSizes.has_value());
+    CHECK_FALSE(looseSizes.value().compressed);
+    CHECK(looseSizes.value().storedBytes == looseData.size());
+    CHECK(looseSizes.value().uncompressedBytes == looseData.size());
+
+    // Store an oversized incompressible object directly into the fallback tier in this session
+    // so combined getStats() reflects both packed and fallback session writes.
+    const auto oversized = makeBytes(96 * 1024, 123);
+    const auto oversizedKey = crypto::SHA256Hasher::hash(oversized);
+    REQUIRE(engine->store(oversizedKey, oversized).has_value());
+
+    // Combined stats must include both packed objects and fallback loose objects.
+    const auto stats = engine->getStats();
+    CHECK(stats.totalObjects.load() >= 2u);
+}

@@ -15,6 +15,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace yams::storage {
+class IStorageEngine;
+}
+
 namespace yams::api {
 
 // Forward declarations
@@ -147,6 +151,9 @@ public:
     virtual Result<void> compact(ProgressCallback progress = nullptr) = 0;
     virtual Result<void> garbageCollect(ProgressCallback progress = nullptr) = 0;
     virtual void releaseIdleMemory() {}
+    [[nodiscard]] virtual std::shared_ptr<storage::IStorageEngine> getStorageEngine() const {
+        return nullptr;
+    }
 };
 
 // Configuration for content store

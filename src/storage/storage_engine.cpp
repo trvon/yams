@@ -1281,6 +1281,41 @@ Result<void> StorageEngine::remove(std::string_view hash) {
     return {};
 }
 
+Result<IStorageEngine::BlockSizeInfo> StorageEngine::getBlockSizes(std::string_view hash) const {
+    if (!isValidStorageKey(hash)) {
+        return Error{ErrorCode::InvalidArgument, "Invalid hash format"};
+    }
+    const auto objectPath = getObjectPath(hash);
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(objectPath, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            return Error{ErrorCode::ChunkNotFound, "Object not found"};
+        }
+        return Error{ErrorCode::IOError, ec.message()};
+    }
+    const uint64_t stored = static_cast<uint64_t>(sz);
+    BlockSizeInfo info{stored, stored, false};
+    if (stored >= compression::CompressionHeader::SIZE) {
+        std::ifstream in(objectPath, std::ios::binary);
+        if (in) {
+            std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
+            in.read(reinterpret_cast<char*>(hdrBuf.data()),
+                    static_cast<std::streamsize>(hdrBuf.size()));
+            if (in.gcount() == static_cast<std::streamsize>(hdrBuf.size())) {
+                auto parsed = compression::CompressionHeader::parse(hdrBuf);
+                if (parsed.has_value() && parsed.value().validate() &&
+                    stored ==
+                        compression::CompressionHeader::SIZE + parsed.value().compressedSize) {
+                    info.uncompressedBytes = parsed.value().uncompressedSize;
+                    info.compressed = true;
+                }
+            }
+        }
+    }
+    return info;
+}
+
 Result<uint64_t> StorageEngine::getBlockSize(std::string_view hash) const {
     // Allow manifest keys (hash.manifest) and regular hashes. Both forms must be hex-only
     // to keep sharded paths below the storage root.
@@ -1428,6 +1463,7 @@ Result<std::vector<std::string>> StorageEngine::list(std::string_view prefix) co
     }
 
     std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     return keys;
 }
 

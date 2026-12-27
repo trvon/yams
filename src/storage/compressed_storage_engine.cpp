@@ -291,6 +291,10 @@ public:
         return underlying_->getBlockSize(hash);
     }
 
+    Result<IStorageEngine::BlockSizeInfo> getBlockSizes(std::string_view hash) const {
+        return underlying_->getBlockSizes(hash);
+    }
+
     // Async operations - delegate to underlying storage
     std::future<Result<void>> storeAsync(std::string_view hash, std::span<const std::byte> data) {
         // For simplicity, run synchronously in thread - could be optimized
@@ -1068,6 +1072,11 @@ Result<void> CompressedStorageEngine::remove(std::string_view hash) {
 
 Result<uint64_t> CompressedStorageEngine::getBlockSize(std::string_view hash) const {
     return pImpl->getBlockSize(hash);
+}
+
+Result<IStorageEngine::BlockSizeInfo>
+CompressedStorageEngine::getBlockSizes(std::string_view hash) const {
+    return pImpl->getBlockSizes(hash);
 }
 
 // Required StorageEngine interface methods
