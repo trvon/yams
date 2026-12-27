@@ -1088,12 +1088,17 @@ TEST_CASE("RepairService::cleanOrphanedChunks handles packed .ypk and fails clos
     const std::string orphanHash = yams::crypto::SHA256Hasher::hash(orphanBytes);
     REQUIRE(packedStore->getStorageEngine()->store(orphanHash, orphanBytes).has_value());
 
+    // Close packedStore before reopening the same storageDir as loose-only (avoids concurrent
+    // ReferenceCounter SQLite lock contention on Linux and mirrors a real config-toggle restart).
+    packedStore.reset();
+
     // 1. Fail-closed when .ypk exists on disk but attached ContentStore is loose-only!
     {
         yams::api::ContentStoreConfig looseCfg;
         looseCfg.storagePath = storageDir;
         looseCfg.enablePackedStorage = false;
         auto looseStoreRes = yams::api::ContentStoreBuilder().withConfig(looseCfg).build();
+        INFO((looseStoreRes ? std::string{} : looseStoreRes.error().message));
         REQUIRE(looseStoreRes.has_value());
         std::shared_ptr<yams::api::IContentStore> looseStore(looseStoreRes.value().release());
 
@@ -1108,14 +1113,20 @@ TEST_CASE("RepairService::cleanOrphanedChunks handles packed .ypk and fails clos
         CHECK(res.skipped == 1);
         CHECK(res.succeeded == 0);
         CHECK(res.message.find("pack-capable") != std::string::npos);
-        CHECK(packedStore->getStorageEngine()->exists(orphanHash).value());
     }
 
-    // 2. Pack-capable live engine deletes the unreferenced packed orphan while preserving live doc.
+    // 2. Reopen pack-capable live engine: orphan must still exist from step 1, and cleanup now
+    //    deletes the unreferenced packed orphan while preserving the live packed doc.
     {
+        auto reopenedRes = yams::api::ContentStoreBuilder().withConfig(cfg).build();
+        INFO((reopenedRes ? std::string{} : reopenedRes.error().message));
+        REQUIRE(reopenedRes.has_value());
+        std::shared_ptr<yams::api::IContentStore> reopenedStore(reopenedRes.value().release());
+        REQUIRE(reopenedStore->getStorageEngine()->exists(orphanHash).value());
+
         StateComponent state;
         RepairServiceContext ctx{};
-        ctx.getContentStore = [packedStore]() { return packedStore; };
+        ctx.getContentStore = [reopenedStore]() { return reopenedStore; };
         RepairService::Config rcfg{};
         rcfg.dataDir = dir;
         RepairService svc(ctx, &state, []() -> std::size_t { return 0; }, rcfg);
@@ -1123,7 +1134,7 @@ TEST_CASE("RepairService::cleanOrphanedChunks handles packed .ypk and fails clos
         auto res = svc.testing_cleanOrphanedChunks(false, std::chrono::seconds{0});
         CHECK(res.failed == 0);
         CHECK(res.succeeded == 1);
-        CHECK(packedStore->getStorageEngine()->exists(liveRes.value().contentHash).value());
-        CHECK_FALSE(packedStore->getStorageEngine()->exists(orphanHash).value());
+        CHECK(reopenedStore->getStorageEngine()->exists(liveRes.value().contentHash).value());
+        CHECK_FALSE(reopenedStore->getStorageEngine()->exists(orphanHash).value());
     }
 }
