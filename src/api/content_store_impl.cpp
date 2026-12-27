@@ -627,7 +627,10 @@ public:
                 // rollback removing this call's +1 cannot delete a live legacy direct blob.
                 if (existed) {
                     auto rcRes = refCounter_->getRefCount(dataHash);
-                    if (rcRes && rcRes.value() == 0) {
+                    if (!rcRes) {
+                        return Result<StoreResult>(rcRes.error());
+                    }
+                    if (rcRes.value() == 0) {
                         refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                                        .blockHash = dataHash,
                                                        .compressedSize = trackedSize,

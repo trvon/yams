@@ -109,14 +109,15 @@
 #include <vector>
 #include <yams/compat/unistd.h>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/resource.h>
-#include <sys/stat.h>
 #elif defined(__linux__)
 #include <unistd.h>
 #include <sys/resource.h>
-#include <sys/stat.h>
 #endif
 
 namespace fs = std::filesystem;

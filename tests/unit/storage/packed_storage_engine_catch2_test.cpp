@@ -150,12 +150,14 @@ TEST_CASE("PackedStorageEngine: concurrent compact() preserves concurrent replac
             }
         }
     });
-    std::thread replacer([&] { REQUIRE(engine.replace(targetKey, updatedBytes).has_value()); });
+    bool replaceOk = false;
+    std::thread replacer([&] { replaceOk = engine.replace(targetKey, updatedBytes).has_value(); });
     auto compRes = engine.compact();
     replacer.join();
     stop.store(true, std::memory_order_relaxed);
     reader.join();
 
+    REQUIRE(replaceOk);
     REQUIRE(compRes.has_value());
     CHECK(readErrors.load() == 0);
     // Final value MUST be updatedBytes (compact() must never overwrite it with stale V1).
@@ -178,13 +180,15 @@ TEST_CASE("PackedStorageEngine: remove followed by immediate re-store stays live
     REQUIRE(engine.store(key, payload).has_value());
 
     // Submit remove + store back-to-back from two threads so they coalesce into the same batch.
+    bool storeOk = false;
     std::thread t1([&] { (void)engine.remove(key); });
     std::thread t2([&] {
         std::this_thread::sleep_for(std::chrono::microseconds{50});
-        REQUIRE(engine.store(key, payload).has_value());
+        storeOk = engine.store(key, payload).has_value();
     });
     t1.join();
     t2.join();
+    REQUIRE(storeOk);
 
     // After store() returns OK, re-storing again guarantees key is live and retrievable.
     REQUIRE(engine.store(key, payload).has_value());

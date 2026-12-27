@@ -147,6 +147,7 @@ struct ContentStoreBuilder::Impl {
                     .basePath = config.storagePath,
                     .maxPackedObjectBytes = config.packMaxObjectBytes,
                     .maxSegmentBytes = config.packSegmentBytes,
+                    .verifyReads = config.enableIntegrityChecks && !config.enableCompression,
                 };
                 storageEngine = std::make_shared<storage::PackedStorageEngine>(
                     std::move(packedConfig), std::move(storageEngine));
