@@ -295,6 +295,10 @@ public:
         return underlying_->getBlockSizes(hash);
     }
 
+    bool underlyingSupportsPackedSegments() const noexcept {
+        return underlying_ && underlying_->supportsPackedSegments();
+    }
+
     // Async operations - delegate to underlying storage
     std::future<Result<void>> storeAsync(std::string_view hash, std::span<const std::byte> data) {
         // For simplicity, run synchronously in thread - could be optimized
@@ -1108,6 +1112,10 @@ Result<void> CompressedStorageEngine::compact() {
 
 bool CompressedStorageEngine::isVerifyReadsEnabled() const noexcept {
     return pImpl && pImpl->isUnderlyingVerifyReadsEnabled();
+}
+
+bool CompressedStorageEngine::supportsPackedSegments() const noexcept {
+    return pImpl && pImpl->underlyingSupportsPackedSegments();
 }
 
 std::optional<std::filesystem::path> CompressedStorageEngine::storageBasePath() const {

@@ -789,12 +789,21 @@ struct PackedStorageEngine::Impl {
             activeSegmentOffset = validEnd;
         }
 
+        const std::uint64_t latestId = activeSegmentId.load(std::memory_order_acquire);
+        if (latestId > 0) {
+            stats.totalObjects.store(index.size(), std::memory_order_relaxed);
+            std::uint64_t liveBytes = 0;
+            for (const auto& [k, e] : index) {
+                liveBytes += e.payloadLen;
+            }
+            stats.totalBytes.store(liveBytes, std::memory_order_relaxed);
+        }
+
         if (config.readOnly) {
             return;
         }
 
         // Reopen the latest segment for append only if it recovered cleanly.
-        const std::uint64_t latestId = activeSegmentId.load(std::memory_order_acquire);
         if (latestId > 0 && latestSegmentClean) {
             const auto activePath = segmentFilePath(packsDir, latestId);
             std::error_code szEc;
@@ -817,14 +826,6 @@ struct PackedStorageEngine::Impl {
                 activeFd = ::open(activePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
 #endif
             }
-        }
-        if (latestId > 0) {
-            stats.totalObjects.store(index.size(), std::memory_order_relaxed);
-            std::uint64_t liveBytes = 0;
-            for (const auto& [k, e] : index) {
-                liveBytes += e.payloadLen;
-            }
-            stats.totalBytes.store(liveBytes, std::memory_order_relaxed);
         }
     }
 
@@ -1301,24 +1302,17 @@ PackedStorageEngine::getBlockSizes(std::string_view hash) const {
             return Error{ErrorCode::ChunkNotFound, "Object not found"};
         }
         const uint64_t stored = static_cast<uint64_t>(entry.payloadLen);
-        BlockSizeInfo info{stored, stored, false};
-        if (stored >= compression::CompressionHeader::SIZE) {
-            std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
-            if (auto r = pImpl->readSegmentSlice(entry.segmentId, entry.payloadOffset, hdrBuf);
-                !r) {
-                if (attempt == 0 && r.error().code == ErrorCode::ChunkNotFound) {
-                    continue;
-                }
-                return r.error();
-            }
-            auto parsed = compression::CompressionHeader::parse(hdrBuf);
-            if (parsed.has_value() && parsed.value().validate() &&
-                stored == compression::CompressionHeader::SIZE + parsed.value().compressedSize) {
-                info.uncompressedBytes = parsed.value().uncompressedSize;
-                info.compressed = true;
-            }
+        if (stored < compression::CompressionHeader::SIZE) {
+            return BlockSizeInfo{stored, stored, false};
         }
-        return info;
+        std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
+        if (auto r = pImpl->readSegmentSlice(entry.segmentId, entry.payloadOffset, hdrBuf); !r) {
+            if (attempt == 0 && r.error().code == ErrorCode::ChunkNotFound) {
+                continue;
+            }
+            return r.error();
+        }
+        return classifyBlockSizes(stored, hdrBuf);
     }
     return Error{ErrorCode::ChunkNotFound, "Object relocated during size probe"};
 }

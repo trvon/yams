@@ -103,6 +103,7 @@ public:
 
     Result<void> verifyStorage() const override;
     Result<void> compactStorage() override;
+    bool supportsPackedSegments() const noexcept override { return true; }
     bool isVerifyReadsEnabled() const noexcept override;
     std::optional<std::filesystem::path> storageBasePath() const override;
 

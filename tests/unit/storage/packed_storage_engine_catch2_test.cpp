@@ -609,6 +609,35 @@ TEST_CASE("PackedStorageEngine: readOnly mode never mutates disk and rejects wri
         CHECK(std::filesystem::file_size(segPath) == tornSize);
         CHECK(ro.exists(key).value());
         CHECK(ro.retrieve(key).value() == payload);
+        CHECK(ro.supportsPackedSegments());
+        // Read-only recovery must still populate stats & packed metrics from recovered index.
+        const auto roStats = ro.getStats();
+        CHECK(roStats.totalObjects.load() == 1u);
+        CHECK(roStats.totalBytes.load() == payload.size());
+        const auto roMetrics = ro.getPackedMetrics();
+        CHECK(roMetrics.packedObjects == 1u);
+        CHECK(roMetrics.packedBytes == payload.size());
+    }
+
+    // 3. StorageConfig::readOnly must not create directories and must reject mutations.
+    {
+        yams::test::TempDirGuard roLooseTmp("yams_loose_ro_");
+        const auto roBase = roLooseTmp.path() / "nonexistent_storage";
+        StorageConfig looseRoCfg;
+        looseRoCfg.basePath = roBase;
+        looseRoCfg.readOnly = true;
+        StorageEngine looseRo(looseRoCfg);
+        CHECK_FALSE(looseRo.supportsPackedSegments());
+        CHECK_FALSE(std::filesystem::exists(roBase));
+        auto stRes = looseRo.store(key, payload);
+        REQUIRE_FALSE(stRes.has_value());
+        CHECK(stRes.error().code == ErrorCode::PermissionDenied);
+        auto repRes = looseRo.replaceIfExists(key, payload);
+        REQUIRE_FALSE(repRes.has_value());
+        CHECK(repRes.error().code == ErrorCode::PermissionDenied);
+        auto cpRes = looseRo.compact();
+        REQUIRE_FALSE(cpRes.has_value());
+        CHECK(cpRes.error().code == ErrorCode::PermissionDenied);
     }
 }
 
@@ -667,4 +696,39 @@ TEST_CASE("PackedStorageEngine: getBlockSizes, combined getStats, and IContentSt
     // Combined stats must include both packed objects and fallback loose objects.
     const auto stats = engine->getStats();
     CHECK(stats.totalObjects.load() >= 2u);
+    CHECK(engine->supportsPackedSegments());
+
+    // Header classification edge cases: truncated CNRK, algorithm==None, and u64 wraparound.
+    {
+        compression::CompressionHeader hdr{};
+        hdr.algorithm = static_cast<uint8_t>(compression::CompressionAlgorithm::Zstandard);
+        hdr.uncompressedSize = 4096;
+        hdr.compressedSize = 200; // Claim 200 bytes when stored is only 80 (truncated).
+        auto hdrBytes = hdr.serialize();
+        auto truncRes = IStorageEngine::classifyBlockSizes(80, hdrBytes);
+        REQUIRE_FALSE(truncRes.has_value());
+        CHECK(truncRes.error().code == ErrorCode::CorruptedData);
+
+        // Overflow guard: UINT64_MAX - 16 compressedSize must never wrap SIZE + compressedSize
+        // into a false compressed match (parse() either rejects it as non-CNRK or fails closed).
+        hdr.uncompressedSize = std::numeric_limits<uint64_t>::max();
+        hdr.compressedSize = std::numeric_limits<uint64_t>::max() - 16;
+        hdrBytes = hdr.serialize();
+        auto wrapRes = IStorageEngine::classifyBlockSizes(64, hdrBytes);
+        if (wrapRes.has_value()) {
+            CHECK_FALSE(wrapRes.value().compressed);
+        } else {
+            CHECK(wrapRes.error().code == ErrorCode::CorruptedData);
+        }
+
+        // algorithm == None is treated as uncompressed (matches parseExactCompressionHeader).
+        hdr.algorithm = static_cast<uint8_t>(compression::CompressionAlgorithm::None);
+        hdr.compressedSize = 0;
+        hdrBytes = hdr.serialize();
+        auto noneRes = IStorageEngine::classifyBlockSizes(128, hdrBytes);
+        REQUIRE(noneRes.has_value());
+        CHECK_FALSE(noneRes.value().compressed);
+        CHECK(noneRes.value().storedBytes == 128u);
+        CHECK(noneRes.value().uncompressedBytes == 128u);
+    }
 }

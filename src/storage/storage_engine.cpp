@@ -411,6 +411,9 @@ struct StorageEngine::Impl {
 
     explicit Impl(StorageConfig cfg)
         : config(std::move(cfg)), writeMutexPool(config.mutexPoolSize) {
+        if (config.readOnly) {
+            return;
+        }
         // Initialize storage directory
         std::error_code ec;
         if (!yams::common::ensureDirectories(config.basePath / "objects", ec)) {
@@ -770,6 +773,9 @@ bool StorageEngine::verifyReadsEnabled() const noexcept {
 }
 
 Result<void> StorageEngine::store(std::string_view hash, std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     // Allow manifest keys (hash.manifest) and regular hashes. Both forms must be hex-only
     // to keep sharded paths below the storage root.
     if (!isValidStorageKey(hash)) {
@@ -861,6 +867,9 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
 }
 
 Result<void> StorageEngine::replace(std::string_view hash, std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     if (!isValidStorageKey(hash)) {
         spdlog::error(
             "Invalid storage key for replace: expected hex hash or hex hash manifest, got '{}'",
@@ -912,6 +921,9 @@ Result<void> StorageEngine::replace(std::string_view hash, std::span<const std::
 
 Result<void> StorageEngine::replaceIfExists(std::string_view hash,
                                             std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     if (!isValidStorageKey(hash)) {
         spdlog::error("Invalid storage key for replaceIfExists: expected hex hash or hex hash "
                       "manifest, got '{}'",
@@ -969,6 +981,10 @@ std::vector<Result<void>> StorageEngine::storeBatch(
     const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
     if (items.empty())
         return {};
+    if (pImpl->config.readOnly) {
+        return std::vector<Result<void>>(
+            items.size(), Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"});
+    }
 
     std::vector<Result<void>> results(items.size());
     const std::size_t maxConfiguredWriters =
@@ -1212,6 +1228,9 @@ Result<bool> StorageEngine::exists(std::string_view hash) const noexcept {
 }
 
 Result<void> StorageEngine::remove(std::string_view hash) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     // Allow manifest keys (hash.manifest) and regular hashes. Both forms must be hex-only
     // to keep sharded paths below the storage root.
     if (!isValidStorageKey(hash)) {
@@ -1295,25 +1314,21 @@ Result<IStorageEngine::BlockSizeInfo> StorageEngine::getBlockSizes(std::string_v
         return Error{ErrorCode::IOError, ec.message()};
     }
     const uint64_t stored = static_cast<uint64_t>(sz);
-    BlockSizeInfo info{stored, stored, false};
-    if (stored >= compression::CompressionHeader::SIZE) {
-        std::ifstream in(objectPath, std::ios::binary);
-        if (in) {
-            std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
-            in.read(reinterpret_cast<char*>(hdrBuf.data()),
-                    static_cast<std::streamsize>(hdrBuf.size()));
-            if (in.gcount() == static_cast<std::streamsize>(hdrBuf.size())) {
-                auto parsed = compression::CompressionHeader::parse(hdrBuf);
-                if (parsed.has_value() && parsed.value().validate() &&
-                    stored ==
-                        compression::CompressionHeader::SIZE + parsed.value().compressedSize) {
-                    info.uncompressedBytes = parsed.value().uncompressedSize;
-                    info.compressed = true;
-                }
-            }
-        }
+    if (stored < compression::CompressionHeader::SIZE) {
+        return BlockSizeInfo{stored, stored, false};
     }
-    return info;
+    std::ifstream in(objectPath, std::ios::binary);
+    if (!in) {
+        return Error{ErrorCode::IOError,
+                     "Failed to open storage object for header probe: " + objectPath.string()};
+    }
+    std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
+    in.read(reinterpret_cast<char*>(hdrBuf.data()), static_cast<std::streamsize>(hdrBuf.size()));
+    if (in.gcount() != static_cast<std::streamsize>(hdrBuf.size())) {
+        return Error{ErrorCode::IOError,
+                     "Short read probing storage object header: " + objectPath.string()};
+    }
+    return classifyBlockSizes(stored, hdrBuf);
 }
 
 Result<uint64_t> StorageEngine::getBlockSize(std::string_view hash) const {
@@ -1558,6 +1573,9 @@ Result<void> StorageEngine::verify() const {
 }
 
 Result<void> StorageEngine::compact() {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     spdlog::debug("Starting storage compaction");
 
     // Serialize with store/remove so empty shard pruning cannot race target parent creation.
@@ -1592,6 +1610,9 @@ Result<void> StorageEngine::compact() {
 }
 
 Result<void> StorageEngine::cleanupTempFiles() {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     spdlog::debug("Cleaning up temporary files...");
 
     auto cleaned = cleanupStaleTempFiles(pImpl->config.basePath / "temp");

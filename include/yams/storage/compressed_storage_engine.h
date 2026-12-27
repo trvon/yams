@@ -84,6 +84,7 @@ public:
     [[nodiscard]] Result<void> verify() const override;
     [[nodiscard]] Result<void> compact() override;
     [[nodiscard]] bool isVerifyReadsEnabled() const noexcept override;
+    [[nodiscard]] bool supportsPackedSegments() const noexcept override;
     [[nodiscard]] std::optional<std::filesystem::path> storageBasePath() const override;
 
     // Compression-specific methods
