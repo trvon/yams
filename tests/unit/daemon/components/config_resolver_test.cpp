@@ -2720,3 +2720,69 @@ engine = "connected"
         CHECK_FALSE(policy.representativeRule.has_value());
     }
 }
+
+TEST_CASE("ConfigResolver::applyStoragePacked parses and validates [storage] packed settings",
+          "[daemon][components][config][storage][packed][catch2]") {
+    SECTION("absent section succeeds and preserves default disabled policy") {
+        ConfigResolver::ConfigSections sections;
+        DaemonConfig config;
+        CHECK(ConfigResolver::applyStoragePacked(sections, config));
+        CHECK_FALSE(config.packedStorage.enabled);
+        CHECK(config.packedStorage.maxObjectBytes == 256u * 1024u);
+        CHECK(config.packedStorage.segmentBytes == 64u * 1024u * 1024u);
+    }
+
+    SECTION("valid [storage] packed keys override defaults") {
+        ConfigResolver::ConfigSections sections;
+        sections["storage"] = {{"packed_enabled", "true"},
+                               {"pack_max_object_bytes", "131072"},
+                               {"pack_segment_bytes", "8388608"}};
+        DaemonConfig config;
+        CHECK(ConfigResolver::applyStoragePacked(sections, config));
+        CHECK(config.packedStorage.enabled);
+        CHECK(config.packedStorage.maxObjectBytes == 131072u);
+        CHECK(config.packedStorage.segmentBytes == 8388608u);
+    }
+
+    SECTION("pack_segment_bytes smaller than pack_max_object_bytes is rejected fail-closed") {
+        ConfigResolver::ConfigSections sections;
+        sections["storage"] = {{"packed_enabled", "true"},
+                               {"pack_max_object_bytes", "524288"},
+                               {"pack_segment_bytes", "65536"}};
+        DaemonConfig config;
+        CHECK_FALSE(ConfigResolver::applyStoragePacked(sections, config));
+        CHECK_FALSE(config.packedStorage.enabled);
+        CHECK(config.packedStorage.maxObjectBytes == 256u * 1024u);
+        CHECK(config.packedStorage.segmentBytes == 64u * 1024u * 1024u);
+    }
+
+    SECTION("invalid values are rejected without mutating defaults") {
+        ConfigResolver::ConfigSections sections;
+        sections["storage"] = {{"packed_enabled", "maybe"},
+                               {"pack_max_object_bytes", "0"},
+                               {"pack_segment_bytes", "not-a-number"}};
+        DaemonConfig config;
+        CHECK_FALSE(ConfigResolver::applyStoragePacked(sections, config));
+        CHECK_FALSE(config.packedStorage.enabled);
+        CHECK(config.packedStorage.maxObjectBytes == 256u * 1024u);
+        CHECK(config.packedStorage.segmentBytes == 64u * 1024u * 1024u);
+    }
+}
+
+TEST_CASE_METHOD(ConfigResolverFixture,
+                 "ConfigResolver::resolveStoragePackedPolicy reads configFilePath for embedded "
+                 "hosts",
+                 "[daemon][components][config][storage][packed][catch2]") {
+    auto configPath = writeToml("config.toml", R"TOML(
+[storage]
+packed_enabled = true
+pack_max_object_bytes = 65536
+pack_segment_bytes = 4194304
+)TOML");
+    DaemonConfig config;
+    config.configFilePath = configPath;
+    ConfigResolver::resolveStoragePackedPolicy(config);
+    CHECK(config.packedStorage.enabled);
+    CHECK(config.packedStorage.maxObjectBytes == 65536u);
+    CHECK(config.packedStorage.segmentBytes == 4194304u);
+}

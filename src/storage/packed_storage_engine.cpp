@@ -36,8 +36,8 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
 
 namespace yams::storage {
@@ -1431,6 +1431,42 @@ Result<void> PackedStorageEngine::verify() const {
         }
     }
     return {};
+}
+
+Result<void> PackedStorageEngine::verifyStorage() const {
+    if (auto v = verify(); !v) {
+        return v;
+    }
+    if (pImpl->fallback) {
+        auto fb = pImpl->fallback->verifyStorage();
+        if (!fb && fb.error().code != ErrorCode::NotSupported) {
+            return fb;
+        }
+    }
+    return {};
+}
+
+Result<void> PackedStorageEngine::compactStorage() {
+    auto c = compact();
+    if (!c) {
+        return c.error();
+    }
+    if (pImpl->fallback) {
+        auto fb = pImpl->fallback->compactStorage();
+        if (!fb && fb.error().code != ErrorCode::NotSupported) {
+            return fb;
+        }
+    }
+    return {};
+}
+
+bool PackedStorageEngine::isVerifyReadsEnabled() const noexcept {
+    return pImpl->config.verifyReads ||
+           (pImpl->fallback && pImpl->fallback->isVerifyReadsEnabled());
+}
+
+std::optional<std::filesystem::path> PackedStorageEngine::storageBasePath() const {
+    return pImpl->config.basePath;
 }
 
 void PackedStorageEngine::flush() {

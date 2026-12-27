@@ -92,6 +92,13 @@ struct DaemonConfig {
     // Daemon-local disk pressure policy. Resolved from [storage.disk_pressure]; no env overlays.
     storage::DiskPressurePolicy diskPressure{};
 
+    // Opt-in group-commit WAL pack storage policy. Resolved from [storage]; no env overlays.
+    struct PackedStoragePolicy {
+        bool enabled{false};
+        std::size_t maxObjectBytes{256ULL * 1024ULL};
+        std::uint64_t segmentBytes{64ULL * 1024ULL * 1024ULL};
+    } packedStorage;
+
     // Typed runtime instrumentation profile. The "memory" profile suppresses
     // opportunistic startup maintenance that creates large transient allocator
     // churn, which is especially expensive under macOS MallocStackLogging.

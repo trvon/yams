@@ -6,6 +6,7 @@
 #include <yams/compression/compression_policy.h>
 #include <yams/config/config_helpers.h>
 #include <yams/storage/compressed_storage_engine.h>
+#include <yams/storage/packed_storage_engine.h>
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
@@ -130,6 +131,10 @@ struct ContentStoreBuilder::Impl {
                 Error{ErrorCode::InvalidArgument, "Explicit storage engine injection was null"});
         }
 
+        if (config.enablePackedStorage && storageEngine) {
+            spdlog::warn("ContentStoreBuilder: enablePackedStorage=true ignored because an "
+                         "explicit storage engine override is configured");
+        }
         if (!storageEngine) {
             storage::StorageConfig storageConfig{
                 .basePath = config.storagePath,
@@ -137,6 +142,18 @@ struct ContentStoreBuilder::Impl {
             };
             auto baseStorage = storage::createStorageEngine(storageConfig);
             storageEngine = std::shared_ptr<storage::IStorageEngine>(baseStorage.release());
+            if (config.enablePackedStorage) {
+                storage::PackedStorageConfig packedConfig{
+                    .basePath = config.storagePath,
+                    .maxPackedObjectBytes = config.packMaxObjectBytes,
+                    .maxSegmentBytes = config.packSegmentBytes,
+                };
+                storageEngine = std::make_shared<storage::PackedStorageEngine>(
+                    std::move(packedConfig), std::move(storageEngine));
+                spdlog::debug("Storage engine wrapped with PackedStorageEngine (maxObj={}B, "
+                              "seg={}B)",
+                              config.packMaxObjectBytes, config.packSegmentBytes);
+            }
         }
 
         // Wrap either default local storage or an injected storage engine (for example R2/S3) so
@@ -321,6 +338,21 @@ ContentStoreBuilder& ContentStoreBuilder::withDeduplication(bool enable) {
 
 ContentStoreBuilder& ContentStoreBuilder::withIntegrityChecks(bool enable) {
     pImpl->config.enableIntegrityChecks = enable;
+    return *this;
+}
+
+ContentStoreBuilder& ContentStoreBuilder::withPackedStorage(bool enable) {
+    pImpl->config.enablePackedStorage = enable;
+    return *this;
+}
+
+ContentStoreBuilder& ContentStoreBuilder::withPackMaxObjectBytes(size_t bytes) {
+    pImpl->config.packMaxObjectBytes = bytes;
+    return *this;
+}
+
+ContentStoreBuilder& ContentStoreBuilder::withPackSegmentBytes(uint64_t bytes) {
+    pImpl->config.packSegmentBytes = bytes;
     return *this;
 }
 
