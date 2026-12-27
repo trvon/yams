@@ -227,6 +227,30 @@ public:
         recordContentStorePhase("chunk_file", chunkStart);
         spdlog::debug("File chunked into {} chunks", chunks.size());
 
+        // Verify chunked bytes still match fileSize and fileHash (guards against TOCTOU source
+        // mutation between hashFile/stat and chunkFile, or stale precomputed hash hints).
+        {
+            uint64_t chunkedBytes = 0;
+            auto verifyHasher = crypto::createSHA256Hasher();
+            verifyHasher->init();
+            for (const auto& c : chunks) {
+                chunkedBytes += c.data.size();
+                if (!c.data.empty()) {
+                    verifyHasher->update(std::span<const std::byte>(c.data.data(), c.data.size()));
+                }
+            }
+            const std::string chunkedHash = verifyHasher->finalize();
+            if (chunkedBytes != fileSize || chunkedHash != fileHash) {
+                spdlog::warn(
+                    "ContentStore::store TOCTOU mismatch for {}: expected size={} hash={}, "
+                    "chunked size={} hash={}",
+                    path.string(), fileSize, fileHash, chunkedBytes, chunkedHash);
+                return Result<StoreResult>(
+                    Error{ErrorCode::InvalidState,
+                          "Source file changed during ingestion (hash/size mismatch)"});
+            }
+        }
+
         auto result = storeChunkedContent(
             fileHash, fileSize, fileInfo, metadata, chunks,
             [](const chunking::Chunk& c) {

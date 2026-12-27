@@ -788,13 +788,40 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
     auto& hashMutex = pImpl->writeMutexPool.getMutex(hash);
     std::lock_guard<std::mutex> lock(hashMutex);
 
-    // Double-check after acquiring lock
+    // Double-check after acquiring lock. Never trust a 0-byte truncated existing object for
+    // non-empty data, and when verifyReads is enabled heal bit-rotted existing objects on re-store.
+    bool healExisting = false;
     if (std::filesystem::exists(objectPath)) {
-        return {};
+        std::error_code szEc;
+        const auto existingSize = std::filesystem::file_size(objectPath, szEc);
+        if (szEc || (existingSize == 0 && !data.empty())) {
+            spdlog::warn("Healing truncated/unreadable CAS object {} (existingSize={}, newSize={})",
+                         hash, existingSize, data.size());
+            healExisting = true;
+        } else if (pImpl->config.verifyReads && !hash.ends_with(".manifest")) {
+            std::ifstream existingFile(objectPath, std::ios::binary);
+            std::vector<std::byte> storedBytes(static_cast<size_t>(existingSize));
+            if (!existingFile || !existingFile.read(reinterpret_cast<char*>(storedBytes.data()),
+                                                    static_cast<std::streamsize>(existingSize))) {
+                spdlog::warn("Healing unreadable CAS object {}", hash);
+                healExisting = true;
+            } else {
+                auto contentBytes = bytesForContentHash(storedBytes);
+                if (!contentBytes ||
+                    crypto::SHA256Hasher::hash(std::span<const std::byte>(
+                        contentBytes.value().data(), contentBytes.value().size())) != hash) {
+                    spdlog::warn("Healing corrupted CAS object {} during store()", hash);
+                    healExisting = true;
+                }
+            }
+        }
+        if (!healExisting) {
+            return {};
+        }
     }
 
-    // Perform atomic write
-    auto result = atomicWrite(objectPath, data);
+    // Perform atomic write (overwrite when healing a damaged existing object)
+    auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/!healExisting);
 
     if (result) {
         // Update statistics
@@ -1213,6 +1240,11 @@ Result<void> StorageEngine::remove(std::string_view hash) {
             return Error{ErrorCode::PermissionDenied, "Failed to remove object: " + ec.message()};
         }
         return Error{ErrorCode::IOError, "Object was not removed"};
+    }
+    if (pImpl->config.fsyncBeforeRename) {
+        if (!fsyncDirectory(objectPath.parent_path())) {
+            spdlog::warn("Failed to fsync parent directory after removing {}", hash);
+        }
     }
 
     // Update statistics using saturating subtraction to prevent underflow

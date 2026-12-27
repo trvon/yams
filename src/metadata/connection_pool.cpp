@@ -760,9 +760,12 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
         return timeoutResult.error();
     }
 
+    bool walEnabled = false;
     if (config_.enableWAL && !config_.readOnly) {
         if (auto walResult = db.enableWAL(); !walResult) {
             spdlog::warn("WAL enable failed: {}", walResult.error().message);
+        } else {
+            walEnabled = true;
         }
     }
     if (config_.enableForeignKeys) {
@@ -773,9 +776,15 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
 
 #ifdef YAMS_TESTING
     const bool relaxedSync = !yams::config::getenv_copy("YAMS_TEST_TMPDIR").empty();
-    (void)db.execute(relaxedSync ? "PRAGMA synchronous = OFF" : "PRAGMA synchronous = NORMAL");
+    if (!config_.readOnly && !walEnabled) {
+        // Non-WAL rollback journal requires FULL to avoid DB corruption on power loss.
+        (void)db.execute(relaxedSync ? "PRAGMA synchronous = OFF" : "PRAGMA synchronous = FULL");
+    } else {
+        (void)db.execute(relaxedSync ? "PRAGMA synchronous = OFF" : "PRAGMA synchronous = NORMAL");
+    }
 #else
-    (void)db.execute("PRAGMA synchronous = NORMAL");
+    (void)db.execute((!config_.readOnly && !walEnabled) ? "PRAGMA synchronous = FULL"
+                                                        : "PRAGMA synchronous = NORMAL");
 #endif
     (void)db.execute("PRAGMA temp_store = MEMORY");
     (void)db.execute("PRAGMA mmap_size = 268435456"); // 256MB

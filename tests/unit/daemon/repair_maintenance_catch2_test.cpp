@@ -730,6 +730,43 @@ TEST_CASE("RepairService: cleanOrphanedChunks decodes CNRK-compressed manifests 
         CHECK(fs::exists(plainChunkPath));
         CHECK(fs::exists(cnrkChunkPath));
     }
+
+    SECTION("preserves unmanifested direct blobs referenced in yams.db even when refs.db drifted") {
+        const std::string directHash = "dd" + std::string(62, '4');
+        fs::create_directories(objectsRoot / "dd");
+        const fs::path directBlobPath = objectsRoot / "dd" / directHash.substr(2);
+        writeText(directBlobPath, "direct-inline-blob");
+
+        // Create yams.db with a live document referencing directHash (no manifest, not in refs.db).
+        {
+            sqlite3* mdb = nullptr;
+            REQUIRE(sqlite3_open_v2((dir / "yams.db").string().c_str(), &mdb,
+                                    SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                                    nullptr) == SQLITE_OK);
+            execOrFail(mdb, "CREATE TABLE documents (id INTEGER PRIMARY KEY, sha256_hash TEXT)");
+            const std::string insertSql =
+                "INSERT INTO documents (sha256_hash) VALUES ('" + directHash + "')";
+            execOrFail(mdb, insertSql.c_str());
+            sqlite3_close_v2(mdb);
+        }
+
+        auto res = service.testing_cleanOrphanedChunks(false);
+        CHECK(res.failed == 0);
+        CHECK(res.succeeded == 1); // only orphanChunkPath deleted
+        CHECK(fs::exists(directBlobPath));
+        CHECK(fs::exists(plainChunkPath));
+        CHECK(fs::exists(cnrkChunkPath));
+        CHECK_FALSE(fs::exists(orphanChunkPath));
+    }
+
+    SECTION("refuses to delete any chunks when yams.db exists but is corrupt") {
+        writeText(dir / "yams.db", "not-a-valid-sqlite-database-header");
+        auto res = service.testing_cleanOrphanedChunks(false);
+        CHECK(res.failed > 0);
+        CHECK(res.succeeded == 0);
+        CHECK(res.message.find("Refused:") != std::string::npos);
+        CHECK(fs::exists(orphanChunkPath));
+    }
 }
 
 TEST_CASE("RepairService optimizeDatabase prunes bloated refs.db audit logs and reclaims pages",

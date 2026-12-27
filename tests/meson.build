@@ -2035,6 +2035,15 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_file_loss_integrity_exe = executable('catch2_file_loss_integrity',
+    files('unit/storage/file_loss_integrity_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   compressed_corpus_invariants_catch2_test = executable('compressed_corpus_invariants_catch2_test',
     files(
       'unit/storage/compressed_corpus_invariants_catch2_test.cpp',
@@ -3999,6 +4008,12 @@ if catch2_dep.found()
     suite: ['catch2', 'slow', 'stress', 'storage', 'concurrency'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 300
+  )
+
+  test('file_loss_integrity', catch2_file_loss_integrity_exe,
+    suite: ['catch2', 'unit', 'storage', 'integrity'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
   )
 
   test('sync_trust', catch2_sync_trust_exe,
