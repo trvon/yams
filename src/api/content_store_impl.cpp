@@ -627,7 +627,10 @@ public:
                 // rollback removing this call's +1 cannot delete a live legacy direct blob.
                 if (existed) {
                     auto rcRes = refCounter_->getRefCount(dataHash);
-                    if (rcRes && rcRes.value() == 0) {
+                    if (!rcRes) {
+                        return Result<StoreResult>(rcRes.error());
+                    }
+                    if (rcRes.value() == 0) {
                         refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                                        .blockHash = dataHash,
                                                        .compressedSize = trackedSize,
@@ -1434,8 +1437,8 @@ public:
             spdlog::warn("Content store verification failed: {}", message);
         };
 
-        if (auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get())) {
-            auto storageVerify = concreteStorage->verify();
+        if (storage_) {
+            auto storageVerify = storage_->verifyStorage();
             if (!storageVerify && storageVerify.error().code != ErrorCode::NotSupported) {
                 fail("storage engine object verification failed: " + storageVerify.error().message);
             }
@@ -1580,9 +1583,8 @@ public:
     Result<void> compact([[maybe_unused]] ProgressCallback progress) override {
         spdlog::info("Starting content store compaction");
 
-        // Delegate to storage engine (cast to concrete type)
-        if (auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get())) {
-            return concreteStorage->compact();
+        if (storage_) {
+            return storage_->compactStorage();
         }
 
         return Result<void>(
@@ -1593,13 +1595,11 @@ public:
     Result<void> garbageCollect([[maybe_unused]] ProgressCallback progress) override {
         spdlog::debug("Starting garbage collection");
 
-        // Cast to concrete types for GarbageCollector access
         auto* concreteRefCounter = dynamic_cast<storage::ReferenceCounter*>(refCounter_.get());
-        auto* concreteStorage = dynamic_cast<storage::StorageEngine*>(storage_.get());
 
-        if (!concreteRefCounter || !concreteStorage) {
+        if (!concreteRefCounter || !storage_) {
             spdlog::warn("Garbage collection not supported: requires concrete ReferenceCounter and "
-                         "StorageEngine implementations");
+                         "storage engine");
             return Result<void>();
         }
 
@@ -1620,7 +1620,7 @@ public:
             };
         }
 
-        auto gc = storage::createGarbageCollector(*concreteRefCounter, *concreteStorage);
+        auto gc = storage::createGarbageCollector(*concreteRefCounter, *storage_);
         auto result = gc->collect(gcOptions);
 
         if (!result) {

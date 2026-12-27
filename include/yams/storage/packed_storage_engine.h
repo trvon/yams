@@ -97,6 +97,11 @@ public:
     /// Verify CRC32 (and SHA-256 for non-manifest keys) of every live packed object.
     Result<void> verify() const;
 
+    Result<void> verifyStorage() const override;
+    Result<void> compactStorage() override;
+    bool isVerifyReadsEnabled() const noexcept override;
+    std::optional<std::filesystem::path> storageBasePath() const override;
+
     /// Wait for any in-flight coalesced write batch to complete.
     void flush();
 

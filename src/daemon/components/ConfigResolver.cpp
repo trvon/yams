@@ -2134,6 +2134,70 @@ bool ConfigResolver::applyStorageDiskPressure(const ConfigSections& sections,
     return true;
 }
 
+bool ConfigResolver::applyStoragePacked(const ConfigSections& sections, DaemonConfig& config) {
+    const auto section = sections.find("storage");
+    if (section == sections.end()) {
+        return true;
+    }
+
+    auto policy = config.packedStorage;
+    if (const auto it = section->second.find("packed_enabled"); it != section->second.end()) {
+        const auto parsed = parseBoolValue(it->second);
+        if (!parsed) {
+            spdlog::warn("Config: storage.packed_enabled must be boolean");
+            return false;
+        }
+        policy.enabled = *parsed;
+    }
+    if (const auto it = section->second.find("pack_max_object_bytes");
+        it != section->second.end()) {
+        const auto parsed = parseUnsignedIntegral<std::size_t>(it->second);
+        if (!parsed || *parsed == 0) {
+            spdlog::warn("Config: storage.pack_max_object_bytes must be a positive integer");
+            return false;
+        }
+        policy.maxObjectBytes = *parsed;
+    }
+    if (const auto it = section->second.find("pack_segment_bytes"); it != section->second.end()) {
+        const auto parsed = parseUnsignedIntegral<std::uint64_t>(it->second);
+        if (!parsed || *parsed == 0) {
+            spdlog::warn("Config: storage.pack_segment_bytes must be a positive integer");
+            return false;
+        }
+        policy.segmentBytes = *parsed;
+    }
+    if (policy.enabled && policy.segmentBytes < policy.maxObjectBytes) {
+        spdlog::warn("Config: storage.pack_segment_bytes ({}) must be >= "
+                     "storage.pack_max_object_bytes ({})",
+                     policy.segmentBytes, policy.maxObjectBytes);
+        return false;
+    }
+    config.packedStorage = policy;
+    return true;
+}
+
+void ConfigResolver::resolveStoragePackedPolicy(DaemonConfig& config) {
+    if (config.packedStorage.enabled || config.configFilePath.empty()) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(config.configFilePath, ec) || ec) {
+        return;
+    }
+    const auto flat = yams::config::parse_simple_toml(config.configFilePath);
+    ConfigSections sections;
+    constexpr std::string_view kPrefix = "storage.";
+    for (const auto& [key, val] : flat) {
+        if (key.size() > kPrefix.size() && key.compare(0, kPrefix.size(), kPrefix) == 0) {
+            sections["storage"][key.substr(kPrefix.size())] = val;
+        }
+    }
+    if (sections.find("storage") == sections.end()) {
+        return;
+    }
+    (void)applyStoragePacked(sections, config);
+}
+
 void ConfigResolver::applyDaemonMaintenance(const ConfigSections& sections, DaemonConfig& config) {
     const auto section = sections.find("daemon.maintenance");
     if (section == sections.end()) {

@@ -2,6 +2,7 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include <source_location>

@@ -151,15 +151,18 @@ public:
 
 // Configuration for content store
 struct ContentStoreConfig {
-    std::filesystem::path storagePath;     // Base storage path
-    size_t chunkSize = DEFAULT_CHUNK_SIZE; // Chunk size for deduplication
-    bool enableCompression = true;         // Enable compression
-    std::string compressionType = "zstd";  // Compression algorithm
-    size_t compressionLevel = 3;           // Compression level
-    bool enableDeduplication = true;       // Enable deduplication
-    size_t maxConcurrentOps = 10;          // Max concurrent operations
-    bool enableIntegrityChecks = true;     // Enable integrity verification
-    std::chrono::seconds gcInterval{3600}; // Garbage collection interval
+    std::filesystem::path storagePath;                     // Base storage path
+    size_t chunkSize = DEFAULT_CHUNK_SIZE;                 // Chunk size for deduplication
+    bool enableCompression = true;                         // Enable compression
+    std::string compressionType = "zstd";                  // Compression algorithm
+    size_t compressionLevel = 3;                           // Compression level
+    bool enableDeduplication = true;                       // Enable deduplication
+    size_t maxConcurrentOps = 10;                          // Max concurrent operations
+    bool enableIntegrityChecks = true;                     // Enable integrity verification
+    std::chrono::seconds gcInterval{3600};                 // Garbage collection interval
+    bool enablePackedStorage = false;                      // Opt-in group-commit WAL pack storage
+    size_t packMaxObjectBytes = 256ULL * 1024ULL;          // Max object size stored in pack files
+    uint64_t packSegmentBytes = 64ULL * 1024ULL * 1024ULL; // Target size per pack segment
 
     // Validate configuration
     [[nodiscard]] Result<void> validate() const {
@@ -172,6 +175,11 @@ struct ContentStoreConfig {
         }
 
         if (maxConcurrentOps == 0) {
+            return Result<void>(ErrorCode::InvalidArgument);
+        }
+
+        if (enablePackedStorage &&
+            (packMaxObjectBytes == 0 || packSegmentBytes < packMaxObjectBytes)) {
             return Result<void>(ErrorCode::InvalidArgument);
         }
 

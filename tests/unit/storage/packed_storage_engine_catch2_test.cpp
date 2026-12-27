@@ -16,10 +16,11 @@
 
 #ifndef _WIN32
 #include <csignal>
-#include <sys/wait.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #endif
 
+#include <yams/api/content_store_builder.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/crypto/hasher.h>
 #include <yams/storage/compressed_storage_engine.h>
@@ -149,12 +150,14 @@ TEST_CASE("PackedStorageEngine: concurrent compact() preserves concurrent replac
             }
         }
     });
-    std::thread replacer([&] { REQUIRE(engine.replace(targetKey, updatedBytes).has_value()); });
+    bool replaceOk = false;
+    std::thread replacer([&] { replaceOk = engine.replace(targetKey, updatedBytes).has_value(); });
     auto compRes = engine.compact();
     replacer.join();
     stop.store(true, std::memory_order_relaxed);
     reader.join();
 
+    REQUIRE(replaceOk);
     REQUIRE(compRes.has_value());
     CHECK(readErrors.load() == 0);
     // Final value MUST be updatedBytes (compact() must never overwrite it with stale V1).
@@ -177,13 +180,15 @@ TEST_CASE("PackedStorageEngine: remove followed by immediate re-store stays live
     REQUIRE(engine.store(key, payload).has_value());
 
     // Submit remove + store back-to-back from two threads so they coalesce into the same batch.
+    bool storeOk = false;
     std::thread t1([&] { (void)engine.remove(key); });
     std::thread t2([&] {
         std::this_thread::sleep_for(std::chrono::microseconds{50});
-        REQUIRE(engine.store(key, payload).has_value());
+        storeOk = engine.store(key, payload).has_value();
     });
     t1.join();
     t2.join();
+    REQUIRE(storeOk);
 
     // After store() returns OK, re-storing again guarantees key is live and retrievable.
     REQUIRE(engine.store(key, payload).has_value());
@@ -239,6 +244,61 @@ TEST_CASE("PackedStorageEngine: compact() never resurrects tombstoned keys acros
         CHECK_FALSE(reopened.exists(victimKey).value());
         CHECK(reopened.exists(survivorKey).value());
         CHECK(reopened.verify().has_value());
+    }
+}
+
+TEST_CASE("ContentStoreBuilder::withPackedStorage(true) supports store, retrieve, verify, "
+          "compact, and GC",
+          "[storage][packed][content_store][catch2]") {
+    for (bool enableCompression : {false, true}) {
+        DYNAMIC_SECTION("compression=" << (enableCompression ? "on" : "off")) {
+            yams::test::TempDirGuard tmp(enableCompression ? "yams_cs_packed_comp_"
+                                                           : "yams_cs_packed_bare_");
+            const auto storageDir = tmp.path() / "storage";
+
+            api::ContentStoreConfig cfg;
+            cfg.storagePath = storageDir;
+            cfg.chunkSize = 65536;
+            cfg.enableCompression = enableCompression;
+            cfg.enableDeduplication = true;
+            cfg.enablePackedStorage = true;
+            cfg.packMaxObjectBytes = 128 * 1024;
+            cfg.packSegmentBytes = 128 * 1024; // Roll segments quickly to exercise real compaction
+            cfg.gcInterval = std::chrono::seconds{0};
+
+            auto storeRes = api::ContentStoreBuilder().withConfig(cfg).build();
+            REQUIRE(storeRes.has_value());
+            auto store = std::move(storeRes).value();
+
+            const auto smallData = makeBytes(4096, 13);
+            const auto largeVictim = makeBytes(196608, 17);
+            const auto largeSurvivor = makeBytes(196608, 29);
+            auto rSmall = store->storeBytes(smallData, api::ContentMetadata{.name = "small.txt"});
+            auto rVictim =
+                store->storeBytes(largeVictim, api::ContentMetadata{.name = "victim.bin"});
+            auto rSurvivor =
+                store->storeBytes(largeSurvivor, api::ContentMetadata{.name = "survivor.bin"});
+            REQUIRE(rSmall.has_value());
+            REQUIRE(rVictim.has_value());
+            REQUIRE(rSurvivor.has_value());
+
+            CHECK(std::filesystem::exists(storageDir / "packs" / "pack_00000001.ypk"));
+            CHECK(store->retrieveBytes(rSmall.value().contentHash).value() == smallData);
+            CHECK(store->retrieveBytes(rVictim.value().contentHash).value() == largeVictim);
+            CHECK(store->retrieveBytes(rSurvivor.value().contentHash).value() == largeSurvivor);
+            CHECK(store->verify().has_value());
+
+            // Remove chunked victim so GarbageCollector actually sweeps unreferenced packed chunks,
+            // then run compact() on sealed tombstoned pack segments.
+            CHECK(store->remove(rVictim.value().contentHash).has_value());
+            CHECK(store->remove(rSmall.value().contentHash).has_value());
+            CHECK(store->garbageCollect().has_value());
+            CHECK(store->compact().has_value());
+
+            CHECK_FALSE(store->retrieveBytes(rVictim.value().contentHash).has_value());
+            CHECK(store->retrieveBytes(rSurvivor.value().contentHash).value() == largeSurvivor);
+            CHECK(store->verify().has_value());
+        }
     }
 }
 

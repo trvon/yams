@@ -202,8 +202,7 @@ public:
             decoded = std::move(decomp.value());
         }
 
-        const auto* baseEngine = underlyingStorageEngine();
-        if (baseEngine != nullptr && baseEngine->verifyReadsEnabled() && !isManifestKey(hash)) {
+        if (underlying_ != nullptr && underlying_->isVerifyReadsEnabled() && !isManifestKey(hash)) {
             auto computed = crypto::SHA256Hasher::hash(std::span<const std::byte>(decoded));
             if (computed != hash) {
                 spdlog::error("CompressedStorageEngine retrieve hash mismatch for {}: computed={}",
@@ -227,12 +226,26 @@ public:
 
     bool hasUnderlying() const noexcept { return underlying_ != nullptr; }
 
-    const StorageEngine* underlyingStorageEngine() const noexcept {
-        return dynamic_cast<const StorageEngine*>(underlying_.get());
+    Result<void> verifyUnderlying() const {
+        return underlying_
+                   ? underlying_->verifyStorage()
+                   : Result<void>(Error{ErrorCode::InvalidState,
+                                        "CompressedStorageEngine has no underlying storage"});
     }
 
-    StorageEngine* underlyingStorageEngine() noexcept {
-        return dynamic_cast<StorageEngine*>(underlying_.get());
+    Result<void> compactUnderlying() {
+        return underlying_
+                   ? underlying_->compactStorage()
+                   : Result<void>(Error{ErrorCode::InvalidState,
+                                        "CompressedStorageEngine has no underlying storage"});
+    }
+
+    [[nodiscard]] bool isUnderlyingVerifyReadsEnabled() const noexcept {
+        return underlying_ && underlying_->isVerifyReadsEnabled();
+    }
+
+    [[nodiscard]] std::optional<std::filesystem::path> underlyingBasePath() const {
+        return underlying_ ? underlying_->storageBasePath() : std::nullopt;
     }
 
     Result<void> remove(std::string_view hash) { return underlying_->remove(hash); }
@@ -998,8 +1011,10 @@ std::filesystem::path wrapperBasePath(const std::shared_ptr<StorageEngine>& unde
 }
 
 std::filesystem::path wrapperBasePath(const std::shared_ptr<IStorageEngine>& underlying) {
-    if (const auto* concrete = dynamic_cast<const StorageEngine*>(underlying.get())) {
-        return concrete->getBasePath();
+    if (underlying) {
+        if (auto base = underlying->storageBasePath(); base && !base->empty()) {
+            return *base;
+        }
     }
     return wrapperScratchPath();
 }
@@ -1072,21 +1087,22 @@ Result<void> CompressedStorageEngine::verify() const {
     if (!pImpl || !pImpl->hasUnderlying()) {
         return Error{ErrorCode::InvalidState, "CompressedStorageEngine has no underlying storage"};
     }
-    if (const auto* concrete = pImpl->underlyingStorageEngine()) {
-        return concrete->verify();
-    }
-    return Error{ErrorCode::NotSupported,
-                 "Verification not supported by underlying storage engine"};
+    return pImpl->verifyUnderlying();
 }
 
 Result<void> CompressedStorageEngine::compact() {
     if (!pImpl || !pImpl->hasUnderlying()) {
         return Error{ErrorCode::InvalidState, "CompressedStorageEngine has no underlying storage"};
     }
-    if (auto* concrete = pImpl->underlyingStorageEngine()) {
-        return concrete->compact();
-    }
-    return Error{ErrorCode::NotSupported, "Compaction not supported by underlying storage engine"};
+    return pImpl->compactUnderlying();
+}
+
+bool CompressedStorageEngine::isVerifyReadsEnabled() const noexcept {
+    return pImpl && pImpl->isUnderlyingVerifyReadsEnabled();
+}
+
+std::optional<std::filesystem::path> CompressedStorageEngine::storageBasePath() const {
+    return pImpl ? pImpl->underlyingBasePath() : std::nullopt;
 }
 
 // Async operations
