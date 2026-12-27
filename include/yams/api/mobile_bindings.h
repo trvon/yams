@@ -65,6 +65,10 @@ typedef enum yams_mobile_backend_mode {
     YAMS_MOBILE_BACKEND_DAEMON = 1
 } yams_mobile_backend_mode;
 
+/** Feature toggle bit for `yams_mobile_context_config.flags`: enable group-commit WAL `.ypk`
+ * packed storage engine for small objects (falls back transparently to loose CAS). */
+#define YAMS_MOBILE_FLAG_PACKED_STORAGE (1u << 0)
+
 typedef struct yams_mobile_context_config {
     uint32_t struct_size; /**< Size of this struct for forward compatibility (set to sizeof). */
     uint32_t version;     /**< Packed API version from `YAMS_MOBILE_API_VERSION`. */
