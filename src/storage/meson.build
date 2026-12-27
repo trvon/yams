@@ -28,6 +28,7 @@ yams_storage_engine = static_library('yams_storage_engine',
   [
     'corpus_stats.cpp',
     'storage_engine.cpp',
+    'packed_storage_engine.cpp',
     'compressed_storage_engine.cpp',
     'storage_backend_factory.cpp',
     'storage_backend_engine_adapter.cpp',

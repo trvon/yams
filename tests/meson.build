@@ -2044,6 +2044,15 @@ if catch2_dep.found()
     install: false,
   )
 
+  catch2_packed_storage_engine_exe = executable('catch2_packed_storage_engine',
+    files('unit/storage/packed_storage_engine_catch2_test.cpp'),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
   compressed_corpus_invariants_catch2_test = executable('compressed_corpus_invariants_catch2_test',
     files(
       'unit/storage/compressed_corpus_invariants_catch2_test.cpp',
@@ -4012,6 +4021,12 @@ if catch2_dep.found()
 
   test('file_loss_integrity', catch2_file_loss_integrity_exe,
     suite: ['catch2', 'unit', 'storage', 'integrity'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('packed_storage_engine', catch2_packed_storage_engine_exe,
+    suite: ['catch2', 'unit', 'storage', 'integrity', 'concurrency'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 120
   )
