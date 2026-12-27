@@ -5,8 +5,10 @@
 #include "../../common/metadata_test_db.h"
 #include "../../common/test_helpers_catch2.h"
 
+#include <yams/api/content_store_builder.h>
 #include <yams/app/services/session_service.hpp>
 #include <yams/compression/framed_payload.h>
+#include <yams/crypto/hasher.h>
 #include <yams/daemon/components/repair/repair_plan_builder.h>
 #include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ResourceGovernor.h>
@@ -1057,4 +1059,71 @@ TEST_CASE("PeriodicMaintenanceScheduler enforces single scan slot and one-shot r
 
     // Third tick: nothing due.
     CHECK_FALSE(sched.runDue(t0 + std::chrono::milliseconds{2}));
+}
+
+TEST_CASE("RepairService::cleanOrphanedChunks handles packed .ypk and fails closed when loose-only",
+          "[daemon][repair][chunks][packed][catch2]") {
+    yams::test::TempDirGuard tmp("yams_repair_packed_chunks_");
+    const fs::path dir = tmp.path();
+    const fs::path storageDir = dir / "storage";
+
+    yams::api::ContentStoreConfig cfg;
+    cfg.storagePath = storageDir;
+    cfg.enableCompression = true;
+    cfg.enableDeduplication = true;
+    cfg.enablePackedStorage = true;
+    cfg.packMaxObjectBytes = 64 * 1024;
+    cfg.packSegmentBytes = 256 * 1024;
+    auto packedStoreRes = yams::api::ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(packedStoreRes.has_value());
+    std::shared_ptr<yams::api::IContentStore> packedStore(packedStoreRes.value().release());
+
+    // Store a referenced packed doc + an unreferenced packed orphan chunk directly via engine.
+    std::vector<std::byte> liveBytes(2048, std::byte{'K'});
+    auto liveRes =
+        packedStore->storeBytes(liveBytes, yams::api::ContentMetadata{.name = "live.txt"});
+    REQUIRE(liveRes.has_value());
+
+    std::vector<std::byte> orphanBytes(1024, std::byte{'O'});
+    const std::string orphanHash = yams::crypto::SHA256Hasher::hash(orphanBytes);
+    REQUIRE(packedStore->getStorageEngine()->store(orphanHash, orphanBytes).has_value());
+
+    // 1. Fail-closed when .ypk exists on disk but attached ContentStore is loose-only!
+    {
+        yams::api::ContentStoreConfig looseCfg;
+        looseCfg.storagePath = storageDir;
+        looseCfg.enablePackedStorage = false;
+        auto looseStoreRes = yams::api::ContentStoreBuilder().withConfig(looseCfg).build();
+        REQUIRE(looseStoreRes.has_value());
+        std::shared_ptr<yams::api::IContentStore> looseStore(looseStoreRes.value().release());
+
+        StateComponent state;
+        RepairServiceContext ctx{};
+        ctx.getContentStore = [looseStore]() { return looseStore; };
+        RepairService::Config rcfg{};
+        rcfg.dataDir = dir;
+        RepairService svc(ctx, &state, []() -> std::size_t { return 0; }, rcfg);
+
+        auto res = svc.testing_cleanOrphanedChunks(false, std::chrono::seconds{0});
+        CHECK(res.skipped == 1);
+        CHECK(res.succeeded == 0);
+        CHECK(res.message.find("pack-capable") != std::string::npos);
+        CHECK(packedStore->getStorageEngine()->exists(orphanHash).value());
+    }
+
+    // 2. Pack-capable live engine deletes the unreferenced packed orphan while preserving live doc.
+    {
+        StateComponent state;
+        RepairServiceContext ctx{};
+        ctx.getContentStore = [packedStore]() { return packedStore; };
+        RepairService::Config rcfg{};
+        rcfg.dataDir = dir;
+        RepairService svc(ctx, &state, []() -> std::size_t { return 0; }, rcfg);
+
+        auto res = svc.testing_cleanOrphanedChunks(false, std::chrono::seconds{0});
+        CHECK(res.failed == 0);
+        CHECK(res.succeeded == 1);
+        CHECK(packedStore->getStorageEngine()->exists(liveRes.value().contentHash).value());
+        CHECK_FALSE(packedStore->getStorageEngine()->exists(orphanHash).value());
+    }
 }

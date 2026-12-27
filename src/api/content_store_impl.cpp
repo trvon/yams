@@ -1647,6 +1647,8 @@ public:
         }
     }
 
+    std::shared_ptr<storage::IStorageEngine> getStorageEngine() const override { return storage_; }
+
 private:
     struct PreparedBatchStore {
         std::chrono::steady_clock::time_point startedAt;

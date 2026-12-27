@@ -347,6 +347,10 @@ struct PackedStorageEngine::Impl {
         if (config.maxPackedObjectBytes > kMaxSupportedPayloadBytes) {
             config.maxPackedObjectBytes = kMaxSupportedPayloadBytes;
         }
+        if (config.readOnly) {
+            recoverSegments();
+            return;
+        }
         std::filesystem::create_directories(packsDir);
         recoverSegments();
         if (activeSegmentId.load(std::memory_order_acquire) == 0 || !hasActiveWriterHandle()) {
@@ -743,10 +747,11 @@ struct PackedStorageEngine::Impl {
             }
             in.close();
 
-            // Truncate torn/incomplete trailing bytes ONLY on the latest active segment. Sealed
-            // segments are never silently truncated on mid-file corruption.
+            // Truncate torn/incomplete trailing bytes ONLY on the latest active segment when opened
+            // read-write. Read-only openers (e.g., `yams doctor` against a live daemon) never
+            // mutate segment files.
             if (validEnd < fileSize) {
-                if (isLatestSegment) {
+                if (isLatestSegment && !config.readOnly) {
                     std::error_code truncEc;
                     std::filesystem::resize_file(path, validEnd, truncEc);
                     if (!truncEc) {
@@ -769,19 +774,36 @@ struct PackedStorageEngine::Impl {
                         latestSegmentClean = false;
                         continue;
                     }
+                } else if (isLatestSegment && config.readOnly) {
+                    spdlog::debug("PackedStorageEngine (read-only): ignoring trailing {} bytes "
+                                  "on active segment {}",
+                                  fileSize - validEnd, path.filename().string());
                 } else {
                     spdlog::error("PackedStorageEngine: detected corruption in sealed segment {} "
                                   "at offset {} / {}; preserving file without truncation",
                                   path.filename().string(), validEnd, fileSize);
                 }
             }
-            segStats.totalBytes = isLatestSegment ? validEnd : fileSize;
+            segStats.totalBytes = (isLatestSegment && !config.readOnly) ? validEnd : fileSize;
             activeSegmentId.store(segId, std::memory_order_release);
             activeSegmentOffset = validEnd;
         }
 
-        // Reopen the latest segment for append only if it recovered cleanly.
         const std::uint64_t latestId = activeSegmentId.load(std::memory_order_acquire);
+        if (latestId > 0) {
+            stats.totalObjects.store(index.size(), std::memory_order_relaxed);
+            std::uint64_t liveBytes = 0;
+            for (const auto& [k, e] : index) {
+                liveBytes += e.payloadLen;
+            }
+            stats.totalBytes.store(liveBytes, std::memory_order_relaxed);
+        }
+
+        if (config.readOnly) {
+            return;
+        }
+
+        // Reopen the latest segment for append only if it recovered cleanly.
         if (latestId > 0 && latestSegmentClean) {
             const auto activePath = segmentFilePath(packsDir, latestId);
             std::error_code szEc;
@@ -804,14 +826,6 @@ struct PackedStorageEngine::Impl {
                 activeFd = ::open(activePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
 #endif
             }
-        }
-        if (latestId > 0) {
-            stats.totalObjects.store(index.size(), std::memory_order_relaxed);
-            std::uint64_t liveBytes = 0;
-            for (const auto& [k, e] : index) {
-                liveBytes += e.payloadLen;
-            }
-            stats.totalBytes.store(liveBytes, std::memory_order_relaxed);
         }
     }
 
@@ -1014,6 +1028,9 @@ PackedStorageEngine::PackedStorageEngine(PackedStorageConfig config,
 PackedStorageEngine::~PackedStorageEngine() = default;
 
 Result<void> PackedStorageEngine::store(std::string_view hash, std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "PackedStorageEngine is read-only"};
+    }
     if (!isValidPackKey(hash)) {
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
@@ -1040,6 +1057,9 @@ Result<void> PackedStorageEngine::store(std::string_view hash, std::span<const s
 }
 
 Result<void> PackedStorageEngine::replace(std::string_view hash, std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "PackedStorageEngine is read-only"};
+    }
     if (!isValidPackKey(hash)) {
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
@@ -1079,6 +1099,9 @@ Result<void> PackedStorageEngine::replace(std::string_view hash, std::span<const
 
 Result<void> PackedStorageEngine::replaceIfExists(std::string_view hash,
                                                   std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "PackedStorageEngine is read-only"};
+    }
     if (!isValidPackKey(hash)) {
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
@@ -1211,6 +1234,9 @@ Result<bool> PackedStorageEngine::exists(std::string_view hash) const noexcept {
 }
 
 Result<void> PackedStorageEngine::remove(std::string_view hash) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "PackedStorageEngine is read-only"};
+    }
     if (!isValidPackKey(hash)) {
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
@@ -1254,6 +1280,43 @@ Result<uint64_t> PackedStorageEngine::getBlockSize(std::string_view hash) const 
     return Error{ErrorCode::ChunkNotFound, "Object not found"};
 }
 
+Result<IStorageEngine::BlockSizeInfo>
+PackedStorageEngine::getBlockSizes(std::string_view hash) const {
+    if (!isValidPackKey(hash)) {
+        return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        PackEntry entry{};
+        bool found = false;
+        {
+            std::lock_guard lock(pImpl->indexMutex);
+            if (auto it = pImpl->index.find(hash); it != pImpl->index.end()) {
+                entry = it->second;
+                found = true;
+            }
+        }
+        if (!found) {
+            if (pImpl->fallback) {
+                return pImpl->fallback->getBlockSizes(hash);
+            }
+            return Error{ErrorCode::ChunkNotFound, "Object not found"};
+        }
+        const uint64_t stored = static_cast<uint64_t>(entry.payloadLen);
+        if (stored < compression::CompressionHeader::SIZE) {
+            return BlockSizeInfo{stored, stored, false};
+        }
+        std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
+        if (auto r = pImpl->readSegmentSlice(entry.segmentId, entry.payloadOffset, hdrBuf); !r) {
+            if (attempt == 0 && r.error().code == ErrorCode::ChunkNotFound) {
+                continue;
+            }
+            return r.error();
+        }
+        return classifyBlockSizes(stored, hdrBuf);
+    }
+    return Error{ErrorCode::ChunkNotFound, "Object relocated during size probe"};
+}
+
 std::future<Result<void>> PackedStorageEngine::storeAsync(std::string_view hash,
                                                           std::span<const std::byte> data) {
     std::promise<Result<void>> p;
@@ -1292,6 +1355,11 @@ std::vector<Result<void>> PackedStorageEngine::storeBatch(
 
 std::vector<Result<uint64_t>> PackedStorageEngine::storeBatchWithSizes(
     const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
+    if (pImpl->config.readOnly) {
+        return std::vector<Result<uint64_t>>(
+            items.size(), Result<uint64_t>(Error{ErrorCode::PermissionDenied,
+                                                 "PackedStorageEngine is read-only"}));
+    }
     std::vector<Result<uint64_t>> results(items.size(), Result<uint64_t>(0));
     std::vector<std::size_t> packIndices;
     std::vector<WriteRequest> packRequests;
@@ -1337,7 +1405,23 @@ std::vector<Result<uint64_t>> PackedStorageEngine::storeBatchWithSizes(
 }
 
 StorageStats PackedStorageEngine::getStats() const noexcept {
-    return pImpl->stats;
+    StorageStats combined = pImpl->stats;
+    if (pImpl->fallback) {
+        const StorageStats fb = pImpl->fallback->getStats();
+        combined.totalObjects.fetch_add(fb.totalObjects.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+        combined.totalBytes.fetch_add(fb.totalBytes.load(std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
+        combined.writeOperations.fetch_add(fb.writeOperations.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+        combined.readOperations.fetch_add(fb.readOperations.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+        combined.deleteOperations.fetch_add(fb.deleteOperations.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+        combined.failedOperations.fetch_add(fb.failedOperations.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+    }
+    return combined;
 }
 
 Result<uint64_t> PackedStorageEngine::getStorageSize() const {
@@ -1383,6 +1467,9 @@ Result<std::vector<std::string>> PackedStorageEngine::list(std::string_view pref
 }
 
 Result<std::size_t> PackedStorageEngine::compact() {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "PackedStorageEngine is read-only"};
+    }
     std::lock_guard compactLock(pImpl->compactMutex);
     flush();
     std::vector<std::uint64_t> candidateSegs;
