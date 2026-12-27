@@ -762,10 +762,21 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
 
     bool walEnabled = false;
     if (config_.enableWAL && !config_.readOnly) {
-        if (auto walResult = db.enableWAL(); !walResult) {
-            spdlog::warn("WAL enable failed: {}", walResult.error().message);
+        if (auto walStmt = db.prepare("PRAGMA journal_mode = WAL"); !walStmt) {
+            spdlog::warn("WAL enable failed: {}", walStmt.error().message);
+        } else if (auto step = walStmt.value().step(); !step || !step.value()) {
+            spdlog::warn("WAL enable returned no journal_mode row");
         } else {
-            walEnabled = true;
+            auto mode = walStmt.value().getString(0);
+            std::transform(mode.begin(), mode.end(), mode.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (mode == "wal") {
+                walEnabled = true;
+            } else {
+                spdlog::warn("SQLite refused WAL mode (active journal_mode='{}'); enforcing "
+                             "PRAGMA synchronous = FULL",
+                             mode);
+            }
         }
     }
     if (config_.enableForeignKeys) {

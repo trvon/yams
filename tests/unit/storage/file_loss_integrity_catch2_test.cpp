@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -302,7 +301,17 @@ TEST_CASE("ContentStore::store(path) rejects TOCTOU hash mismatch instead of wri
     CHECK_FALSE(std::filesystem::exists(badManifest));
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if !__has_feature(thread_sanitizer)
+#define YAMS_RUN_FORK_CRASH_TESTS 1
+#endif
+#else
+#define YAMS_RUN_FORK_CRASH_TESTS 1
+#endif
+#endif
+
+#ifdef YAMS_RUN_FORK_CRASH_TESTS
 TEST_CASE("POSIX SIGKILL mid-batch crash preserves 100% of pre-crash committed files",
           "[storage][crash][integrity][file-loss][catch2]") {
     yams::test::TempDirGuard tmp("yams_sigkill_crash_");
@@ -334,10 +343,14 @@ TEST_CASE("POSIX SIGKILL mid-batch crash preserves 100% of pre-crash committed f
         }
     }
 
-    // Phase 2: Fork a child that continuously writes new files; SIGKILL it mid-flight.
+    // Phase 2: Fork a child that signals via pipe after its first write, then continues writing
+    // until parent sends SIGKILL.
+    int readyPipe[2] = {-1, -1};
+    REQUIRE(::pipe(readyPipe) == 0);
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        ::close(readyPipe[0]);
         auto storeRes = ContentStoreBuilder()
                             .withStoragePath(storageDir)
                             .withChunkSize(65536)
@@ -351,11 +364,19 @@ TEST_CASE("POSIX SIGKILL mid-batch crash preserves 100% of pre-crash committed f
         for (int i = 0; i < 500; ++i) {
             auto data = makeDeterministicBytes(98304, static_cast<std::uint8_t>(50 + (i % 200)));
             (void)store->storeBytes(data, ContentMetadata{.name = "crash_" + std::to_string(i)});
+            if (i == 0) {
+                const char byte = 1;
+                (void)::write(readyPipe[1], &byte, 1);
+                ::close(readyPipe[1]);
+            }
         }
         ::_exit(0);
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ::close(readyPipe[1]);
+    char readyByte = 0;
+    (void)::read(readyPipe[0], &readyByte, 1);
+    ::close(readyPipe[0]);
     (void)::kill(pid, SIGKILL);
     int status = 0;
     REQUIRE(::waitpid(pid, &status, 0) == pid);
