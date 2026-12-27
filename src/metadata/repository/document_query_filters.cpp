@@ -121,22 +121,28 @@ void appendCommonDocumentFilters(const DocumentQueryOptions& options, bool joinF
                 normalized.pop_back();
 
             if (!normalized.empty()) {
+                // Use half-open ASCII range [normalized + '/', normalized + '0') ('/' = 0x2F,
+                // '0' = 0x30) instead of LIKE '/%' so SQLite can use B-tree indexes
+                // (idx_documents_path_prefix / idx_document_path_heads_prefix / idx_documents_path)
+                // and directory names containing '_' or '%' are matched literally.
+                const std::string rangeStart = normalized + '/';
+                const std::string rangeEnd = normalized + '0';
                 if (hasPathIndexing) {
                     std::string clause = "(" + qcol(flavor, "path_prefix") + " = ?";
                     addTextParam(params, normalized);
                     if (options.includeSubdirectories) {
-                        clause += " OR " + qcol(flavor, "path_prefix") + " LIKE ?";
-                        std::string likeValue = normalized;
-                        likeValue.append("/%");
-                        addTextParam(params, likeValue);
+                        clause += " OR (" + qcol(flavor, "path_prefix") + " >= ? AND " +
+                                  qcol(flavor, "path_prefix") + " < ?)";
+                        addTextParam(params, rangeStart);
+                        addTextParam(params, rangeEnd);
                     }
                     clause += ')';
                     conditions.emplace_back(std::move(clause));
                 } else {
-                    std::string likeValue = normalized;
-                    likeValue.append("/%");
-                    conditions.emplace_back(qcol(flavor, "file_path") + " LIKE ?");
-                    addTextParam(params, likeValue);
+                    conditions.emplace_back("(" + qcol(flavor, "file_path") + " >= ? AND " +
+                                            qcol(flavor, "file_path") + " < ?)");
+                    addTextParam(params, rangeStart);
+                    addTextParam(params, rangeEnd);
                 }
             } else if (!options.includeSubdirectories) {
                 if (hasPathIndexing) {

@@ -8,6 +8,7 @@
 #include <yams/cli/yams_cli.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/path_utils.h>
 
 using namespace yams::cli;
 
@@ -348,6 +349,112 @@ TEST_CASE("CLI repo index carries each file's index time from the projection",
     CHECK(index.value().at(RepoPath(repo.root / "older.txt")).indexed ==
           older.time_since_epoch().count());
     CHECK(index.value().at(RepoPath(repo.root / "older.txt")).size == 1);
+}
+
+TEST_CASE("Directory prefix range avoids LIKE wildcards and pushes metadataFilters into CTE",
+          "[cli][repo][freshness][prefix]") {
+    TempRepo repo;
+    const auto data = repo.root / ".index";
+    std::filesystem::create_directories(data);
+    yams::metadata::ConnectionPoolConfig config;
+    config.enableWAL = false;
+    config.minConnections = 1;
+    config.maxConnections = 2;
+    yams::metadata::ConnectionPool pool((data / "yams.db").string(), config);
+    REQUIRE(pool.initialize().has_value());
+    yams::metadata::MetadataRepository repository(pool);
+
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    const std::string targetRoot = (repo.root / "dir_a").generic_string();
+    const std::string wildcardDecoyRoot = (repo.root / "dirXa").generic_string();
+    const std::string dotNeighborRoot = (repo.root / "dir_a.").generic_string();
+    const std::string zeroNeighborRoot = (repo.root / "dir_a0").generic_string();
+    const std::string siblingRoot = (repo.root / "dir_a2").generic_string();
+
+    auto insertDoc = [&](const std::string& fullPath, char fill, bool withPathHead,
+                         std::optional<std::string> repoRootMeta) -> int64_t {
+        auto derived = yams::metadata::computePathDerivedValues(fullPath);
+        yams::metadata::DocumentInfo doc;
+        doc.filePath = derived.normalizedPath;
+        doc.fileName = std::filesystem::path(derived.normalizedPath).filename().string();
+        doc.pathPrefix = derived.pathPrefix;
+        doc.reversePath = derived.reversePath;
+        doc.pathHash = derived.pathHash;
+        doc.parentHash = derived.parentHash;
+        doc.pathDepth = derived.pathDepth;
+        doc.sha256Hash = std::string(64, fill);
+        doc.fileSize = 16;
+        doc.indexedTime = now;
+        const auto id = repository.insertDocument(doc);
+        REQUIRE(id.has_value());
+        std::vector<std::pair<std::string, yams::metadata::MetadataValue>> meta;
+        if (repoRootMeta) {
+            meta.emplace_back("repo_root", yams::metadata::MetadataValue(*repoRootMeta));
+            REQUIRE(repository
+                        .setMetadata(id.value(), "repo_root",
+                                     yams::metadata::MetadataValue(*repoRootMeta))
+                        .has_value());
+        }
+        if (withPathHead) {
+            REQUIRE(repository.recordDocumentPath(doc, id.value(), meta).has_value());
+        }
+        return id.value();
+    };
+
+    const auto rootPath = targetRoot + "/root.txt";
+    const auto headNestedPath = targetRoot + "/sub_head/head_nested.txt";
+    const auto legacyNestedPath = targetRoot + "/sub/nested.txt";
+    const auto untaggedPath = targetRoot + "/untagged.txt";
+    const int64_t rootId = insertDoc(rootPath, 'a', true, targetRoot);
+    const int64_t headNestedId = insertDoc(headNestedPath, 'b', true, targetRoot);
+    const int64_t legacyNestedId = insertDoc(legacyNestedPath, 'c', false, targetRoot);
+    (void)insertDoc(untaggedPath, 'd', true, std::nullopt);
+    (void)insertDoc(wildcardDecoyRoot + "/sub/decoy.txt", 'e', true, targetRoot);
+    (void)insertDoc(dotNeighborRoot + "/dot.txt", 'f', true, targetRoot);
+    (void)insertDoc(zeroNeighborRoot + "/zero.txt", '0', true, targetRoot);
+    (void)insertDoc(siblingRoot + "/sibling.txt", '1', true, targetRoot);
+
+    // Construct a fresh MetadataRepository over the same pool so startup path-location fast-path
+    // flags observe the legacy pathless row (sub/nested.txt) just like a reopened DB.
+    yams::metadata::MetadataRepository reopenedRepo(pool);
+
+    auto collectPaths = [](const auto& rows) {
+        std::set<std::string> out;
+        for (const auto& row : rows) {
+            out.insert(row.filePath);
+        }
+        return out;
+    };
+
+    yams::metadata::DocumentQueryOptions baseQuery;
+    baseQuery.usePathLocations = true;
+    baseQuery.currentPathsOnly = true;
+    baseQuery.pathPrefix = targetRoot;
+    baseQuery.prefixIsDirectory = true;
+    baseQuery.includeSubdirectories = true;
+
+    // Without metadata filter: matches root.txt, sub_head/head_nested.txt (branch1 range),
+    // sub/nested.txt (branch2 range), and untagged.txt; excludes dirXa, dir_a., dir_a0, dir_a2.
+    auto allRes = reopenedRepo.queryDocumentsForGrepCandidates(baseQuery);
+    REQUIRE(allRes.has_value());
+    CHECK(collectPaths(allRes.value()) ==
+          std::set<std::string>{rootPath, headNestedPath, legacyNestedPath, untaggedPath});
+
+    // With pushed metadataFilters: matches branch1 root + branch1 nested + branch2 nested.
+    auto filteredQuery = baseQuery;
+    filteredQuery.metadataFilters.emplace_back("repo_root", targetRoot);
+    auto filteredRes = reopenedRepo.queryDocumentsForGrepCandidates(filteredQuery);
+    REQUIRE(filteredRes.has_value());
+    CHECK(collectPaths(filteredRes.value()) ==
+          std::set<std::string>{rootPath, headNestedPath, legacyNestedPath});
+
+    // With BOTH pushed metadataFilters AND pushed documentIds (exercises dual cteParams order).
+    auto dualPushQuery = filteredQuery;
+    dualPushQuery.documentIds = {headNestedId, legacyNestedId};
+    (void)rootId;
+    auto dualRes = reopenedRepo.queryDocumentsForGrepCandidates(dualPushQuery);
+    REQUIRE(dualRes.has_value());
+    CHECK(collectPaths(dualRes.value()) == std::set<std::string>{headNestedPath, legacyNestedPath});
 }
 
 #endif // !_WIN32

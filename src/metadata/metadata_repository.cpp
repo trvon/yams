@@ -3292,10 +3292,17 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
 
                 auto opts = options;
                 opts.containsUsesFts = useFts;
+                std::vector<std::pair<std::string, std::string>> pushedMetadataFilters;
                 std::vector<int64_t> pushedDocumentIds;
-                if (opts.usePathLocations && !opts.documentIds.empty()) {
-                    pushedDocumentIds = std::move(opts.documentIds);
-                    opts.documentIds.clear();
+                if (opts.usePathLocations) {
+                    if (!opts.metadataFilters.empty()) {
+                        pushedMetadataFilters = std::move(opts.metadataFilters);
+                        opts.metadataFilters.clear();
+                    }
+                    if (!opts.documentIds.empty()) {
+                        pushedDocumentIds = std::move(opts.documentIds);
+                        opts.documentIds.clear();
+                    }
                 }
                 std::vector<std::string> conditions;
                 std::vector<BindParam> params;
@@ -3327,8 +3334,9 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                 if (opts.usePathLocations) {
                     const std::size_t baseConditions =
                         (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
-                    const bool unfilteredForTopK = (conditions.size() == baseConditions) &&
-                                                   !joinFtsForContains && pushedDocumentIds.empty();
+                    const bool unfilteredForTopK =
+                        (conditions.size() == baseConditions) && !joinFtsForContains &&
+                        pushedMetadataFilters.empty() && pushedDocumentIds.empty();
                     int topKLimit = 0;
                     if (unfilteredForTopK && opts.limit > 0 &&
                         (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
@@ -3339,13 +3347,16 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                         }
                     }
                     std::vector<BindParam> cteParams;
-                    sql.insert(0, repository::documentPathQueryCte(
-                                      opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
-                                      topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
-                                      nullptr, pushedDocumentIds.empty() ? nullptr : &cteParams,
-                                      pushedDocumentIds,
-                                      hasLegacyPathlessDocs_.load(std::memory_order_acquire),
-                                      hasHistoricalPathVersions_.load(std::memory_order_acquire)));
+                    const bool hasCteParams =
+                        !pushedMetadataFilters.empty() || !pushedDocumentIds.empty();
+                    sql.insert(0,
+                               repository::documentPathQueryCte(
+                                   opts.currentPathsOnly, opts.includeExpired, hasExpiresAt_,
+                                   topKLimit, opts.orderByIndexedDesc, opts.orderByNameAsc,
+                                   pushedMetadataFilters.empty() ? nullptr : &pushedMetadataFilters,
+                                   hasCteParams ? &cteParams : nullptr, pushedDocumentIds,
+                                   hasLegacyPathlessDocs_.load(std::memory_order_acquire),
+                                   hasHistoricalPathVersions_.load(std::memory_order_acquire)));
                     if (!cteParams.empty()) {
                         cteParams.insert(cteParams.end(), std::make_move_iterator(params.begin()),
                                          std::make_move_iterator(params.end()));
