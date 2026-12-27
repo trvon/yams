@@ -593,6 +593,7 @@ struct PackedStorageEngine::Impl {
             const auto fileSize = std::filesystem::file_size(path, ec);
             if (ec) {
                 if (isLatestSegment) {
+                    activeSegmentId.store(segId, std::memory_order_release);
                     latestSegmentClean = false;
                 }
                 continue;
@@ -600,6 +601,7 @@ struct PackedStorageEngine::Impl {
             std::ifstream in(path, std::ios::binary);
             if (!in) {
                 if (isLatestSegment) {
+                    activeSegmentId.store(segId, std::memory_order_release);
                     latestSegmentClean = false;
                 }
                 continue;

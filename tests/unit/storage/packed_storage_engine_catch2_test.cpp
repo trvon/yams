@@ -200,7 +200,7 @@ TEST_CASE("PackedStorageEngine: compact() never resurrects tombstoned keys acros
     {
         PackedStorageConfig cfg;
         cfg.basePath = tmp.path();
-        cfg.maxSegmentBytes = 4096;
+        cfg.maxSegmentBytes = 4000; // 4 * 988 = 3952B in seg 1; 88B tombstone rolls to seg 2
         cfg.compactionDeadRatio = 0.35;
         cfg.fsyncOnCommit = true;
         PackedStorageEngine engine(cfg);
