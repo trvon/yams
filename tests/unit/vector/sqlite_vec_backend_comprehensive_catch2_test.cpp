@@ -3725,3 +3725,132 @@ TEST_CASE_METHOD(SqliteVecBackendFixture,
     CHECK(diag32.annCandidateBudget == 2U);
     reopened.close();
 }
+
+TEST_CASE_METHOD(SqliteVecBackendFixture,
+                 "SqliteVecBackend Vec0L2 quantization (lvq8, rabitq) and ef_search retrieve "
+                 "accurate top-k unfiltered and with candidate_hashes",
+                 "[vector][backend][vec0][quantization][catch2]") {
+    skipIfNeeded();
+
+    constexpr size_t kDim = 64;
+    constexpr size_t kNumVectors = 48;
+    constexpr size_t kTopK = 5;
+
+    for (const std::string& quant : {std::string("lvq8"), std::string("rabitq")}) {
+        DYNAMIC_SECTION("quantization=" << quant) {
+            const std::string dbPath = createTempDbPath();
+            SqliteVecBackend::Config config;
+            config.embedding_dim = kDim;
+            config.search_engine = VectorSearchEngine::Vec0L2;
+            config.vec0_phss_enabled = false;
+            config.vec0_quantization = quant;
+            config.vec0_rerank_factor = 4;
+            config.vec0_ef_search = 100;
+
+            SqliteVecBackend backend(config);
+            REQUIRE(backend.initialize(dbPath).has_value());
+            REQUIRE(backend.createTables(kDim).has_value());
+
+            std::vector<VectorRecord> records;
+            records.reserve(kNumVectors);
+            for (size_t i = 0; i < kNumVectors; ++i) {
+                records.push_back(
+                    createVectorRecord("q_" + quant + "_" + std::to_string(i),
+                                       createEmbedding(kDim, static_cast<float>(i + 1) * 1.37f),
+                                       "doc_" + std::to_string(i)));
+            }
+            REQUIRE(backend.insertVectorsBatch(records).has_value());
+            REQUIRE(backend.buildIndex().has_value());
+
+            // Unfiltered search: exact query for record 17 should rank it #1.
+            const auto& target = records[17];
+            VectorSearchDiagnostics diag;
+            auto res = backend.searchSimilarWithDiagnostics(target.embedding, kTopK, -1.0f,
+                                                            std::nullopt, {}, {}, diag);
+            REQUIRE(res.has_value());
+            CHECK(diag.usedAnn);
+            REQUIRE(res.value().size() == kTopK);
+            CHECK(res.value().front().chunk_id == target.chunk_id);
+            CHECK_THAT(res.value().front().relevance_score, WithinAbs(1.0f, 1e-3f));
+
+            // Filtered search with candidate_hashes: restrict to 6 docs including record 23
+            // (and excluding record 17), query with record 23's embedding.
+            const std::unordered_set<std::string> allowedDocs = {"doc_3",  "doc_11", "doc_23",
+                                                                 "doc_29", "doc_37", "doc_41"};
+            const auto& filteredTarget = records[23];
+            VectorSearchDiagnostics filteredDiag;
+            auto filteredRes =
+                backend.searchSimilarWithDiagnostics(filteredTarget.embedding, kTopK, -1.0f,
+                                                     std::nullopt, allowedDocs, {}, filteredDiag);
+            REQUIRE(filteredRes.has_value());
+            CHECK(filteredDiag.usedAnn);
+            REQUIRE(filteredRes.value().size() == kTopK);
+            CHECK(filteredRes.value().front().chunk_id == filteredTarget.chunk_id);
+            CHECK_THAT(filteredRes.value().front().relevance_score, WithinAbs(1.0f, 1e-3f));
+            for (const auto& r : filteredRes.value()) {
+                CHECK(allowedDocs.contains(r.document_hash));
+            }
+
+            backend.close();
+        }
+    }
+}
+
+TEST_CASE_METHOD(SqliteVecBackendFixture,
+                 "SqliteVecBackend SimeonPqAdc with 16 centroids uses 4-bit packed FastScan for "
+                 "accurate top-k retrieval",
+                 "[vector][backend][spq][fastscan][catch2]") {
+    skipIfNeeded();
+
+    constexpr size_t kDim = 64;
+    constexpr size_t kInitialVectors = 64;
+    constexpr size_t kTopK = 5;
+
+    const std::string dbPath = createTempDbPath();
+    SqliteVecBackend::Config config;
+    config.embedding_dim = kDim;
+    config.search_engine = VectorSearchEngine::SimeonPqAdc;
+    config.simeon_pq_subquantizers = 8; // even m dividing 64 for packed4 FastScan
+    config.simeon_pq_centroids = 16;    // k=16 triggers 4-bit packed FastScan
+    config.simeon_pq_rerank_factor = 4;
+
+    SqliteVecBackend backend(config);
+    REQUIRE(backend.initialize(dbPath).has_value());
+    REQUIRE(backend.createTables(kDim).has_value());
+
+    std::vector<VectorRecord> records;
+    records.reserve(kInitialVectors);
+    for (size_t i = 0; i < kInitialVectors; ++i) {
+        records.push_back(createVectorRecord(
+            "pq4_" + std::to_string(i), createEmbedding(kDim, static_cast<float>(i + 1) * 2.13f),
+            "doc_pq4_" + std::to_string(i)));
+    }
+    REQUIRE(backend.insertVectorsBatch(records).has_value());
+    REQUIRE(backend.buildIndex().has_value());
+
+    const auto& target = records[21];
+    VectorSearchDiagnostics diag;
+    auto res = backend.searchSimilarWithDiagnostics(target.embedding, kTopK, -1.0f, std::nullopt,
+                                                    {}, {}, diag);
+    REQUIRE(res.has_value());
+    CHECK(diag.usedAnn);
+    REQUIRE(res.value().size() == kTopK);
+    CHECK(res.value().front().chunk_id == target.chunk_id);
+    CHECK_THAT(res.value().front().relevance_score, WithinAbs(1.0f, 1e-3f));
+
+    // Incremental append should also maintain packed4 codes and retrieve the appended vector.
+    auto appended =
+        createVectorRecord("pq4_appended", createEmbedding(kDim, 999.5f), "doc_pq4_appended");
+    REQUIRE(backend.insertVector(appended).has_value());
+
+    VectorSearchDiagnostics appendDiag;
+    auto appendRes = backend.searchSimilarWithDiagnostics(appended.embedding, kTopK, -1.0f,
+                                                          std::nullopt, {}, {}, appendDiag);
+    REQUIRE(appendRes.has_value());
+    CHECK(appendDiag.usedAnn);
+    REQUIRE(appendRes.value().size() == kTopK);
+    CHECK(appendRes.value().front().chunk_id == appended.chunk_id);
+    CHECK_THAT(appendRes.value().front().relevance_score, WithinAbs(1.0f, 1e-3f));
+
+    backend.close();
+}

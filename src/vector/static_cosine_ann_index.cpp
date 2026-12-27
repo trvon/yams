@@ -152,18 +152,41 @@ StaticCosineAnnIndex::build(std::span<const std::size_t> ids,
     try {
         auto impl = std::make_unique<Impl>(dimension, vectors.size());
         impl->externalIds_.assign(ids.begin(), ids.end());
-        std::vector<float> normalizedBuffer(dimension);
-        for (std::size_t index = 0; index < vectors.size(); ++index) {
-            const auto& src = vectors[index];
-            double squaredNorm = 0.0;
-            for (const float value : src) {
-                squaredNorm += static_cast<double>(value) * static_cast<double>(value);
+        if (vectors.size() >= 1024) {
+            std::vector<float> normalizedStorage(vectors.size() * dimension);
+            std::vector<std::size_t> internalIds(vectors.size());
+            std::vector<std::span<const float>> normalizedSpans;
+            normalizedSpans.reserve(vectors.size());
+            for (std::size_t index = 0; index < vectors.size(); ++index) {
+                const auto& src = vectors[index];
+                double squaredNorm = 0.0;
+                for (const float value : src) {
+                    squaredNorm += static_cast<double>(value) * static_cast<double>(value);
+                }
+                const auto inverseNorm = static_cast<float>(1.0 / std::sqrt(squaredNorm));
+                auto dst = std::span{normalizedStorage}.subspan(index * dimension, dimension);
+                for (std::size_t d = 0; d < dimension; ++d) {
+                    dst[d] = src[d] * inverseNorm;
+                }
+                internalIds[index] = index;
+                normalizedSpans.emplace_back(dst);
             }
-            const auto inverseNorm = static_cast<float>(1.0 / std::sqrt(squaredNorm));
-            for (std::size_t d = 0; d < dimension; ++d) {
-                normalizedBuffer[d] = src[d] * inverseNorm;
+            constexpr std::size_t kMaxParallelBuildThreads = 4;
+            impl->index_.build_parallel(internalIds, normalizedSpans, kMaxParallelBuildThreads);
+        } else {
+            std::vector<float> normalizedBuffer(dimension);
+            for (std::size_t index = 0; index < vectors.size(); ++index) {
+                const auto& src = vectors[index];
+                double squaredNorm = 0.0;
+                for (const float value : src) {
+                    squaredNorm += static_cast<double>(value) * static_cast<double>(value);
+                }
+                const auto inverseNorm = static_cast<float>(1.0 / std::sqrt(squaredNorm));
+                for (std::size_t d = 0; d < dimension; ++d) {
+                    normalizedBuffer[d] = src[d] * inverseNorm;
+                }
+                impl->index_.insert_single_threaded(index, normalizedBuffer);
             }
-            impl->index_.insert_single_threaded(index, normalizedBuffer);
         }
         auto mutableIndex =
             std::shared_ptr<StaticCosineAnnIndex>(new StaticCosineAnnIndex(std::move(impl)));

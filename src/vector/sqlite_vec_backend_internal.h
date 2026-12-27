@@ -221,6 +221,7 @@ struct SimeonPqIndexState {
     std::vector<std::uint32_t> doc_id_by_row;
     std::size_t num_unique_docs = 0;
     std::vector<std::uint8_t> codes;
+    std::vector<std::uint8_t> packed4_codes;
     std::size_t rerank_factor = 2;
     std::size_t document_index_payload_bytes = 0;
     std::uint64_t source_generation = 0;
@@ -236,6 +237,18 @@ struct SimeonPqIndexState {
     bool persisted_snapshot = false;
 
     explicit SimeonPqIndexState(simeon::PQConfig cfg) : pq(cfg) {}
+
+    void rebuildPacked4Codes() {
+        if (pq.k() == 16 && (pq.m() & 1u) == 0u && !rowids.empty()) {
+            packed4_codes.resize(rowids.size() * (static_cast<std::size_t>(pq.m()) / 2u));
+            if (!simeon::pack_pq_codes_4bit(codes.data(), packed4_codes.data(), pq.m(),
+                                            rowids.size())) {
+                packed4_codes.clear();
+            }
+        } else {
+            packed4_codes.clear();
+        }
+    }
 
     void updateDocumentIndexPayloadBytes() {
         document_index_payload_bytes = document_index.payloadBytes();
