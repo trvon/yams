@@ -162,6 +162,9 @@ simeon_vector_srcs = [
   join_paths(simeon_dir, 'src', 'simeon.cpp'),
   join_paths(simeon_dir, 'src', 'pq.cpp'),
   join_paths(simeon_dir, 'src', 'matryoshka.cpp'),
+  join_paths(simeon_dir, 'src', 'geom_calibration.cpp'),
+  join_paths(simeon_dir, 'src', 'geom_rotation.cpp'),
+  join_paths(simeon_dir, 'src', 'geom_sq8.cpp'),
 ]
 
 simeon_retrieval_srcs = [
