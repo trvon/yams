@@ -286,6 +286,7 @@ struct SegmentStats {
     std::uint64_t totalBytes{0};
     std::uint64_t deadBytes{0};
     std::uint64_t liveObjects{0};
+    bool hasTombstones{false};
 };
 
 enum class WriteOpKind : std::uint8_t {
@@ -320,7 +321,7 @@ struct PackedStorageEngine::Impl {
     mutable std::unordered_map<std::uint64_t, std::shared_ptr<SegmentReadHandle>>
         readHandles YAMS_GUARDED_BY(fdMutex);
 
-    std::mutex compactMutex;
+    mutable std::mutex compactMutex;
 
 #ifdef _WIN32
     HANDLE activeHandle{INVALID_HANDLE_VALUE};
@@ -463,6 +464,13 @@ struct PackedStorageEngine::Impl {
                                                  " (win32 err=" + std::to_string(::GetLastError()) +
                                                  ")"};
         }
+        LARGE_INTEGER zero{};
+        if (!::SetFilePointerEx(h, zero, nullptr, FILE_END)) {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(h);
+            return Error{ErrorCode::IOError, "Failed to seek pack segment to EOF (win32 err=" +
+                                                 std::to_string(err) + ")"};
+        }
         activeHandle = h;
 #else
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
@@ -578,15 +586,22 @@ struct PackedStorageEngine::Impl {
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
         std::lock_guard lock(indexMutex);
+        bool latestSegmentClean = true;
         for (std::size_t idx = 0; idx < found.size(); ++idx) {
             const auto& [segId, path] = found[idx];
             const bool isLatestSegment = (idx + 1 == found.size());
             const auto fileSize = std::filesystem::file_size(path, ec);
             if (ec) {
+                if (isLatestSegment) {
+                    latestSegmentClean = false;
+                }
                 continue;
             }
             std::ifstream in(path, std::ios::binary);
             if (!in) {
+                if (isLatestSegment) {
+                    latestSegmentClean = false;
+                }
                 continue;
             }
 
@@ -638,6 +653,7 @@ struct PackedStorageEngine::Impl {
                         index.erase(it);
                     }
                     segStats.deadBytes += recordSize;
+                    segStats.hasTombstones = true;
                 } else {
                     if (auto it = index.find(key); it != index.end()) {
                         auto& oldSeg = segments[it->second.segmentId];
@@ -681,7 +697,7 @@ struct PackedStorageEngine::Impl {
                         segStats.totalBytes = fileSize;
                         activeSegmentId.store(segId, std::memory_order_release);
                         activeSegmentOffset = fileSize;
-                        // Leave activeFd unopened so constructor rolls to a fresh segment.
+                        latestSegmentClean = false;
                         continue;
                     }
                 } else {
@@ -695,23 +711,32 @@ struct PackedStorageEngine::Impl {
             activeSegmentOffset = validEnd;
         }
 
-        // Reopen the latest segment for append if we recovered cleanly.
+        // Reopen the latest segment for append only if it recovered cleanly.
         const std::uint64_t latestId = activeSegmentId.load(std::memory_order_acquire);
-        if (latestId > 0) {
+        if (latestId > 0 && latestSegmentClean) {
             const auto activePath = segmentFilePath(packsDir, latestId);
             std::error_code szEc;
             const auto actualSize = std::filesystem::file_size(activePath, szEc);
             if (!szEc && actualSize == activeSegmentOffset) {
 #ifdef _WIN32
                 const auto pathW = activePath.wstring();
-                activeHandle =
-                    ::CreateFileW(pathW.c_str(), FILE_APPEND_DATA | GENERIC_WRITE,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                HANDLE h = ::CreateFileW(pathW.c_str(), FILE_APPEND_DATA | GENERIC_WRITE,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER zero{};
+                    if (::SetFilePointerEx(h, zero, nullptr, FILE_END)) {
+                        activeHandle = h;
+                    } else {
+                        ::CloseHandle(h);
+                    }
+                }
 #else
                 activeFd = ::open(activePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
 #endif
             }
+        }
+        if (latestId > 0) {
             stats.totalObjects.store(index.size(), std::memory_order_relaxed);
             std::uint64_t liveBytes = 0;
             for (const auto& [k, e] : index) {
@@ -876,6 +901,7 @@ struct PackedStorageEngine::Impl {
                         index.erase(it);
                     }
                     activeSeg.deadBytes += u.recordSize;
+                    activeSeg.hasTombstones = true;
                     stats.deleteOperations.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     if (auto it = index.find(u.key); it != index.end()) {
@@ -1327,13 +1353,17 @@ Result<std::size_t> PackedStorageEngine::compact() {
             }
         }
 
-        // Only delete the sealed segment if zero live objects remain in it.
+        // Only delete the sealed segment if zero live objects remain AND removing it cannot
+        // drop tombstones that mask older segments still on disk (prevents key resurrection
+        // across restart).
         bool canDelete = false;
         {
             std::lock_guard lock(pImpl->indexMutex);
+            const auto oldestSegId =
+                pImpl->segments.empty() ? segId : pImpl->segments.begin()->first;
             if (auto it = pImpl->segments.find(segId);
-                it != pImpl->segments.end() && it->second.liveObjects == 0) {
-                pImpl->segments.erase(it);
+                it != pImpl->segments.end() && it->second.liveObjects == 0 &&
+                (!it->second.hasTombstones || segId == oldestSegId)) {
                 canDelete = true;
             }
         }
@@ -1342,19 +1372,33 @@ Result<std::size_t> PackedStorageEngine::compact() {
             // safely before the OS fd/HANDLE is closed.
             pImpl->evictReadHandle(segId);
             std::error_code rmEc;
-            std::filesystem::remove(segmentFilePath(pImpl->packsDir, segId), rmEc);
+            const auto segPath = segmentFilePath(pImpl->packsDir, segId);
+            std::filesystem::remove(segPath, rmEc);
+            if (!rmEc || rmEc == std::errc::no_such_file_or_directory) {
+                {
+                    std::lock_guard lock(pImpl->indexMutex);
+                    if (auto it = pImpl->segments.find(segId);
+                        it != pImpl->segments.end() && it->second.liveObjects == 0) {
+                        pImpl->segments.erase(it);
+                    }
+                }
 #ifndef _WIN32
-            if (pImpl->config.fsyncOnCommit) {
-                (void)common::fsyncDirectory(pImpl->packsDir);
-            }
+                if (pImpl->config.fsyncOnCommit) {
+                    (void)common::fsyncDirectory(pImpl->packsDir);
+                }
 #endif
-            ++compactedSegs;
+                ++compactedSegs;
+            } else {
+                spdlog::warn("PackedStorageEngine: failed to remove compacted segment {}: {}",
+                             segPath.filename().string(), rmEc.message());
+            }
         }
     }
     return compactedSegs;
 }
 
 Result<void> PackedStorageEngine::verify() const {
+    std::lock_guard compactLock(pImpl->compactMutex);
     std::vector<std::pair<std::string, PackEntry>> snapshot;
     {
         std::lock_guard lock(pImpl->indexMutex);

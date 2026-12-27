@@ -191,6 +191,57 @@ TEST_CASE("PackedStorageEngine: remove followed by immediate re-store stays live
     CHECK(engine.retrieve(key).value() == payload);
 }
 
+TEST_CASE("PackedStorageEngine: compact() never resurrects tombstoned keys across restart",
+          "[storage][packed][compaction][crash][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_tombstone_restart_");
+    std::string victimKey;
+    std::string survivorKey;
+
+    {
+        PackedStorageConfig cfg;
+        cfg.basePath = tmp.path();
+        cfg.maxSegmentBytes = 4096;
+        cfg.compactionDeadRatio = 0.35;
+        cfg.fsyncOnCommit = true;
+        PackedStorageEngine engine(cfg);
+
+        // Fill segment 1 with 4 objects (keep 3 live so segment 1 stays below deadRatio).
+        std::vector<std::string> seg1Keys;
+        for (int i = 0; i < 4; ++i) {
+            auto d = makeBytes(900, static_cast<std::uint8_t>(i + 1));
+            auto h = crypto::SHA256Hasher::hash(d);
+            REQUIRE(engine.store(h, d).has_value());
+            seg1Keys.push_back(h);
+        }
+        victimKey = seg1Keys[0];
+        survivorKey = seg1Keys[1];
+
+        // Roll to segment 2 with a tombstone for victimKey, then roll to segment 3 so segment 2
+        // is sealed with 100% deadBytes and 0 liveObjects.
+        REQUIRE(engine.remove(victimKey).has_value());
+        for (int i = 0; i < 6; ++i) {
+            auto d = makeBytes(900, static_cast<std::uint8_t>(50 + i));
+            auto h = crypto::SHA256Hasher::hash(d);
+            REQUIRE(engine.store(h, d).has_value());
+        }
+
+        REQUIRE(engine.compact().has_value());
+        CHECK_FALSE(engine.exists(victimKey).value());
+        CHECK(engine.exists(survivorKey).value());
+    }
+
+    // Reopen from disk: victimKey MUST stay deleted (must not resurrect from segment 1!).
+    {
+        PackedStorageConfig cfg;
+        cfg.basePath = tmp.path();
+        cfg.fsyncOnCommit = true;
+        PackedStorageEngine reopened(cfg);
+        CHECK_FALSE(reopened.exists(victimKey).value());
+        CHECK(reopened.exists(survivorKey).value());
+        CHECK(reopened.verify().has_value());
+    }
+}
+
 TEST_CASE("PackedStorageEngine: works cleanly underneath CompressedStorageEngine",
           "[storage][packed][compression][catch2]") {
     yams::test::TempDirGuard tmp("yams_packed_compressed_");
