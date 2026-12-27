@@ -2,6 +2,7 @@
 
 #include <yams/storage/packed_storage_engine.h>
 
+#include <yams/common/format.h>
 #include <yams/common/fs_utils.h>
 #include <yams/compression/compression_header.h>
 #include <yams/compression/compression_utils.h>
@@ -17,15 +18,23 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
-#include <format>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
-#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +47,18 @@ namespace {
 constexpr std::uint32_t kPackRecordMagic = 0x314B5059U; // "YPK1" little-endian
 constexpr std::uint32_t kFlagTombstone = 1U << 0U;
 constexpr std::size_t kRecordHeaderSize = 24;
+constexpr std::size_t kMaxSupportedPayloadBytes =
+    static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) - 1024U;
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    std::size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
 
 struct RecordHeader {
     std::uint32_t magic{kPackRecordMagic};
@@ -119,20 +140,32 @@ std::uint32_t computeRecordPayloadCrc(std::uint32_t flags, std::string_view key,
 }
 
 std::filesystem::path segmentFilePath(const std::filesystem::path& packsDir, std::uint64_t segId) {
-    return packsDir / std::format("pack_{:08d}.ypk", segId);
+    return packsDir / yams::format("pack_{:08d}.ypk", segId);
 }
 
 bool parseSegmentId(const std::string& filename, std::uint64_t& segIdOut) {
-    if (filename.size() != 17 || !filename.starts_with("pack_") || !filename.ends_with(".ypk")) {
+    if (filename.size() < 10 || !filename.starts_with("pack_") || !filename.ends_with(".ypk")) {
+        return false;
+    }
+    const std::size_t digitsStart = 5;
+    const std::size_t digitsEnd = filename.size() - 4;
+    if (digitsEnd <= digitsStart) {
         return false;
     }
     std::uint64_t val = 0;
-    for (std::size_t i = 5; i < 13; ++i) {
+    for (std::size_t i = digitsStart; i < digitsEnd; ++i) {
         const char c = filename[i];
         if (c < '0' || c > '9') {
             return false;
         }
-        val = val * 10ULL + static_cast<std::uint64_t>(c - '0');
+        const auto digit = static_cast<std::uint64_t>(c - '0');
+        if (val > (std::numeric_limits<std::uint64_t>::max() - digit) / 10ULL) {
+            return false;
+        }
+        val = val * 10ULL + digit;
+    }
+    if (val == 0) {
+        return false;
     }
     segIdOut = val;
     return true;
@@ -148,6 +181,30 @@ bool isValidPackKey(std::string_view key) noexcept {
     }
     return true;
 }
+
+/// Ref-counted OS handle for read-only segment access. Holding a `shared_ptr<SegmentReadHandle>`
+/// across `pread()` / `ReadFile()` guarantees `compact()` cannot close/reuse an fd mid-read.
+struct SegmentReadHandle {
+#ifdef _WIN32
+    HANDLE handle{INVALID_HANDLE_VALUE};
+    explicit SegmentReadHandle(HANDLE h) noexcept : handle(h) {}
+    ~SegmentReadHandle() {
+        if (handle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(handle);
+        }
+    }
+#else
+    int fd{-1};
+    explicit SegmentReadHandle(int f) noexcept : fd(f) {}
+    ~SegmentReadHandle() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+#endif
+    SegmentReadHandle(const SegmentReadHandle&) = delete;
+    SegmentReadHandle& operator=(const SegmentReadHandle&) = delete;
+};
 
 #ifndef _WIN32
 bool writeAllFd(int fd, std::span<const std::byte> data) noexcept {
@@ -183,6 +240,38 @@ bool preadAllFd(int fd, std::span<std::byte> out, std::uint64_t fileOffset) noex
     }
     return true;
 }
+#else
+bool writeAllHandle(HANDLE h, std::span<const std::byte> data) noexcept {
+    std::size_t offset = 0;
+    while (offset < data.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(data.size() - offset, std::numeric_limits<DWORD>::max()));
+        DWORD written = 0;
+        if (!::WriteFile(h, data.data() + offset, chunk, &written, nullptr) || written == 0) {
+            return false;
+        }
+        offset += static_cast<std::size_t>(written);
+    }
+    return true;
+}
+
+bool preadAllHandle(HANDLE h, std::span<std::byte> out, std::uint64_t fileOffset) noexcept {
+    std::size_t done = 0;
+    while (done < out.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(out.size() - done, std::numeric_limits<DWORD>::max()));
+        const std::uint64_t cur = fileOffset + done;
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>((cur >> 32U) & 0xFFFFFFFFULL);
+        DWORD got = 0;
+        if (!::ReadFile(h, out.data() + done, chunk, &got, &ov) || got == 0) {
+            return false;
+        }
+        done += static_cast<std::size_t>(got);
+    }
+    return true;
+}
 #endif
 
 struct PackEntry {
@@ -199,12 +288,20 @@ struct SegmentStats {
     std::uint64_t liveObjects{0};
 };
 
-enum class WriteOpKind : std::uint8_t { Store, Replace, ReplaceIfExists, Remove };
+enum class WriteOpKind : std::uint8_t {
+    Store,
+    Replace,
+    ReplaceIfExists,
+    CompactRelocate,
+    Remove,
+};
 
 struct WriteRequest {
     WriteOpKind kind{WriteOpKind::Store};
     std::string key;
     std::vector<std::byte> data;
+    std::uint64_t expectedSegmentId{0};
+    std::uint64_t expectedPayloadOffset{0};
 };
 
 } // namespace
@@ -215,15 +312,22 @@ struct PackedStorageEngine::Impl {
     std::shared_ptr<IStorageEngine> fallback;
 
     mutable std::mutex indexMutex;
-    std::unordered_map<std::string, PackEntry> index YAMS_GUARDED_BY(indexMutex);
+    std::unordered_map<std::string, PackEntry, TransparentStringHash, std::equal_to<>>
+        index YAMS_GUARDED_BY(indexMutex);
     std::map<std::uint64_t, SegmentStats> segments YAMS_GUARDED_BY(indexMutex);
 
-#ifndef _WIN32
     mutable std::mutex fdMutex;
-    mutable std::unordered_map<std::uint64_t, int> readFds YAMS_GUARDED_BY(fdMutex);
+    mutable std::unordered_map<std::uint64_t, std::shared_ptr<SegmentReadHandle>>
+        readHandles YAMS_GUARDED_BY(fdMutex);
+
+    std::mutex compactMutex;
+
+#ifdef _WIN32
+    HANDLE activeHandle{INVALID_HANDLE_VALUE};
+#else
     int activeFd{-1};
 #endif
-    std::uint64_t activeSegmentId{0};
+    std::atomic<std::uint64_t> activeSegmentId{0};
     std::uint64_t activeSegmentOffset{0};
 
     // Reused staging buffer on the single writer thread (zero per-batch reallocs).
@@ -239,9 +343,12 @@ struct PackedStorageEngine::Impl {
 
     Impl(PackedStorageConfig cfg, std::shared_ptr<IStorageEngine> fb)
         : config(std::move(cfg)), packsDir(config.basePath / "packs"), fallback(std::move(fb)) {
+        if (config.maxPackedObjectBytes > kMaxSupportedPayloadBytes) {
+            config.maxPackedObjectBytes = kMaxSupportedPayloadBytes;
+        }
         std::filesystem::create_directories(packsDir);
         recoverSegments();
-        if (activeSegmentId == 0) {
+        if (activeSegmentId.load(std::memory_order_acquire) == 0 || !hasActiveWriterHandle()) {
             (void)openNextSegment();
         }
         writeBuffer.reserve(
@@ -262,88 +369,102 @@ struct PackedStorageEngine::Impl {
         if (writeLane) {
             writeLane->shutdown();
         }
-        closeAllFds();
+        closeAllHandles();
     }
 
-    void closeAllFds() {
-#ifndef _WIN32
+    bool hasActiveWriterHandle() const noexcept {
+#ifdef _WIN32
+        return activeHandle != INVALID_HANDLE_VALUE;
+#else
+        return activeFd >= 0;
+#endif
+    }
+
+    void closeActiveWriterHandle() noexcept {
+#ifdef _WIN32
+        if (activeHandle != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(activeHandle);
+            activeHandle = INVALID_HANDLE_VALUE;
+        }
+#else
         if (activeFd >= 0) {
             ::close(activeFd);
             activeFd = -1;
         }
-        std::lock_guard lock(fdMutex);
-        for (auto& [id, fd] : readFds) {
-            if (fd >= 0) {
-                ::close(fd);
-            }
-        }
-        readFds.clear();
 #endif
     }
 
-    void closeReadFd(std::uint64_t segId) {
-#ifndef _WIN32
+    void closeAllHandles() {
+        closeActiveWriterHandle();
         std::lock_guard lock(fdMutex);
-        if (auto it = readFds.find(segId); it != readFds.end()) {
-            if (it->second >= 0) {
-                ::close(it->second);
-            }
-            readFds.erase(it);
-        }
-#else
-        (void)segId;
-#endif
+        readHandles.clear();
     }
 
-#ifndef _WIN32
-    int getOrOpenReadFd(std::uint64_t segId) const {
+    void evictReadHandle(std::uint64_t segId) {
         std::lock_guard lock(fdMutex);
-        if (auto it = readFds.find(segId); it != readFds.end()) {
+        readHandles.erase(segId);
+    }
+
+    std::shared_ptr<SegmentReadHandle> getOrOpenReadHandle(std::uint64_t segId) const {
+        std::lock_guard lock(fdMutex);
+        if (auto it = readHandles.find(segId); it != readHandles.end()) {
             return it->second;
         }
         const auto path = segmentFilePath(packsDir, segId);
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            readFds.emplace(segId, fd);
+#ifdef _WIN32
+        const auto pathW = path.wstring();
+        HANDLE h = ::CreateFileW(
+            pathW.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return nullptr;
         }
-        return fd;
-    }
+        auto handle = std::make_shared<SegmentReadHandle>(h);
+#else
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return nullptr;
+        }
+        auto handle = std::make_shared<SegmentReadHandle>(fd);
 #endif
+        readHandles.emplace(segId, handle);
+        return handle;
+    }
 
     Result<void> readSegmentSlice(std::uint64_t segId, std::uint64_t offset,
                                   std::span<std::byte> out) const {
-#ifndef _WIN32
-        const int fd = getOrOpenReadFd(segId);
-        if (fd < 0) {
-            return Error{ErrorCode::IOError, "Failed to open pack segment for reading"};
+        auto handle = getOrOpenReadHandle(segId);
+        if (!handle) {
+            return Error{ErrorCode::ChunkNotFound, "Pack segment unavailable for reading"};
         }
-        if (!preadAllFd(fd, out, offset)) {
+#ifdef _WIN32
+        if (!preadAllHandle(handle->handle, out, offset)) {
             return Error{ErrorCode::IOError, "Short read from pack segment"};
         }
-        return {};
 #else
-        const auto path = segmentFilePath(packsDir, segId);
-        std::ifstream in(path, std::ios::binary);
-        if (!in) {
-            return Error{ErrorCode::IOError, "Failed to open pack segment for reading"};
-        }
-        in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-        in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
-        if (!in || static_cast<std::size_t>(in.gcount()) != out.size()) {
+        if (!preadAllFd(handle->fd, out, offset)) {
             return Error{ErrorCode::IOError, "Short read from pack segment"};
         }
-        return {};
 #endif
+        return {};
     }
 
     Result<void> openNextSegment() {
-        const std::uint64_t nextId = activeSegmentId + 1;
+        const std::uint64_t nextId = activeSegmentId.load(std::memory_order_relaxed) + 1;
         const auto path = segmentFilePath(packsDir, nextId);
-#ifndef _WIN32
-        if (activeFd >= 0) {
-            ::close(activeFd);
-            activeFd = -1;
+        closeActiveWriterHandle();
+#ifdef _WIN32
+        const auto pathW = path.wstring();
+        HANDLE h = ::CreateFileW(pathW.c_str(), FILE_APPEND_DATA | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return Error{ErrorCode::IOError, "Failed to create pack segment " + path.string() +
+                                                 " (win32 err=" + std::to_string(::GetLastError()) +
+                                                 ")"};
         }
+        activeHandle = h;
+#else
         const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
         if (fd < 0) {
             return Error{ErrorCode::IOError, "Failed to create pack segment " + path.string() +
@@ -353,50 +474,88 @@ struct PackedStorageEngine::Impl {
         if (config.fsyncOnCommit) {
             (void)common::fsyncDirectory(packsDir);
         }
-#else
-        std::ofstream create(path, std::ios::binary | std::ios::app);
-        if (!create) {
-            return Error{ErrorCode::IOError, "Failed to create pack segment " + path.string()};
-        }
 #endif
-        activeSegmentId = nextId;
         activeSegmentOffset = 0;
         {
             std::lock_guard lock(indexMutex);
-            segments.try_emplace(activeSegmentId, SegmentStats{});
+            activeSegmentId.store(nextId, std::memory_order_release);
+            segments.try_emplace(nextId, SegmentStats{});
         }
         return {};
     }
 
-    Result<void> appendAndSyncActiveSegment(std::span<const std::byte> bytes) {
-#ifndef _WIN32
-        if (activeFd < 0) {
-            return Error{ErrorCode::InvalidState, "Active pack segment fd is not open"};
+    bool rollbackActiveSegmentToOffset(std::uint64_t targetOffset) noexcept {
+#ifdef _WIN32
+        if (activeHandle == INVALID_HANDLE_VALUE) {
+            return false;
         }
-        if (!writeAllFd(activeFd, bytes)) {
-            return Error{ErrorCode::WriteError,
-                         "Failed to write pack batch: " + std::string(std::strerror(errno))};
+        LARGE_INTEGER li{};
+        li.QuadPart = static_cast<LONGLONG>(targetOffset);
+        if (!::SetFilePointerEx(activeHandle, li, nullptr, FILE_BEGIN) ||
+            !::SetEndOfFile(activeHandle)) {
+            return false;
         }
         if (config.fsyncOnCommit) {
-            if (!common::syncFileDescriptor(activeFd)) {
-                return Error{ErrorCode::IOError, "Failed to fsync pack segment"};
+            (void)::FlushFileBuffers(activeHandle);
+        }
+        return true;
+#else
+        if (activeFd < 0) {
+            return false;
+        }
+        if (::ftruncate(activeFd, static_cast<off_t>(targetOffset)) != 0) {
+            return false;
+        }
+        if (config.fsyncOnCommit) {
+            (void)common::syncFileDescriptor(activeFd);
+        }
+        return true;
+#endif
+    }
+
+    Result<void> appendAndSyncActiveSegment(std::span<const std::byte> bytes) {
+        if (!hasActiveWriterHandle()) {
+            return Error{ErrorCode::InvalidState, "Active pack segment handle is not open"};
+        }
+        const std::uint64_t priorOffset = activeSegmentOffset;
+#ifdef _WIN32
+        if (!writeAllHandle(activeHandle, bytes)) {
+            const DWORD err = ::GetLastError();
+            if (!rollbackActiveSegmentToOffset(priorOffset)) {
+                (void)openNextSegment();
+            }
+            return Error{ErrorCode::WriteError,
+                         "Failed to write pack batch (win32 err=" + std::to_string(err) + ")"};
+        }
+        if (config.fsyncOnCommit) {
+            if (!::FlushFileBuffers(activeHandle)) {
+                const DWORD err = ::GetLastError();
+                if (!rollbackActiveSegmentToOffset(priorOffset)) {
+                    (void)openNextSegment();
+                }
+                return Error{ErrorCode::IOError,
+                             "FlushFileBuffers failed on pack segment (win32 err=" +
+                                 std::to_string(err) + ")"};
             }
             fsyncCount.fetch_add(1, std::memory_order_relaxed);
         }
         return {};
 #else
-        const auto path = segmentFilePath(packsDir, activeSegmentId);
-        std::ofstream out(path, std::ios::binary | std::ios::app);
-        if (!out) {
-            return Error{ErrorCode::IOError, "Failed to open active pack segment"};
-        }
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
-        out.flush();
-        if (!out) {
-            return Error{ErrorCode::WriteError, "Failed to write pack batch"};
+        if (!writeAllFd(activeFd, bytes)) {
+            const int err = errno;
+            if (!rollbackActiveSegmentToOffset(priorOffset)) {
+                (void)openNextSegment();
+            }
+            return Error{ErrorCode::WriteError,
+                         "Failed to write pack batch: " + std::string(std::strerror(err))};
         }
         if (config.fsyncOnCommit) {
+            if (!common::syncFileDescriptor(activeFd)) {
+                if (!rollbackActiveSegmentToOffset(priorOffset)) {
+                    (void)openNextSegment();
+                }
+                return Error{ErrorCode::IOError, "Failed to fsync pack segment"};
+            }
             fsyncCount.fetch_add(1, std::memory_order_relaxed);
         }
         return {};
@@ -419,7 +578,9 @@ struct PackedStorageEngine::Impl {
                   [](const auto& a, const auto& b) { return a.first < b.first; });
 
         std::lock_guard lock(indexMutex);
-        for (const auto& [segId, path] : found) {
+        for (std::size_t idx = 0; idx < found.size(); ++idx) {
+            const auto& [segId, path] = found[idx];
+            const bool isLatestSegment = (idx + 1 == found.size());
             const auto fileSize = std::filesystem::file_size(path, ec);
             if (ec) {
                 continue;
@@ -497,25 +658,60 @@ struct PackedStorageEngine::Impl {
             }
             in.close();
 
-            // Truncate any torn/incomplete trailing record left by a crash (SIGKILL/power loss).
+            // Truncate torn/incomplete trailing bytes ONLY on the latest active segment. Sealed
+            // segments are never silently truncated on mid-file corruption.
             if (validEnd < fileSize) {
-                std::error_code truncEc;
-                std::filesystem::resize_file(path, validEnd, truncEc);
-                recoveredTruncations.fetch_add(1, std::memory_order_relaxed);
-                spdlog::warn("PackedStorageEngine: truncated torn tail on {} ({} -> {} bytes)",
-                             path.filename().string(), fileSize, validEnd);
+                if (isLatestSegment) {
+                    std::error_code truncEc;
+                    std::filesystem::resize_file(path, validEnd, truncEc);
+                    if (!truncEc) {
+#ifndef _WIN32
+                        if (config.fsyncOnCommit) {
+                            (void)common::fsyncFile(path);
+                        }
+#endif
+                        recoveredTruncations.fetch_add(1, std::memory_order_relaxed);
+                        spdlog::warn(
+                            "PackedStorageEngine: truncated torn tail on {} ({} -> {} bytes)",
+                            path.filename().string(), fileSize, validEnd);
+                    } else {
+                        spdlog::error("PackedStorageEngine: failed to truncate torn tail on {}: "
+                                      "{}; rolling to fresh segment",
+                                      path.filename().string(), truncEc.message());
+                        segStats.totalBytes = fileSize;
+                        activeSegmentId.store(segId, std::memory_order_release);
+                        activeSegmentOffset = fileSize;
+                        // Leave activeFd unopened so constructor rolls to a fresh segment.
+                        continue;
+                    }
+                } else {
+                    spdlog::error("PackedStorageEngine: detected corruption in sealed segment {} "
+                                  "at offset {} / {}; preserving file without truncation",
+                                  path.filename().string(), validEnd, fileSize);
+                }
             }
-            segStats.totalBytes = validEnd;
-            activeSegmentId = segId;
+            segStats.totalBytes = isLatestSegment ? validEnd : fileSize;
+            activeSegmentId.store(segId, std::memory_order_release);
             activeSegmentOffset = validEnd;
         }
 
-        // Reopen the latest segment for append if we recovered any.
-        if (activeSegmentId > 0) {
-#ifndef _WIN32
-            const auto activePath = segmentFilePath(packsDir, activeSegmentId);
-            activeFd = ::open(activePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
+        // Reopen the latest segment for append if we recovered cleanly.
+        const std::uint64_t latestId = activeSegmentId.load(std::memory_order_acquire);
+        if (latestId > 0) {
+            const auto activePath = segmentFilePath(packsDir, latestId);
+            std::error_code szEc;
+            const auto actualSize = std::filesystem::file_size(activePath, szEc);
+            if (!szEc && actualSize == activeSegmentOffset) {
+#ifdef _WIN32
+                const auto pathW = activePath.wstring();
+                activeHandle =
+                    ::CreateFileW(pathW.c_str(), FILE_APPEND_DATA | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+                activeFd = ::open(activePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC, 0644);
 #endif
+            }
             stats.totalObjects.store(index.size(), std::memory_order_relaxed);
             std::uint64_t liveBytes = 0;
             for (const auto& [k, e] : index) {
@@ -546,9 +742,10 @@ struct PackedStorageEngine::Impl {
         updates.reserve(batch.size());
         writeBuffer.clear();
 
-        // Snapshot existence/sizes under shared lock; single writer guarantees no concurrent
-        // mutations to index_ while commitBatch runs.
+        // Track intra-batch mutations (both writes AND deletes) so sequences like
+        // [Remove(K), Store(K)] or [Remove(K), ReplaceIfExists(K)] are strictly linearizable.
         std::unordered_map<std::string, uint64_t> batchWrittenKeys;
+        std::unordered_set<std::string> batchDeletedKeys;
         {
             std::lock_guard lock(indexMutex);
             for (std::size_t i = 0; i < batch.size(); ++i) {
@@ -557,25 +754,34 @@ struct PackedStorageEngine::Impl {
                 const bool existsInIndex = existingIt != index.end();
                 const auto batchIt = batchWrittenKeys.find(req.key);
                 const bool existsInBatch = batchIt != batchWrittenKeys.end();
+                const bool deletedInBatch = batchDeletedKeys.contains(req.key);
+                const bool effectivelyExists = existsInBatch || (existsInIndex && !deletedInBatch);
 
                 if (req.kind == WriteOpKind::Store) {
                     if (existsInBatch) {
                         sizes[i] = batchIt->second;
                         continue;
                     }
-                    if (existsInIndex) {
+                    if (existsInIndex && !deletedInBatch) {
                         sizes[i] = existingIt->second.payloadLen;
                         continue;
                     }
                 } else if (req.kind == WriteOpKind::ReplaceIfExists) {
-                    if (!existsInIndex && !existsInBatch) {
-                        // Sentinel: encode missing via UINT64_MAX (caller converts to
-                        // ChunkNotFound).
+                    if (!effectivelyExists) {
+                        sizes[i] = UINT64_MAX;
+                        continue;
+                    }
+                } else if (req.kind == WriteOpKind::CompactRelocate) {
+                    // Only relocate if the key is still live at the EXACT (segId, offset)
+                    // snapshotted by compact(), preventing ABA overwrite of concurrent replaces.
+                    if (existsInBatch || deletedInBatch || !existsInIndex ||
+                        existingIt->second.segmentId != req.expectedSegmentId ||
+                        existingIt->second.payloadOffset != req.expectedPayloadOffset) {
                         sizes[i] = UINT64_MAX;
                         continue;
                     }
                 } else if (req.kind == WriteOpKind::Remove) {
-                    if (!existsInIndex && !existsInBatch) {
+                    if (!effectivelyExists) {
                         sizes[i] = UINT64_MAX;
                         continue;
                     }
@@ -619,7 +825,9 @@ struct PackedStorageEngine::Impl {
                 sizes[i] = static_cast<uint64_t>(payload.size());
                 if (isTombstone) {
                     batchWrittenKeys.erase(req.key);
+                    batchDeletedKeys.insert(req.key);
                 } else {
+                    batchDeletedKeys.erase(req.key);
                     batchWrittenKeys[req.key] = static_cast<uint64_t>(payload.size());
                 }
             }
@@ -648,9 +856,10 @@ struct PackedStorageEngine::Impl {
         groupCommitItems.fetch_add(updates.size(), std::memory_order_relaxed);
 
         // Publish to in-memory index ONLY AFTER fsync has succeeded (TLA+ NoSilentLossOfAcked).
+        const std::uint64_t curSegId = activeSegmentId.load(std::memory_order_relaxed);
         {
             std::lock_guard lock(indexMutex);
-            auto& activeSeg = segments[activeSegmentId];
+            auto& activeSeg = segments[curSegId];
             activeSeg.totalBytes = activeSegmentOffset;
             for (const auto& u : updates) {
                 if (u.isTombstone) {
@@ -681,7 +890,7 @@ struct PackedStorageEngine::Impl {
                     } else {
                         stats.totalObjects.fetch_add(1, std::memory_order_relaxed);
                     }
-                    index[u.key] = PackEntry{.segmentId = activeSegmentId,
+                    index[u.key] = PackEntry{.segmentId = curSegId,
                                              .payloadOffset = baseOffset + u.relPayloadOffset,
                                              .payloadLen = u.payloadLen,
                                              .crc32 = u.crc32,
@@ -712,15 +921,15 @@ Result<void> PackedStorageEngine::store(std::string_view hash, std::span<const s
         }
         return Error{ErrorCode::InvalidArgument, "Object exceeds maxPackedObjectBytes"};
     }
-    // Fast-path dedup check (O(1) in-memory, zero syscalls).
+    // Fast-path dedup check (O(1) in-memory, zero allocations, zero syscalls).
     {
         std::lock_guard lock(pImpl->indexMutex);
-        if (pImpl->index.contains(std::string(hash))) {
+        if (pImpl->index.find(hash) != pImpl->index.end()) {
             return {};
         }
     }
     WriteRequest req{WriteOpKind::Store, std::string(hash),
-                     std::vector<std::byte>(data.begin(), data.end())};
+                     std::vector<std::byte>(data.begin(), data.end()), 0, 0};
     auto res = pImpl->writeLane->submit(std::move(req)).get();
     if (!res) {
         return res.error();
@@ -733,13 +942,30 @@ Result<void> PackedStorageEngine::replace(std::string_view hash, std::span<const
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
     if (data.size() > pImpl->config.maxPackedObjectBytes) {
-        if (pImpl->fallback) {
-            return pImpl->fallback->replace(hash, data);
+        if (!pImpl->fallback) {
+            return Error{ErrorCode::InvalidArgument, "Object exceeds maxPackedObjectBytes"};
         }
-        return Error{ErrorCode::InvalidArgument, "Object exceeds maxPackedObjectBytes"};
+        // Write oversized payload to fallback first, then tombstone any prior packed copy so
+        // the pack tier never shadows the updated oversized object.
+        if (auto fb = pImpl->fallback->replace(hash, data); !fb) {
+            return fb;
+        }
+        bool inPack = false;
+        {
+            std::lock_guard lock(pImpl->indexMutex);
+            inPack = pImpl->index.find(hash) != pImpl->index.end();
+        }
+        if (inPack) {
+            WriteRequest rmReq{WriteOpKind::Remove, std::string(hash), {}, 0, 0};
+            auto rmRes = pImpl->writeLane->submit(std::move(rmReq)).get();
+            if (!rmRes) {
+                return rmRes.error();
+            }
+        }
+        return {};
     }
     WriteRequest req{WriteOpKind::Replace, std::string(hash),
-                     std::vector<std::byte>(data.begin(), data.end())};
+                     std::vector<std::byte>(data.begin(), data.end()), 0, 0};
     auto res = pImpl->writeLane->submit(std::move(req)).get();
     if (!res) {
         return res.error();
@@ -753,13 +979,29 @@ Result<void> PackedStorageEngine::replaceIfExists(std::string_view hash,
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
     if (data.size() > pImpl->config.maxPackedObjectBytes) {
-        if (pImpl->fallback) {
-            return pImpl->fallback->replaceIfExists(hash, data);
+        if (!pImpl->fallback) {
+            return Error{ErrorCode::ChunkNotFound, "Object not found"};
         }
-        return Error{ErrorCode::ChunkNotFound, "Object not found"};
+        bool inPack = false;
+        {
+            std::lock_guard lock(pImpl->indexMutex);
+            inPack = pImpl->index.find(hash) != pImpl->index.end();
+        }
+        if (inPack) {
+            if (auto fb = pImpl->fallback->replace(hash, data); !fb) {
+                return fb;
+            }
+            WriteRequest rmReq{WriteOpKind::Remove, std::string(hash), {}, 0, 0};
+            auto rmRes = pImpl->writeLane->submit(std::move(rmReq)).get();
+            if (!rmRes) {
+                return rmRes.error();
+            }
+            return {};
+        }
+        return pImpl->fallback->replaceIfExists(hash, data);
     }
     WriteRequest req{WriteOpKind::ReplaceIfExists, std::string(hash),
-                     std::vector<std::byte>(data.begin(), data.end())};
+                     std::vector<std::byte>(data.begin(), data.end()), 0, 0};
     auto res = pImpl->writeLane->submit(std::move(req)).get();
     if (!res) {
         return res.error();
@@ -777,44 +1019,54 @@ Result<std::vector<std::byte>> PackedStorageEngine::retrieve(std::string_view ha
     if (!isValidPackKey(hash)) {
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
-    PackEntry entry{};
-    bool found = false;
-    {
-        std::lock_guard lock(pImpl->indexMutex);
-        if (auto it = pImpl->index.find(std::string(hash)); it != pImpl->index.end()) {
-            entry = it->second;
-            found = true;
-        }
-    }
-    if (!found) {
-        if (pImpl->fallback) {
-            return pImpl->fallback->retrieve(hash);
-        }
-        return Error{ErrorCode::ChunkNotFound, "Object not found"};
-    }
 
-    std::vector<std::byte> payload(entry.payloadLen);
-    if (entry.payloadLen > 0) {
-        if (auto r = pImpl->readSegmentSlice(entry.segmentId, entry.payloadOffset, payload); !r) {
-            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
-            return r.error();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        PackEntry entry{};
+        bool found = false;
+        {
+            std::lock_guard lock(pImpl->indexMutex);
+            if (auto it = pImpl->index.find(hash); it != pImpl->index.end()) {
+                entry = it->second;
+                found = true;
+            }
         }
-    }
-    if (computeRecordPayloadCrc(entry.flags, hash, payload) != entry.crc32) {
-        pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
-        return Error{ErrorCode::CorruptedData, "Pack record CRC32 mismatch"};
-    }
-    if (pImpl->config.verifyReads && !hash.ends_with(".manifest")) {
-        auto contentBytes = bytesForContentHash(payload);
-        if (!contentBytes ||
-            crypto::SHA256Hasher::hash(std::span<const std::byte>(
-                contentBytes.value().data(), contentBytes.value().size())) != hash) {
-            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
-            return Error{ErrorCode::CorruptedData, "Pack object SHA-256 mismatch"};
+        if (!found) {
+            if (pImpl->fallback) {
+                return pImpl->fallback->retrieve(hash);
+            }
+            return Error{ErrorCode::ChunkNotFound, "Object not found"};
         }
+
+        std::vector<std::byte> payload(entry.payloadLen);
+        if (entry.payloadLen > 0) {
+            if (auto r = pImpl->readSegmentSlice(entry.segmentId, entry.payloadOffset, payload);
+                !r) {
+                // Retry once if compact() relocated and unlinked the segment between index lookup
+                // and opening the read handle.
+                if (attempt == 0 && r.error().code == ErrorCode::ChunkNotFound) {
+                    continue;
+                }
+                pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+                return r.error();
+            }
+        }
+        if (computeRecordPayloadCrc(entry.flags, hash, payload) != entry.crc32) {
+            pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+            return Error{ErrorCode::CorruptedData, "Pack record CRC32 mismatch"};
+        }
+        if (pImpl->config.verifyReads && !hash.ends_with(".manifest")) {
+            auto contentBytes = bytesForContentHash(payload);
+            if (!contentBytes ||
+                crypto::SHA256Hasher::hash(std::span<const std::byte>(
+                    contentBytes.value().data(), contentBytes.value().size())) != hash) {
+                pImpl->stats.failedOperations.fetch_add(1, std::memory_order_relaxed);
+                return Error{ErrorCode::CorruptedData, "Pack object SHA-256 mismatch"};
+            }
+        }
+        pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
+        return payload;
     }
-    pImpl->stats.readOperations.fetch_add(1, std::memory_order_relaxed);
-    return payload;
+    return Error{ErrorCode::ChunkNotFound, "Object relocated during read"};
 }
 
 Result<IStorageEngine::RawObject> PackedStorageEngine::retrieveRaw(std::string_view hash) const {
@@ -840,7 +1092,7 @@ Result<bool> PackedStorageEngine::exists(std::string_view hash) const noexcept {
     }
     {
         std::lock_guard lock(pImpl->indexMutex);
-        if (pImpl->index.contains(std::string(hash))) {
+        if (pImpl->index.find(hash) != pImpl->index.end()) {
             return true;
         }
     }
@@ -854,15 +1106,26 @@ Result<void> PackedStorageEngine::remove(std::string_view hash) {
     if (!isValidPackKey(hash)) {
         return Error{ErrorCode::InvalidArgument, "Invalid pack storage key"};
     }
-    WriteRequest req{WriteOpKind::Remove, std::string(hash), {}};
+    WriteRequest req{WriteOpKind::Remove, std::string(hash), {}, 0, 0};
     auto res = pImpl->writeLane->submit(std::move(req)).get();
     if (!res) {
         return res.error();
     }
-    if (res.value() == UINT64_MAX) {
-        if (pImpl->fallback) {
-            return pImpl->fallback->remove(hash);
+    const bool removedFromPack = (res.value() != UINT64_MAX);
+    // Also remove from fallback if present so deleting an object that shadowed a legacy loose
+    // file can never resurrect the stale loose copy.
+    if (pImpl->fallback) {
+        auto fbRes = pImpl->fallback->remove(hash);
+        if (!fbRes && fbRes.error().code != ErrorCode::ChunkNotFound &&
+            fbRes.error().code != ErrorCode::FileNotFound &&
+            fbRes.error().code != ErrorCode::NotFound) {
+            return fbRes;
         }
+        if (fbRes) {
+            return {};
+        }
+    }
+    if (!removedFromPack) {
         return Error{ErrorCode::ChunkNotFound, "Object not found"};
     }
     return {};
@@ -874,7 +1137,7 @@ Result<uint64_t> PackedStorageEngine::getBlockSize(std::string_view hash) const 
     }
     {
         std::lock_guard lock(pImpl->indexMutex);
-        if (auto it = pImpl->index.find(std::string(hash)); it != pImpl->index.end()) {
+        if (auto it = pImpl->index.find(hash); it != pImpl->index.end()) {
             return static_cast<uint64_t>(it->second.payloadLen);
         }
     }
@@ -948,7 +1211,7 @@ std::vector<Result<uint64_t>> PackedStorageEngine::storeBatchWithSizes(
             continue;
         }
         packIndices.push_back(i);
-        packRequests.push_back(WriteRequest{WriteOpKind::Store, key, data});
+        packRequests.push_back(WriteRequest{WriteOpKind::Store, key, data, 0, 0});
     }
 
     if (!packRequests.empty()) {
@@ -1009,12 +1272,14 @@ Result<std::vector<std::string>> PackedStorageEngine::list(std::string_view pref
 }
 
 Result<std::size_t> PackedStorageEngine::compact() {
+    std::lock_guard compactLock(pImpl->compactMutex);
     flush();
     std::vector<std::uint64_t> candidateSegs;
     {
         std::lock_guard lock(pImpl->indexMutex);
+        const std::uint64_t curActive = pImpl->activeSegmentId.load(std::memory_order_acquire);
         for (const auto& [segId, seg] : pImpl->segments) {
-            if (segId == pImpl->activeSegmentId || seg.totalBytes == 0) {
+            if (segId == curActive || seg.totalBytes == 0) {
                 continue;
             }
             const double deadRatio =
@@ -1027,8 +1292,6 @@ Result<std::size_t> PackedStorageEngine::compact() {
 
     std::size_t compactedSegs = 0;
     for (const std::uint64_t segId : candidateSegs) {
-        // Re-append all live entries from this sealed segment into the active segment via the
-        // coalesced write lane, then drop the sealed segment once zero live objects remain.
         std::vector<std::pair<std::string, PackEntry>> liveEntries;
         {
             std::lock_guard lock(pImpl->indexMutex);
@@ -1049,7 +1312,10 @@ Result<std::size_t> PackedStorageEngine::compact() {
                     return r.error();
                 }
             }
-            rewrites.push_back(WriteRequest{WriteOpKind::ReplaceIfExists, key, std::move(payload)});
+            // CompactRelocate carries the exact (segmentId, payloadOffset) so concurrent replace()
+            // or remove()+store() is never silently overwritten by stale data.
+            rewrites.push_back(WriteRequest{WriteOpKind::CompactRelocate, key, std::move(payload),
+                                            entry.segmentId, entry.payloadOffset});
         }
         if (!rewrites.empty()) {
             auto futs = pImpl->writeLane->submitBatch(std::move(rewrites));
@@ -1061,7 +1327,7 @@ Result<std::size_t> PackedStorageEngine::compact() {
             }
         }
 
-        // Verify the segment now has zero live objects before unlinking.
+        // Only delete the sealed segment if zero live objects remain in it.
         bool canDelete = false;
         {
             std::lock_guard lock(pImpl->indexMutex);
@@ -1072,12 +1338,16 @@ Result<std::size_t> PackedStorageEngine::compact() {
             }
         }
         if (canDelete) {
-            pImpl->closeReadFd(segId);
+            // Evict cached read handle; any active reader still holding its shared_ptr finishes
+            // safely before the OS fd/HANDLE is closed.
+            pImpl->evictReadHandle(segId);
             std::error_code rmEc;
             std::filesystem::remove(segmentFilePath(pImpl->packsDir, segId), rmEc);
+#ifndef _WIN32
             if (pImpl->config.fsyncOnCommit) {
                 (void)common::fsyncDirectory(pImpl->packsDir);
             }
+#endif
             ++compactedSegs;
         }
     }
