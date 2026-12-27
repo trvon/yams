@@ -2012,7 +2012,6 @@ if catch2_dep.found()
       'unit/storage/compressed_storage_stats_catch2_test.cpp',
       'unit/storage/storage_backend_engine_adapter_catch2_test.cpp',
       'unit/storage/reference_counter_catch2_test.cpp',
-      'unit/storage/reference_counter_stress_catch2_test.cpp',
       'unit/storage/sqlite_retry_catch2_test.cpp',
       'unit/storage/s3_signer_catch2_test.cpp',
       'unit/storage/storage_backend_factory_catch2_test.cpp',
@@ -2020,6 +2019,15 @@ if catch2_dep.found()
       'unit/storage/storage_engine_catch2_test.cpp',
       'unit/storage/storage_engine_integrity_catch2_test.cpp',
     ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_reference_counter_stress_exe = executable('catch2_reference_counter_stress',
+    files('unit/storage/reference_counter_stress_catch2_test.cpp'),
     include_directories: incs,
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
     cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
@@ -3184,6 +3192,7 @@ if catch2_dep.found()
 
   config_parse_utils_exe = executable('config_parse_utils',
     files(
+      'unit/config/config_migration_catch2_test.cpp',
       'unit/config/config_parse_utils_catch2_test.cpp',
       'unit/config/environment_catch2_test.cpp',
       'unit/config/flat_toml_reader_catch2_test.cpp',
@@ -3417,6 +3426,15 @@ if catch2_dep.found()
     'name': 'pq_noise',
     'target': 'pq_noise_catch2_test',
     'sources': files('unit/crypto/pq_noise_catch2_test.cpp'),
+    'deps': crypto_test_deps,
+    'suite': ['catch2', 'unit', 'crypto'],
+    'timeout': 60,
+  }]
+
+  catch2_test_table += [{
+    'name': 'ed25519',
+    'target': 'ed25519_catch2_test',
+    'sources': files('unit/crypto/ed25519_catch2_test.cpp'),
     'deps': crypto_test_deps,
     'suite': ['catch2', 'unit', 'crypto'],
     'timeout': 60,
@@ -3975,6 +3993,12 @@ if catch2_dep.found()
     suite: ['catch2', 'unit', 'memory-sync'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
+  )
+
+  test('reference_counter_stress', catch2_reference_counter_stress_exe,
+    suite: ['catch2', 'slow', 'stress', 'storage', 'concurrency'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 300
   )
 
   test('sync_trust', catch2_sync_trust_exe,

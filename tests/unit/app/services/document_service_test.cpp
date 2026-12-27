@@ -1680,15 +1680,12 @@ TEST_CASE("DocumentService - Name Resolution", "[document][service][resolve]") {
     }
 
     SECTION("Resolve relative path from cwd") {
-        auto originalCwd = std::filesystem::current_path();
-        std::filesystem::current_path(fixture.testDir_);
+        yams::test::ScopedCurrentPath cwdGuard(fixture.testDir_);
 
         RetrieveDocumentRequest request;
         request.name = "test1.txt";
 
         auto result = fixture.documentService_->retrieve(request);
-
-        std::filesystem::current_path(originalCwd);
 
         REQUIRE(result);
         REQUIRE(result.value().document.has_value());

@@ -98,6 +98,12 @@ foreach _alias : [['enable-tsan', yams_sanitize_thread, 'thread'], ['enable-asan
   endif
 endforeach
 
+if get_option('b_coverage') and cpp.has_argument('-fprofile-update=atomic')
+  # gcov/llvm-cov counters are plain increments; multithreaded tests (daemon, Asio, storage)
+  # race on counter updates and corrupt .gcda totals unless atomic updates are enabled.
+  add_project_arguments('-fprofile-update=atomic', language: ['cpp', 'c'])
+endif
+
 if enable_tsan
   buildtype = get_option('buildtype')
   # TSan is most useful in debug builds; warn if enabled in release
@@ -109,11 +115,6 @@ if enable_tsan
   if cpp.has_argument('-fsanitize=thread')
     # Use additional flags for better stack traces
     tsan_extra_flags = ['-fno-omit-frame-pointer']
-    # gcov/llvm-cov counters are plain increments; under TSan every counter two threads touch is
-    # reported as a data race. Atomic updates keep a TSan + coverage build usable.
-    if get_option('b_coverage') and cpp.has_argument('-fprofile-update=atomic')
-      tsan_extra_flags += ['-fprofile-update=atomic']
-    endif
     add_project_arguments(tsan_extra_flags, language: 'cpp')
     add_project_arguments(tsan_extra_flags, language: 'c')
     message('ThreadSanitizer enabled - expect significant performance impact')
@@ -1050,6 +1051,8 @@ if get_option('b_coverage')
         '--gcov-executable', _gcov_executable,
         '--object-directory', meson.project_build_root(),
         '--merge-mode-functions', 'merge-use-line-min',
+        '--exclude-throw-branches',
+        '--exclude-unreachable-branches',
         '--filter', join_paths(meson.project_source_root(), 'src'),
         '--filter', join_paths(meson.project_source_root(), 'include'),
         '--exclude', join_paths(meson.project_source_root(), 'src', 'benchmarks'),
@@ -1069,6 +1072,8 @@ if get_option('b_coverage')
         '--gcov-executable', _gcov_executable,
         '--object-directory', meson.project_build_root(),
         '--merge-mode-functions', 'merge-use-line-min',
+        '--exclude-throw-branches',
+        '--exclude-unreachable-branches',
         '--filter', join_paths(meson.project_source_root(), 'src'),
         '--filter', join_paths(meson.project_source_root(), 'include'),
         '--exclude', join_paths(meson.project_source_root(), 'src', 'benchmarks'),
@@ -1080,7 +1085,7 @@ if get_option('b_coverage')
       build_always_stale: true,
     )
 
-    message('Coverage reporting configured. Run tests then: ninja -C builddir coverage.txt && ninja -C builddir coverage.html')
+    message('Coverage reporting configured. Run tests then: ninja -C build/coverage coverage.txt && ninja -C build/coverage coverage.html')
   else
     warning('gcovr not found. Install gcovr to generate coverage reports.')
   endif
