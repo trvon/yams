@@ -1,7 +1,6 @@
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 #include <yams/common/fs_utils.h>
-#include <yams/common/fs_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/checked_arithmetic.h>
 #include <yams/crypto/hasher.h>
@@ -642,9 +641,15 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
                                                              renameEc.message()});
     }
 #else
-    DWORD winErr = 0;
     const auto srcW = tempPath.wstring();
     const auto dstW = outputPath.wstring();
+    if (HANDLE hFlush = ::CreateFileW(srcW.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        hFlush != INVALID_HANDLE_VALUE) {
+        (void)::FlushFileBuffers(hFlush);
+        ::CloseHandle(hFlush);
+    }
+    DWORD winErr = 0;
     if (!common::detail::moveFileReplaceWithRetryWin32(srcW.c_str(), dstW.c_str(), winErr)) {
         return Result<void>(Error{ErrorCode::WriteError,
                                   "Failed to publish reconstructed file " + outputPath.string() +
