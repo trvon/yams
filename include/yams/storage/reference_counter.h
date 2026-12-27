@@ -402,4 +402,8 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
                                       const std::filesystem::path& manifestsPath = {},
                                       const std::filesystem::path& metadataDbPath = {});
 
+Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
+                                      const IStorageEngine& storageEngine,
+                                      const std::filesystem::path& metadataDbPath = {});
+
 } // namespace yams::storage

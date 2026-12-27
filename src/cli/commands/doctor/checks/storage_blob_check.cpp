@@ -6,8 +6,12 @@
 #include <yams/compression/compression_header.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/crypto/hasher.h>
+#include <yams/daemon/components/ConfigResolver.h>
+#include <yams/daemon/daemon.h>
 #include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/database.h>
+#include <yams/storage/packed_storage_engine.h>
+#include <yams/storage/storage_engine.h>
 
 #include <spdlog/spdlog.h>
 
@@ -29,159 +33,99 @@ namespace yams::cli::doctor {
 
 namespace {
 
-std::string reconstructObjectHash(const std::filesystem::path& objectsDir,
-                                  const std::filesystem::path& objectPath) {
-    std::error_code ec;
-    const auto relative = std::filesystem::relative(objectPath, objectsDir, ec);
-    if (ec || relative.empty()) {
-        return objectPath.filename().string();
-    }
-    std::string hash;
-    for (const auto& part : relative) {
-        hash += part.string();
-    }
-    return hash;
-}
-
 struct ManifestLoadResult {
     enum class Status { Missing, Loaded, Corrupted };
     Status status{Status::Missing};
     std::vector<std::string> chunkHashes;
 };
 
-ManifestLoadResult loadManifestChunkHashes(const std::filesystem::path& manifestsDir,
-                                           const std::string& docHash,
-                                           const yams::manifest::ManifestManager& manifestManager) {
-    if (docHash.size() < 3) {
-        return {ManifestLoadResult::Status::Missing, {}};
-    }
-    const auto manifestPath =
-        manifestsDir / docHash.substr(0, 2) / (docHash.substr(2) + ".manifest");
+bool hasPackedSegments(const std::filesystem::path& packsDir) {
     std::error_code ec;
-    const bool exists = std::filesystem::exists(manifestPath, ec);
-    if (ec) {
-        spdlog::warn("Storage blob check: failed to stat manifest for {}: {}", docHash.substr(0, 8),
-                     ec.message());
-        return {ManifestLoadResult::Status::Corrupted, {}};
+    if (!std::filesystem::exists(packsDir, ec) || !std::filesystem::is_directory(packsDir, ec)) {
+        return false;
     }
-    if (!exists) {
-        return {ManifestLoadResult::Status::Missing, {}};
-    }
-    if (!std::filesystem::is_regular_file(manifestPath, ec) || ec) {
-        spdlog::warn("Storage blob check: manifest path is not a regular file for {}",
-                     docHash.substr(0, 8));
-        return {ManifestLoadResult::Status::Corrupted, {}};
-    }
-
-    std::ifstream file(manifestPath, std::ios::binary | std::ios::ate);
-    if (!file) {
-        spdlog::warn("Storage blob check: failed to open manifest for {}", docHash.substr(0, 8));
-        return {ManifestLoadResult::Status::Corrupted, {}};
-    }
-    const auto fileSize = file.tellg();
-    if (fileSize <= 0) {
-        spdlog::warn("Storage blob check: empty or unreadable manifest for {}",
-                     docHash.substr(0, 8));
-        return {ManifestLoadResult::Status::Corrupted, {}};
-    }
-    file.seekg(0, std::ios::beg);
-
-    std::vector<std::byte> rawBytes(static_cast<size_t>(fileSize));
-    file.read(reinterpret_cast<char*>(rawBytes.data()), fileSize);
-    if (!file) {
-        spdlog::warn("Storage blob check: failed to read manifest for {}", docHash.substr(0, 8));
-        return {ManifestLoadResult::Status::Corrupted, {}};
-    }
-
-    std::vector<std::byte> manifestBytes;
-    std::span<const std::byte> payloadSpan(rawBytes.data(), rawBytes.size());
-    if (yams::compression::CompressionHeader::parse(payloadSpan).has_value()) {
-        auto decoded = yams::compression::decodeFramedPayload(payloadSpan);
-        if (!decoded) {
-            spdlog::warn("Storage blob check: failed to decode compressed manifest for {}: {}",
-                         docHash.substr(0, 8), decoded.error().message);
-            return {ManifestLoadResult::Status::Corrupted, {}};
+    for (const auto& entry : std::filesystem::directory_iterator(packsDir, ec)) {
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".ypk") {
+            return true;
         }
-        manifestBytes = std::move(decoded).value();
-        payloadSpan = std::span<const std::byte>(manifestBytes.data(), manifestBytes.size());
     }
-
-    auto manifest = manifestManager.deserialize(payloadSpan);
-    if (!manifest || !manifest.value().isValid()) {
-        spdlog::warn("Storage blob check: invalid or corrupted manifest for {}: {}",
-                     docHash.substr(0, 8),
-                     manifest ? "manifest failed validation" : manifest.error().message);
-        return {ManifestLoadResult::Status::Corrupted, {}};
-    }
-
-    std::vector<std::string> chunkHashes;
-    chunkHashes.reserve(manifest.value().chunks.size());
-    for (const auto& chunk : manifest.value().chunks) {
-        if (chunk.hash.empty()) {
-            spdlog::warn("Storage blob check: manifest for {} contains empty chunk hash",
-                         docHash.substr(0, 8));
-            return {ManifestLoadResult::Status::Corrupted, {}};
-        }
-        chunkHashes.push_back(chunk.hash);
-    }
-    return {ManifestLoadResult::Status::Loaded, std::move(chunkHashes)};
+    return false;
 }
 
-std::optional<std::string> verifyBlobContent(const std::filesystem::path& objectPath,
-                                             const std::string& expectedHash) {
-    std::ifstream file(objectPath, std::ios::binary | std::ios::ate);
-    if (!file) {
-        return std::string("failed to open object file");
-    }
-    const auto fileSize = file.tellg();
-    if (fileSize < 0) {
-        return std::string("failed to determine object file size");
-    }
-    file.seekg(0, std::ios::beg);
+std::shared_ptr<yams::storage::IStorageEngine>
+openReadOnlyStorageEngine(const DoctorContext& ctx, const std::filesystem::path& storageRoot) {
+    yams::storage::StorageConfig looseCfg;
+    looseCfg.basePath = storageRoot;
+    looseCfg.readOnly = true;
+    auto looseUnique = yams::storage::createStorageEngine(looseCfg);
+    std::shared_ptr<yams::storage::IStorageEngine> engine(looseUnique.release());
 
-    std::vector<std::byte> rawBytes(static_cast<size_t>(fileSize));
-    if (fileSize > 0) {
-        file.read(reinterpret_cast<char*>(rawBytes.data()), fileSize);
-        if (!file) {
-            return std::string("failed to read object file");
-        }
+    yams::daemon::DaemonConfig packedCfg;
+    packedCfg.configFilePath = ctx.configPath();
+    yams::daemon::ConfigResolver::resolveStoragePackedPolicy(packedCfg);
+    if (packedCfg.packedStorage.enabled || hasPackedSegments(storageRoot / "packs")) {
+        yams::storage::PackedStorageConfig pcfg;
+        pcfg.basePath = storageRoot;
+        pcfg.maxPackedObjectBytes = packedCfg.packedStorage.maxObjectBytes;
+        pcfg.maxSegmentBytes = packedCfg.packedStorage.segmentBytes;
+        pcfg.readOnly = true;
+        engine = std::make_shared<yams::storage::PackedStorageEngine>(std::move(pcfg),
+                                                                      std::move(engine));
     }
+    return engine;
+}
 
-    std::vector<std::byte> decodedPayload;
-    std::span<const std::byte> contentSpan(rawBytes.data(), rawBytes.size());
-
+std::optional<std::string> verifyRawBlobBytes(std::span<const std::byte> rawBytes,
+                                              const std::string& expectedHash) {
     std::string expectedLower = expectedHash;
     std::transform(expectedLower.begin(), expectedLower.end(), expectedLower.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-
-    // Any blob starting with the CNRK magic should decode cleanly via decodeFramedPayload()
-    // (which validates header fields, compressed/uncompressed sizes, and both CRC32 checksums).
-    // If decode fails, check whether the raw bytes themselves match expectedHash so an
-    // uncompressed blob whose literal content begins with "CNRK" does not false-positive.
-    bool hasCnrkMagic = false;
-    if (rawBytes.size() >= sizeof(uint32_t)) {
-        uint32_t magic = 0;
-        std::memcpy(&magic, rawBytes.data(), sizeof(magic));
-        hasCnrkMagic = (magic == yams::compression::CompressionHeader::MAGIC);
-    }
-    if (hasCnrkMagic) {
-        auto decoded = yams::compression::decodeFramedPayload(contentSpan);
-        if (!decoded) {
-            const std::string rawHash = yams::crypto::SHA256Hasher::hash(contentSpan);
-            if (rawHash == expectedLower) {
-                return std::nullopt;
-            }
-            return "CNRK decode failed: " + decoded.error().message;
+    auto contentBytes = yams::storage::bytesForContentHash(rawBytes);
+    if (!contentBytes) {
+        if (yams::crypto::SHA256Hasher::hash(rawBytes) == expectedLower) {
+            return std::nullopt;
         }
-        decodedPayload = std::move(decoded).value();
-        contentSpan = std::span<const std::byte>(decodedPayload.data(), decodedPayload.size());
+        return "CNRK decode failed: " + contentBytes.error().message;
     }
-
-    const std::string actualHash = yams::crypto::SHA256Hasher::hash(contentSpan);
+    const std::string actualHash =
+        yams::crypto::SHA256Hasher::hash(std::span<const std::byte>(contentBytes.value()));
     if (actualHash != expectedLower) {
         return "SHA-256 mismatch (got " + actualHash.substr(0, 16) + "...)";
     }
     return std::nullopt;
+}
+
+ManifestLoadResult
+loadManifestChunkHashesViaEngine(const yams::storage::IStorageEngine& storageEngine,
+                                 const std::string& docHash,
+                                 const yams::manifest::ManifestManager& manifestManager) {
+    if (docHash.size() < 3) {
+        return {ManifestLoadResult::Status::Missing, {}};
+    }
+    const std::string manifestKey = docHash + ".manifest";
+    auto rawRes = storageEngine.retrieve(manifestKey);
+    if (!rawRes) {
+        if (rawRes.error().code == ErrorCode::ChunkNotFound ||
+            rawRes.error().code == ErrorCode::FileNotFound ||
+            rawRes.error().code == ErrorCode::NotFound) {
+            return {ManifestLoadResult::Status::Missing, {}};
+        }
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+    auto decoded = yams::storage::bytesForContentHash(rawRes.value());
+    if (!decoded) {
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+    auto parsed = manifestManager.deserialize(decoded.value());
+    if (!parsed || !parsed.value().isValid()) {
+        return {ManifestLoadResult::Status::Corrupted, {}};
+    }
+    ManifestLoadResult out{ManifestLoadResult::Status::Loaded, {}};
+    out.chunkHashes.reserve(parsed.value().chunks.size());
+    for (const auto& chunk : parsed.value().chunks) {
+        out.chunkHashes.push_back(chunk.hash);
+    }
+    return out;
 }
 
 } // namespace
@@ -191,34 +135,85 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx, boo
     namespace fs = std::filesystem;
     const bool doVerify = verifyHashes || ctx.deep();
     auto dataDir = ctx.dataDir();
-    auto objectsDir = dataDir / "storage" / "objects";
-    auto manifestsDir = dataDir / "storage" / "manifests";
+    auto storageRoot = dataDir / "storage";
+    auto objectsDir = storageRoot / "objects";
+    auto packsDir = storageRoot / "packs";
     std::error_code ec;
 
-    // ── Count storage objects from filesystem ──
+    // ── Count & optionally verify storage objects (loose + packed, strictly read-only) ──
     std::set<std::string> objectHashes;
-    if (fs::exists(objectsDir, ec)) {
-        for (const auto& entry : fs::recursive_directory_iterator(objectsDir, ec)) {
-            if (ec)
-                break;
-            if (entry.is_regular_file()) {
-                r.storageObjects++;
-                std::error_code sizeEc;
-                auto sz = entry.file_size(sizeEc);
-                if (!sizeEc)
-                    r.storageBytes += sz;
-                const std::string objHash = reconstructObjectHash(objectsDir, entry.path());
-                objectHashes.insert(objHash);
-                if (doVerify && yams::common::isSha256Hex(objHash)) {
-                    if (auto err = verifyBlobContent(entry.path(), objHash)) {
-                        r.corruptedBlobs++;
-                        if (r.corruptedBlobDetails.size() < 50) {
-                            r.corruptedBlobDetails.push_back({objHash, *err});
-                        }
-                    } else {
-                        r.verifiedBlobs++;
-                    }
+    std::shared_ptr<yams::storage::IStorageEngine> storageEngine;
+    const bool hasLooseDir = fs::exists(objectsDir, ec) && fs::is_directory(objectsDir, ec);
+    const bool hasPacks = hasPackedSegments(packsDir);
+    if (hasLooseDir || hasPacks) {
+        storageEngine = openReadOnlyStorageEngine(ctx, storageRoot);
+    }
+
+    auto verifyObjectViaEngine = [&](const std::string& key) {
+        if (!doVerify || !yams::common::isSha256Hex(key) || !storageEngine) {
+            return;
+        }
+        auto rawRes = storageEngine->retrieveRaw(key);
+        if (!rawRes) {
+            r.corruptedBlobs++;
+            if (r.corruptedBlobDetails.size() < 50) {
+                r.corruptedBlobDetails.push_back({key, rawRes.error().message});
+            }
+        } else if (auto err = verifyRawBlobBytes(rawRes.value().data, key)) {
+            r.corruptedBlobs++;
+            if (r.corruptedBlobDetails.size() < 50) {
+                r.corruptedBlobDetails.push_back({key, *err});
+            }
+        } else {
+            r.verifiedBlobs++;
+        }
+    };
+
+    // 1. Loose objects: walk objectsDir directly so legacy/unsharded files are also counted.
+    if (hasLooseDir) {
+        for (fs::recursive_directory_iterator it(objectsDir, ec), end; !ec && it != end;
+             it.increment(ec)) {
+            std::error_code entryEc;
+            if (!it->is_regular_file(entryEc) || entryEc) {
+                continue;
+            }
+            const auto& entryPath = it->path();
+            const std::string filename = entryPath.filename().string();
+            if (filename.size() > 9 && filename.ends_with(".manifest")) {
+                continue;
+            }
+            std::string hash = filename;
+            auto parentName = entryPath.parent_path().filename().string();
+            if (parentName.size() == 2 && entryPath.parent_path() != objectsDir) {
+                hash = parentName + filename;
+            }
+            if (!objectHashes.insert(hash).second) {
+                continue;
+            }
+            r.storageObjects++;
+            const auto fsz = it->file_size(entryEc);
+            if (!entryEc) {
+                r.storageBytes += fsz;
+            }
+            verifyObjectViaEngine(hash);
+        }
+    }
+
+    // 2. Packed objects: enumerate via read-only PackedStorageEngine (deduplicating against loose).
+    if (hasPacks && storageEngine) {
+        if (auto keysRes = storageEngine->list(); keysRes) {
+            for (const auto& key : keysRes.value()) {
+                if (key.size() > 9 && key.ends_with(".manifest")) {
+                    continue;
                 }
+                if (!objectHashes.insert(key).second) {
+                    continue;
+                }
+                r.storageObjects++;
+                if (auto szRes = storageEngine->getBlockSize(key); szRes) {
+                    r.storageBytes += szRes.value();
+                }
+                verifyObjectViaEngine(key);
             }
         }
     }
@@ -232,8 +227,13 @@ StorageBlobCheck::Result StorageBlobCheck::execute(const DoctorContext& ctx, boo
         if (it != manifestCache.end()) {
             return it->second;
         }
+        if (!storageEngine) {
+            auto [inserted, _] = manifestCache.emplace(
+                docHash, ManifestLoadResult{ManifestLoadResult::Status::Missing, {}});
+            return inserted->second;
+        }
         auto [inserted, _] = manifestCache.emplace(
-            docHash, loadManifestChunkHashes(manifestsDir, docHash, manifestManager));
+            docHash, loadManifestChunkHashesViaEngine(*storageEngine, docHash, manifestManager));
         return inserted->second;
     };
 

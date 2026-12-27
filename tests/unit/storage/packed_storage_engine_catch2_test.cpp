@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Unit, integrity, crash-recovery, and concurrency tests for PackedStorageEngine.
 
+#include <sqlite3.h>
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
@@ -23,8 +24,10 @@
 #include <yams/api/content_store_builder.h>
 #include <yams/compression/framed_payload.h>
 #include <yams/crypto/hasher.h>
+#include <yams/storage/block_reference_repair.h>
 #include <yams/storage/compressed_storage_engine.h>
 #include <yams/storage/packed_storage_engine.h>
+#include <yams/storage/reference_counter.h>
 #include <yams/storage/storage_engine.h>
 
 #include "../../common/test_helpers_catch2.h"
@@ -731,4 +734,124 @@ TEST_CASE("PackedStorageEngine: getBlockSizes, combined getStats, and IContentSt
         CHECK(noneRes.value().storedBytes == 128u);
         CHECK(noneRes.value().uncompressedBytes == 128u);
     }
+}
+
+TEST_CASE("Pack-aware rebuildReferenceDatabase and repairBlockReferences handle packed + loose",
+          "[storage][packed][repair][catch2]") {
+    yams::test::TempDirGuard tmp("yams_packed_refs_repair_");
+    const auto storageDir = tmp.path() / "storage";
+    const auto refsDbPath = storageDir / "refs.db";
+    const auto metaDbPath = tmp.path() / "yams.db";
+
+    api::ContentStoreConfig cfg;
+    cfg.storagePath = storageDir;
+    cfg.chunkSize = 65536;
+    cfg.enableCompression = true;
+    cfg.enableDeduplication = true;
+    cfg.enablePackedStorage = true;
+    cfg.packMaxObjectBytes = 64 * 1024;
+    cfg.packSegmentBytes = 512 * 1024;
+
+    auto storeRes = api::ContentStoreBuilder().withConfig(cfg).build();
+    REQUIRE(storeRes.has_value());
+    auto store = std::move(storeRes).value();
+    auto engine = store->getStorageEngine();
+    REQUIRE(engine != nullptr);
+
+    // 1. Small compressible packed doc (stored in .ypk).
+    std::vector<std::byte> smallDoc(4096, std::byte{'S'});
+    auto rSmall = store->storeBytes(smallDoc, api::ContentMetadata{.name = "small.txt"});
+    REQUIRE(rSmall.has_value());
+
+    // 2. Multi-chunk doc (manifest + chunks in .ypk).
+    const auto chunkedDoc = makeBytes(196608, 41);
+    auto rChunked = store->storeBytes(chunkedDoc, api::ContentMetadata{.name = "chunked.bin"});
+    REQUIRE(rChunked.has_value());
+
+    // 3. Oversized incompressible object stored directly into loose fallback tier (> 64 KiB).
+    std::vector<std::byte> looseOversized(96 * 1024);
+    uint64_t rngState = 0x9e3779b97f4a7c15ULL;
+    for (auto& b : looseOversized) {
+        rngState ^= rngState >> 12;
+        rngState ^= rngState << 25;
+        rngState ^= rngState >> 27;
+        b = static_cast<std::byte>((rngState * 0x2545F4914F6CDD1DULL) >> 56);
+    }
+    const auto looseOversizedKey = crypto::SHA256Hasher::hash(looseOversized);
+    REQUIRE(engine->store(looseOversizedKey, looseOversized).has_value());
+    REQUIRE(std::filesystem::exists(storageDir / "objects" / looseOversizedKey.substr(0, 2) /
+                                    looseOversizedKey.substr(2)));
+
+    // Create a minimal yams.db referencing smallDoc and looseOversized so scannedMetadataDb ==
+    // true.
+    {
+        sqlite3* mdb = nullptr;
+        REQUIRE(sqlite3_open(metaDbPath.string().c_str(), &mdb) == SQLITE_OK);
+        REQUIRE(sqlite3_exec(mdb,
+                             "CREATE TABLE documents (id INTEGER PRIMARY KEY, sha256_hash TEXT);",
+                             nullptr, nullptr, nullptr) == SQLITE_OK);
+        const std::string sql = "INSERT INTO documents (sha256_hash) VALUES ('" +
+                                rSmall.value().contentHash + "'), ('" + looseOversizedKey + "');";
+        REQUIRE(sqlite3_exec(mdb, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(mdb);
+    }
+
+    // Delete refs.db and rebuild it purely through IStorageEngine (packed manifests + packed &
+    // loose blocks).
+    store.reset();
+    std::filesystem::remove(refsDbPath);
+    REQUIRE_FALSE(std::filesystem::exists(refsDbPath));
+
+    auto rebuildRes = rebuildReferenceDatabase(refsDbPath, *engine, metaDbPath);
+    REQUIRE(rebuildRes.has_value());
+    REQUIRE(std::filesystem::exists(refsDbPath));
+
+    // Verify rebuilt ref_counts for packed doc and loose oversized doc, then introduce drift on
+    // uncompressed_size so repairBlockReferences() must actually update it.
+    {
+        sqlite3* rdb = nullptr;
+        REQUIRE(sqlite3_open(refsDbPath.string().c_str(), &rdb) == SQLITE_OK);
+        auto queryRefCount = [&](const std::string& h) -> int64_t {
+            sqlite3_stmt* st = nullptr;
+            REQUIRE(sqlite3_prepare_v2(
+                        rdb, "SELECT ref_count FROM block_references WHERE block_hash = ?", -1, &st,
+                        nullptr) == SQLITE_OK);
+            sqlite3_bind_text(st, 1, h.c_str(), static_cast<int>(h.size()), SQLITE_TRANSIENT);
+            int64_t rcVal = -1;
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                rcVal = sqlite3_column_int64(st, 0);
+            }
+            sqlite3_finalize(st);
+            return rcVal;
+        };
+        CHECK(queryRefCount(rSmall.value().contentHash) == 1);
+        CHECK(queryRefCount(looseOversizedKey) == 1);
+
+        // Drift block_size & uncompressed_size on smallDoc to 1 so repairBlockReferences must fix
+        // it.
+        const std::string driftSql = "UPDATE block_references SET block_size = 1, "
+                                     "uncompressed_size = 1 WHERE block_hash = '" +
+                                     rSmall.value().contentHash + "';";
+        REQUIRE(sqlite3_exec(rdb, driftSql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(rdb);
+    }
+
+    // Re-run repairBlockReferences via IStorageEngine over the drifted refs.db.
+    BlockRefsRepairOptions opts;
+    opts.storageEngine = engine.get();
+    opts.rebuildIfMissing = true;
+    auto repairRes = repairBlockReferences(storageDir / "objects", refsDbPath, opts);
+    REQUIRE(repairRes.has_value());
+    CHECK(repairRes.value().blocksScanned >= 3u);
+    CHECK(repairRes.value().blocksUpdated >= 1u);
+    CHECK(repairRes.value().errors == 0u);
+    CHECK(repairRes.value().compressedBlocks >= 1u);
+
+    // Fail-closed: corrupting a packed manifest must cause rebuildReferenceDatabase to fail.
+    const std::string badManifestKey = rSmall.value().contentHash + ".manifest";
+    const auto garbage = makeBytes(64, 0xAB);
+    REQUIRE(engine->replace(badManifestKey, garbage).has_value());
+    auto failRes = rebuildReferenceDatabase(refsDbPath, *engine, metaDbPath);
+    REQUIRE_FALSE(failRes.has_value());
+    CHECK(failRes.error().code == ErrorCode::CorruptedData);
 }
