@@ -229,26 +229,8 @@ public:
 
         // Verify chunked bytes still match fileSize and fileHash (guards against TOCTOU source
         // mutation between hashFile/stat and chunkFile, or stale precomputed hash hints).
-        {
-            uint64_t chunkedBytes = 0;
-            auto verifyHasher = crypto::createSHA256Hasher();
-            verifyHasher->init();
-            for (const auto& c : chunks) {
-                chunkedBytes += c.data.size();
-                if (!c.data.empty()) {
-                    verifyHasher->update(std::span<const std::byte>(c.data.data(), c.data.size()));
-                }
-            }
-            const std::string chunkedHash = verifyHasher->finalize();
-            if (chunkedBytes != fileSize || chunkedHash != fileHash) {
-                spdlog::warn(
-                    "ContentStore::store TOCTOU mismatch for {}: expected size={} hash={}, "
-                    "chunked size={} hash={}",
-                    path.string(), fileSize, fileHash, chunkedBytes, chunkedHash);
-                return Result<StoreResult>(
-                    Error{ErrorCode::InvalidState,
-                          "Source file changed during ingestion (hash/size mismatch)"});
-            }
+        if (auto match = verifyChunkedContentMatches(path, fileSize, fileHash, chunks); !match) {
+            return Result<StoreResult>(match.error());
         }
 
         auto result = storeChunkedContent(
@@ -640,6 +622,18 @@ public:
             if (refCounter_) {
                 const size_t trackedSize = std::max<size_t>(1, data.size());
                 storage::RefTransactionBatch refBatch;
+                // If the blob already existed on disk with a drifted/missing refs.db row (ref=0),
+                // seed it to 2 (matching preexisting manifest seeding) so a subsequent metadata
+                // rollback removing this call's +1 cannot delete a live legacy direct blob.
+                if (existed) {
+                    auto rcRes = refCounter_->getRefCount(dataHash);
+                    if (rcRes && rcRes.value() == 0) {
+                        refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
+                                                       .blockHash = dataHash,
+                                                       .compressedSize = trackedSize,
+                                                       .uncompressedSize = trackedSize});
+                    }
+                }
                 refBatch.operations.push_back({.type = storage::RefDelta::Type::Increment,
                                                .blockHash = dataHash,
                                                .compressedSize = trackedSize,
@@ -1796,6 +1790,11 @@ private:
             } catch (...) {
                 return Error{ErrorCode::InternalError, "failed to chunk file: unknown error"};
             }
+            if (auto match = verifyChunkedContentMatches(path, prepared.fileSize, prepared.fileHash,
+                                                         prepared.chunks);
+                !match) {
+                return match.error();
+            }
         }
 
         FileInfo fileInfo{.hash = prepared.fileHash,
@@ -1811,6 +1810,30 @@ private:
         prepared.manifestHash = prepared.fileHash + ".manifest";
         prepared.manifestData = std::move(manifest).value();
         prepared.refBatch.operations.reserve(prepared.chunks.size());
+        return {};
+    }
+
+    static Result<void> verifyChunkedContentMatches(const std::filesystem::path& path,
+                                                    uint64_t expectedSize,
+                                                    const std::string& expectedHash,
+                                                    std::span<const chunking::Chunk> chunks) {
+        uint64_t chunkedBytes = 0;
+        auto verifyHasher = crypto::createSHA256Hasher();
+        verifyHasher->init();
+        for (const auto& c : chunks) {
+            chunkedBytes += c.data.size();
+            if (!c.data.empty()) {
+                verifyHasher->update(std::span<const std::byte>(c.data.data(), c.data.size()));
+            }
+        }
+        const std::string chunkedHash = verifyHasher->finalize();
+        if (chunkedBytes != expectedSize || chunkedHash != expectedHash) {
+            spdlog::warn("ContentStore::store TOCTOU mismatch for {}: expected size={} hash={}, "
+                         "chunked size={} hash={}",
+                         path.string(), expectedSize, expectedHash, chunkedBytes, chunkedHash);
+            return Error{ErrorCode::InvalidState,
+                         "Source file changed during ingestion (hash/size mismatch)"};
+        }
         return {};
     }
 
