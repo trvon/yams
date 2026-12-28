@@ -35,7 +35,8 @@ boost::asio::awaitable<std::optional<ResultT>>
 asyncWithTimeout(boost::asio::any_io_executor timerExecutor, std::chrono::milliseconds timeout,
                  StartOp&& startOp, OnCancel&& onCancelResult = nullptr) {
     auto completionExecutor = co_await boost::asio::this_coro::executor;
-    auto cancelSlot = (co_await boost::asio::this_coro::cancellation_state).slot();
+    auto cancelState = co_await boost::asio::this_coro::cancellation_state;
+    auto cancelSlot = cancelState.slot();
 
     co_return co_await boost::asio::async_initiate<
         decltype(boost::asio::use_awaitable), void(std::exception_ptr, std::optional<ResultT>)>(
