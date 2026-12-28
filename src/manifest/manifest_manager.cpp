@@ -508,8 +508,24 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
     // Create output directory if needed
     yams::common::ensureDirectories(outputPath.parent_path());
 
-    // Open output file
-    std::ofstream file(outputPath, std::ios::binary);
+    // Write to a unique sibling temp file and atomically rename on full success so a mid-stream
+    // chunk failure or I/O error never leaves a truncated/corrupt file at outputPath.
+    const auto tempName = "." + outputPath.filename().string() + ".yams_reconstruct_" +
+                          common::detail::randomTempSuffixHex() + ".tmp";
+    const auto tempPath = outputPath.parent_path() / tempName;
+
+    struct TempFileGuard {
+        std::filesystem::path path;
+        bool active{true};
+        ~TempFileGuard() {
+            if (active) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } tempGuard{tempPath, true};
+
+    std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
     if (!file) {
         return Result<void>(
             Error{ErrorCode::FileNotFound, "Failed to create output file: " + outputPath.string()});
@@ -553,6 +569,7 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
         queue.pop_front();
         auto chunkResult = in.fut.get();
         if (!chunkResult) {
+            file.close();
             return Result<void>(
                 Error{ErrorCode::ChunkNotFound,
                       fmt::format("Failed to retrieve chunk {}: {}", in.ref.hash.substr(0, 8),
@@ -563,6 +580,7 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
 
         // Validate chunk size
         if (chunkData.size() != in.ref.size) {
+            file.close();
             return Result<void>(
                 Error{ErrorCode::ValidationError,
                       fmt::format("Chunk {} size mismatch: expected {}, got {}",
@@ -574,6 +592,7 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
             auto hasher = crypto::createSHA256Hasher();
             auto actualHash = hasher->hash(chunkData);
             if (actualHash != in.ref.hash) {
+                file.close();
                 return Result<void>(Error{ErrorCode::ValidationError,
                                           fmt::format("Chunk {} hash mismatch at offset {}",
                                                       in.ref.hash.substr(0, 8), in.ref.offset)});
@@ -584,6 +603,7 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
         file.write(reinterpret_cast<const char*>(chunkData.data()),
                    static_cast<std::streamsize>(in.ref.size));
         if (!file) {
+            file.close();
             return Result<void>(
                 Error{ErrorCode::WriteError,
                       fmt::format("Failed to write chunk at offset {}", in.ref.offset)});
@@ -596,7 +616,13 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
         }
     }
 
+    file.flush();
     file.close();
+    if (!file) {
+        return Result<void>(
+            Error{ErrorCode::WriteError,
+                  "Failed to flush/close reconstructed file: " + outputPath.string()});
+    }
 
     // Verify total size
     if (totalWritten != manifest.fileSize) {
@@ -604,6 +630,33 @@ Result<void> ManifestManager::reconstructFile(const Manifest& manifest,
                                   fmt::format("File size mismatch: expected {}, wrote {}",
                                               manifest.fileSize, totalWritten)});
     }
+
+#ifndef _WIN32
+    (void)common::fsyncFile(tempPath);
+    std::error_code renameEc;
+    std::filesystem::rename(tempPath, outputPath, renameEc);
+    if (renameEc) {
+        return Result<void>(Error{ErrorCode::WriteError, "Failed to publish reconstructed file " +
+                                                             outputPath.string() + ": " +
+                                                             renameEc.message()});
+    }
+#else
+    const auto srcW = tempPath.wstring();
+    const auto dstW = outputPath.wstring();
+    if (HANDLE hFlush = ::CreateFileW(srcW.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        hFlush != INVALID_HANDLE_VALUE) {
+        (void)::FlushFileBuffers(hFlush);
+        ::CloseHandle(hFlush);
+    }
+    DWORD winErr = 0;
+    if (!common::detail::moveFileReplaceWithRetryWin32(srcW.c_str(), dstW.c_str(), winErr)) {
+        return Result<void>(Error{ErrorCode::WriteError,
+                                  "Failed to publish reconstructed file " + outputPath.string() +
+                                      " (win32 err=" + std::to_string(winErr) + ")"});
+    }
+#endif
+    tempGuard.active = false;
 
     spdlog::debug("Successfully reconstructed file {} ({} bytes)", manifest.fileHash.substr(0, 8),
                   totalWritten);

@@ -16,6 +16,57 @@
 
 namespace yams::cli {
 
+namespace {
+
+Result<std::filesystem::path> resolveSafeRestorePath(const std::filesystem::path& outputDir,
+                                                     const std::string& relativeLayout) {
+    if (outputDir.empty()) {
+        return Error{ErrorCode::InvalidArgument, "Restore output directory must not be empty"};
+    }
+    if (relativeLayout.empty()) {
+        return Error{ErrorCode::InvalidArgument, "Expanded restore layout path is empty"};
+    }
+    std::filesystem::path rel(relativeLayout);
+    if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory()) {
+        return Error{ErrorCode::InvalidArgument,
+                     "Restore path escapes output directory: " + relativeLayout};
+    }
+
+    auto stripTrailingEmpty = [](std::filesystem::path p) {
+        while (p.has_filename() && p.filename().empty()) {
+            p = p.parent_path();
+        }
+        return p;
+    };
+
+    std::error_code ec;
+    auto baseNorm = stripTrailingEmpty(std::filesystem::weakly_canonical(outputDir, ec));
+    if (ec || baseNorm.empty()) {
+        return Error{ErrorCode::InvalidArgument, "Failed to resolve restore output directory"};
+    }
+    auto candNorm = stripTrailingEmpty(std::filesystem::weakly_canonical(baseNorm / rel, ec));
+    if (ec || candNorm.empty()) {
+        return Error{ErrorCode::InvalidArgument,
+                     "Failed to resolve restore target path: " + relativeLayout};
+    }
+
+    auto baseIt = baseNorm.begin();
+    auto candIt = candNorm.begin();
+    for (; baseIt != baseNorm.end(); ++baseIt, ++candIt) {
+        if (candIt == candNorm.end() || *baseIt != *candIt) {
+            return Error{ErrorCode::InvalidArgument,
+                         "Restore path escapes output directory: " + relativeLayout};
+        }
+    }
+    if (candIt == candNorm.end()) {
+        return Error{ErrorCode::InvalidArgument,
+                     "Restore path resolves to output directory itself: " + relativeLayout};
+    }
+    return candNorm;
+}
+
+} // namespace
+
 using json = nlohmann::json;
 
 class RestoreCommand : public ICommand {
@@ -248,8 +299,13 @@ private:
                     if (metadataResult) {
                         auto layoutResult = expandLayoutTemplate(doc, metadataResult.value());
                         if (layoutResult) {
-                            auto outputPath = outputDir_ / layoutResult.value();
-                            fileInfo["output_path"] = outputPath.string();
+                            auto safePathResult =
+                                resolveSafeRestorePath(outputDir_, layoutResult.value());
+                            if (!safePathResult) {
+                                fileInfo["error"] = safePathResult.error().message;
+                            } else {
+                                fileInfo["output_path"] = safePathResult.value().string();
+                            }
                         }
                     }
                 }
@@ -314,7 +370,14 @@ private:
                 continue;
             }
 
-            auto outputPath = outputDir_ / layoutResult.value();
+            auto safePathResult = resolveSafeRestorePath(outputDir_, layoutResult.value());
+            if (!safePathResult) {
+                spdlog::error("Refusing unsafe restore path for {}: {}", doc.fileName,
+                              safePathResult.error().message);
+                failureCount++;
+                continue;
+            }
+            const auto& outputPath = safePathResult.value();
 
             // Check if file already exists
             if (std::filesystem::exists(outputPath) && !overwrite_) {

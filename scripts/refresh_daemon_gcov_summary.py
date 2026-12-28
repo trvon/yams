@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -83,14 +84,29 @@ def normalize_artifact_path(path_text: str, workspace_root: Path) -> str:
     return str(artifact_path.resolve(strict=False))
 
 
+def detect_gcov_cmd(build_dir: Path) -> list[str]:
+    compilers_json = build_dir / "meson-info" / "intro-compilers.json"
+    if compilers_json.exists():
+        try:
+            data = json.loads(compilers_json.read_text(encoding="utf-8"))
+            if data.get("host", {}).get("cpp", {}).get("id") == "clang":
+                llvm_cov = shutil.which("llvm-cov")
+                if llvm_cov:
+                    return [llvm_cov, "gcov", "-b", "-c"]
+        except Exception:
+            pass
+    return ["gcov", "-b", "-c"]
+
+
 def capture_gcov_entries(
     artifacts: list[str], workspace_root: Path, build_dir: Path
 ) -> list[dict]:
+    gcov_cmd = detect_gcov_cmd(build_dir)
     entries = []
     for artifact in artifacts:
         artifact_path = Path(normalize_artifact_path(artifact, workspace_root))
         proc = subprocess.run(
-            ["gcov", "-b", "-c", str(artifact_path)],
+            [*gcov_cmd, str(artifact_path)],
             cwd=build_dir,
             capture_output=True,
             text=True,

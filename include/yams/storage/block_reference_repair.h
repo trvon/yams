@@ -9,6 +9,8 @@
 
 namespace yams::storage {
 
+class IStorageEngine;
+
 /// Same busy timeout as the storage layer's refs.db connections (storage::Database).
 inline constexpr std::chrono::milliseconds kBlockRefsRepairBusyTimeout{15000};
 
@@ -32,6 +34,9 @@ struct BlockRefsRepairOptions {
     std::filesystem::path
         manifestsPath; ///< Optional manifests directory (auto-discovered if empty)
     std::filesystem::path metadataDbPath; ///< Optional yams.db path (auto-discovered if empty)
+    /// Optional live storage engine (when set, enumerates packed + loose objects via
+    /// IStorageEngine::list() / getBlockSizes() instead of walking objectsPath directly).
+    const IStorageEngine* storageEngine{nullptr};
     std::chrono::milliseconds busyTimeout{kBlockRefsRepairBusyTimeout};
     /// Scanned objects per batch. Each batch is one write transaction, and shouldContinue is
     /// checked between batches.

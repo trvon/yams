@@ -700,7 +700,13 @@ jobs:
               catch2_daemon_metrics_status \
               catch2_post_ingest_queue_unit \
               catch2_storage_submodule \
-              catch2_work_coordinator
+              catch2_work_coordinator \
+              catch2_compression_submodule \
+              catch2_mcp_submodule \
+              catch2_search_query_config_unit \
+              config_parse_utils \
+              ed25519_catch2_test \
+              pq_noise_catch2_test
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
             $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" \
               yams_mobile \
@@ -863,7 +869,13 @@ jobs:
               daemon_metrics_status \
               post_ingest_queue_unit \
               storage_submodule \
-              work_coordinator
+              work_coordinator \
+              compression_submodule \
+              mcp_submodule \
+              search_query_config_unit \
+              config_parse_utils \
+              ed25519 \
+              pq_noise
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
             env -u YAMS_DISABLE_VECTORS -u YAMS_SQLITE_VEC_SKIP_INIT -u YAMS_VDB_IN_MEMORY \
               meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \

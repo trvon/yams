@@ -34,6 +34,11 @@
                                         processes; caller must remove it
     YAMS_BENCH_RUN_ROOT=path          - Authorizes a benchmark artifact root outside the system
                                         temporary directory (xplan arm directory)
+    YAMS_BENCH_PACKED_STORAGE=0|1     - Enable [storage] packed_enabled in benchmark config.toml
+    YAMS_BENCH_PACK_MAX_OBJECT_BYTES=N
+                                      - Max inline object bytes for PackedStorageEngine
+    YAMS_BENCH_PACK_SEGMENT_BYTES=N   - Pack segment roll threshold in bytes
+    YAMS_BENCH_CORPUS_PROFILE=MODE    - uniform (default) or mixed_sizes (512B..1MB mix)
 
   Metrics collected:
     - Total pipeline duration (start → all stages complete)
@@ -57,6 +62,8 @@
 #include <yams/app/services/document_ingestion_service.h>
 #include <yams/app/services/services.hpp>
 #include <yams/common/fs_utils.h>
+#include <yams/config/config_helpers.h>
+#include <yams/crypto/hasher.h>
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/components/EmbeddingService.h>
@@ -102,6 +109,9 @@
 #include <vector>
 #include <yams/compat/unistd.h>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <sys/resource.h>
@@ -327,11 +337,11 @@ bool hasSidecars(const fs::path& dataDir) {
 }
 
 bool envFlagEnabled(const char* name) {
-    const char* raw = std::getenv(name);
-    if (raw == nullptr || *raw == '\0') {
+    const auto raw = yams::config::getenv_optional(name);
+    if (!raw || raw->empty()) {
         return false;
     }
-    std::string value(raw);
+    std::string value = *raw;
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return value == "1" || value == "true" || value == "yes" || value == "on";
@@ -339,24 +349,24 @@ bool envFlagEnabled(const char* name) {
 
 bool pathWithin(const fs::path& candidate, const fs::path& root) {
     const auto relative = candidate.lexically_relative(root);
-    return !relative.empty() && relative.native() != "." && *relative.begin() != "..";
+    return !relative.empty() && relative != "." && *relative.begin() != "..";
 }
 
 std::optional<fs::path> externalFixtureRoot() {
-    const char* configured = std::getenv("YAMS_BENCH_FIXTURE_ROOT");
-    if (configured == nullptr || *configured == '\0') {
+    const auto configured = yams::config::getenv_optional("YAMS_BENCH_FIXTURE_ROOT");
+    if (!configured || configured->empty()) {
         return std::nullopt;
     }
 
-    auto candidate = fs::weakly_canonical(fs::absolute(configured));
+    auto candidate = fs::weakly_canonical(fs::absolute(*configured));
     const auto tempRoot = fs::weakly_canonical(fs::temp_directory_path());
     bool isolated = pathWithin(candidate, tempRoot);
 #ifndef _WIN32
     isolated = isolated || pathWithin(candidate, fs::weakly_canonical("/tmp"));
 #endif
-    if (const char* configuredRunRoot = std::getenv("YAMS_BENCH_RUN_ROOT");
-        configuredRunRoot != nullptr && *configuredRunRoot != '\0') {
-        const auto runRoot = fs::weakly_canonical(fs::absolute(configuredRunRoot));
+    if (const auto configuredRunRoot = yams::config::getenv_optional("YAMS_BENCH_RUN_ROOT");
+        configuredRunRoot && !configuredRunRoot->empty()) {
+        const auto runRoot = fs::weakly_canonical(fs::absolute(*configuredRunRoot));
         isolated = isolated || pathWithin(candidate, runRoot);
     }
     const auto name = candidate.filename().string();
@@ -368,8 +378,8 @@ std::optional<fs::path> externalFixtureRoot() {
 }
 
 std::string benchPhase() {
-    const char* configured = std::getenv("YAMS_BENCH_PHASE");
-    const std::string phase = configured != nullptr && *configured != '\0' ? configured : "initial";
+    const auto configured = yams::config::getenv_optional("YAMS_BENCH_PHASE");
+    const std::string phase = (configured && !configured->empty()) ? *configured : "initial";
     if (phase != "initial" && phase != "replay" && phase != "resume") {
         throw std::runtime_error("YAMS_BENCH_PHASE must be initial, replay, or resume");
     }
@@ -377,11 +387,11 @@ std::string benchPhase() {
 }
 
 int benchEnvInt(const char* name, int fallback, int minimum, int maximum) {
-    const char* raw = std::getenv(name);
-    if (raw == nullptr || *raw == '\0') {
+    const auto raw = yams::config::getenv_optional(name);
+    if (!raw || raw->empty()) {
         return fallback;
     }
-    const std::string_view value(raw);
+    const std::string_view value(*raw);
     int parsed = 0;
     const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
     return error == std::errc{} && end == value.data() + value.size() && parsed >= minimum &&
@@ -393,12 +403,12 @@ int benchEnvInt(const char* name, int fallback, int minimum, int maximum) {
 std::uint32_t benchPostIngestCoalesceMs() {
     constexpr std::uint32_t kMaxCoalesceMs = 20;
     const auto defaultValue = yams::daemon::TuningConfig{}.postIngestCoalesceMs;
-    const char* raw = std::getenv("YAMS_BENCH_POST_INGEST_COALESCE_MS");
-    if (!raw || !*raw) {
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_POST_INGEST_COALESCE_MS");
+    if (!raw || raw->empty()) {
         return defaultValue;
     }
     try {
-        const auto parsed = std::stoul(raw);
+        const auto parsed = std::stoul(*raw);
         return parsed <= kMaxCoalesceMs ? static_cast<std::uint32_t>(parsed) : defaultValue;
     } catch (const std::exception&) {
         return defaultValue;
@@ -408,12 +418,12 @@ std::uint32_t benchPostIngestCoalesceMs() {
 std::uint32_t benchPostIngestBatchSize() {
     constexpr std::uint32_t kMaxBatchSize = 4096;
     const auto defaultValue = yams::daemon::TuneAdvisor::postIngestBatchSize();
-    const char* raw = std::getenv("YAMS_BENCH_POST_INGEST_BATCH_SIZE");
-    if (!raw || !*raw) {
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_POST_INGEST_BATCH_SIZE");
+    if (!raw || raw->empty()) {
         return defaultValue;
     }
     try {
-        const auto parsed = std::stoul(raw);
+        const auto parsed = std::stoul(*raw);
         return parsed >= 1 && parsed <= kMaxBatchSize ? static_cast<std::uint32_t>(parsed)
                                                       : defaultValue;
     } catch (const std::exception&) {
@@ -422,12 +432,12 @@ std::uint32_t benchPostIngestBatchSize() {
 }
 
 std::size_t benchPreparedPayloadBytes() {
-    const char* raw = std::getenv("YAMS_BENCH_PREPARED_PAYLOAD_BYTES");
-    if (!raw || !*raw) {
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_PREPARED_PAYLOAD_BYTES");
+    if (!raw || raw->empty()) {
         return 0;
     }
     try {
-        const auto parsed = std::stoull(raw);
+        const auto parsed = std::stoull(*raw);
         return parsed > std::numeric_limits<std::size_t>::max()
                    ? std::numeric_limits<std::size_t>::max()
                    : static_cast<std::size_t>(parsed);
@@ -437,12 +447,12 @@ std::size_t benchPreparedPayloadBytes() {
 }
 
 std::size_t benchPreparedBatchPayloadBytes() {
-    const char* raw = std::getenv("YAMS_BENCH_PREPARED_BATCH_PAYLOAD_BYTES");
-    if (!raw || !*raw) {
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_PREPARED_BATCH_PAYLOAD_BYTES");
+    if (!raw || raw->empty()) {
         return 0;
     }
     try {
-        const auto parsed = std::stoull(raw);
+        const auto parsed = std::stoull(*raw);
         return parsed > std::numeric_limits<std::size_t>::max()
                    ? std::numeric_limits<std::size_t>::max()
                    : static_cast<std::size_t>(parsed);
@@ -454,15 +464,166 @@ std::size_t benchPreparedBatchPayloadBytes() {
 std::chrono::milliseconds benchPipelineTimeout() {
     constexpr std::uint64_t kDefaultMs = 60'000;
     constexpr std::uint64_t kMaxMs = 60ULL * 60ULL * 1000ULL;
-    const char* raw = std::getenv("YAMS_BENCH_PIPELINE_TIMEOUT_MS");
-    if (!raw || !*raw) {
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_PIPELINE_TIMEOUT_MS");
+    if (!raw || raw->empty()) {
         return std::chrono::milliseconds{kDefaultMs};
     }
     try {
-        return std::chrono::milliseconds{std::min<std::uint64_t>(kMaxMs, std::stoull(raw))};
+        return std::chrono::milliseconds{std::min<std::uint64_t>(kMaxMs, std::stoull(*raw))};
     } catch (const std::exception&) {
         return std::chrono::milliseconds{kDefaultMs};
     }
+}
+
+bool benchPackedStorageEnabled() {
+    return envFlagEnabled("YAMS_BENCH_PACKED_STORAGE");
+}
+
+std::size_t benchPackMaxObjectBytes() {
+    constexpr std::size_t kDefault = 256u * 1024u;
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_PACK_MAX_OBJECT_BYTES");
+    if (!raw || raw->empty()) {
+        return kDefault;
+    }
+    try {
+        const auto parsed = std::stoull(*raw);
+        return parsed == 0 ? kDefault
+                           : static_cast<std::size_t>(std::min<unsigned long long>(
+                                 parsed, std::numeric_limits<std::size_t>::max()));
+    } catch (const std::exception&) {
+        return kDefault;
+    }
+}
+
+std::uint64_t benchPackSegmentBytes() {
+    constexpr std::uint64_t kDefault = 64ULL * 1024ULL * 1024ULL;
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_PACK_SEGMENT_BYTES");
+    if (!raw || raw->empty()) {
+        return kDefault;
+    }
+    try {
+        const auto parsed = std::stoull(*raw);
+        return parsed == 0 ? kDefault : static_cast<std::uint64_t>(parsed);
+    } catch (const std::exception&) {
+        return kDefault;
+    }
+}
+
+std::string benchCorpusProfile() {
+    const auto raw = yams::config::getenv_optional("YAMS_BENCH_CORPUS_PROFILE");
+    if (!raw || raw->empty()) {
+        return "uniform";
+    }
+    std::string value = *raw;
+    for (char& c : value) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (value == "mixed_sizes" || value == "mixed") {
+        return "mixed_sizes";
+    }
+    return "uniform";
+}
+
+struct DiskFootprintSnapshot {
+    bool complete{true};
+    std::string error;
+    std::uint64_t storage_logical_bytes{0};
+    std::uint64_t storage_allocated_bytes{0};
+    std::uint64_t storage_file_count{0};
+    std::uint64_t storage_dir_count{0};
+    std::uint64_t pack_file_count{0};
+    std::uint64_t pack_bytes{0};
+    std::uint64_t loose_object_file_count{0};
+    std::uint64_t loose_object_bytes{0};
+    std::uint64_t data_dir_logical_bytes{0};
+    std::uint64_t data_dir_allocated_bytes{0};
+    double space_amplification_ratio{0.0};
+};
+
+DiskFootprintSnapshot captureDiskFootprint(const fs::path& dataDir, std::uint64_t generatedBytes) {
+    DiskFootprintSnapshot snap;
+    std::error_code ec;
+    if (!fs::exists(dataDir, ec)) {
+        return snap;
+    }
+    const fs::path storageDir = dataDir / "storage";
+    const fs::path packsDir = storageDir / "packs";
+    const fs::path objectsDir = storageDir / "objects";
+
+    auto statSizes = [](const fs::path& path, std::uint64_t& logicalOut,
+                        std::uint64_t& allocatedOut) {
+#if !defined(_WIN32)
+        struct stat st{};
+        if (::lstat(path.c_str(), &st) == 0) {
+            logicalOut = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
+            allocatedOut = st.st_blocks > 0 ? static_cast<std::uint64_t>(st.st_blocks) * 512ULL : 0;
+            return;
+        }
+#endif
+        std::error_code sizeEc;
+        const auto sz = fs::file_size(path, sizeEc);
+        logicalOut = sizeEc ? 0 : static_cast<std::uint64_t>(sz);
+        // Round up to 4 KiB cluster on Windows where st_blocks is unavailable.
+        allocatedOut = logicalOut == 0 ? 0 : ((logicalOut + 4095ULL) / 4096ULL) * 4096ULL;
+    };
+
+    auto pathUnder = [](const fs::path& candidate, const fs::path& root) {
+        const fs::path rel = candidate.lexically_relative(root);
+        if (rel.empty() || rel == ".") {
+            return false;
+        }
+        return *rel.begin() != "..";
+    };
+
+    for (auto it = fs::recursive_directory_iterator(
+             dataDir, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const fs::path p = it->path();
+        std::error_code typeEc;
+        if (it->is_symlink(typeEc)) {
+            continue;
+        }
+        const bool isDir = it->is_directory(typeEc);
+        const bool isReg = !isDir && it->is_regular_file(typeEc);
+        const bool inStorage = pathUnder(p, storageDir);
+        if (isDir) {
+            if (inStorage) {
+                ++snap.storage_dir_count;
+            }
+            continue;
+        }
+        if (!isReg) {
+            continue;
+        }
+        std::uint64_t logical = 0;
+        std::uint64_t allocated = 0;
+        statSizes(p, logical, allocated);
+        snap.data_dir_logical_bytes = saturatedAdd(snap.data_dir_logical_bytes, logical);
+        snap.data_dir_allocated_bytes = saturatedAdd(snap.data_dir_allocated_bytes, allocated);
+        if (inStorage) {
+            ++snap.storage_file_count;
+            snap.storage_logical_bytes = saturatedAdd(snap.storage_logical_bytes, logical);
+            snap.storage_allocated_bytes = saturatedAdd(snap.storage_allocated_bytes, allocated);
+            if (pathUnder(p, packsDir) && p.extension() == ".ypk") {
+                ++snap.pack_file_count;
+                snap.pack_bytes = saturatedAdd(snap.pack_bytes, allocated);
+            } else if (pathUnder(p, objectsDir)) {
+                ++snap.loose_object_file_count;
+                snap.loose_object_bytes = saturatedAdd(snap.loose_object_bytes, allocated);
+            }
+        }
+    }
+    if (ec) {
+        snap.complete = false;
+        snap.error = ec.message();
+        spdlog::warn("captureDiskFootprint traversal error under {}: {}", dataDir.string(),
+                     snap.error);
+    }
+    if (generatedBytes > 0) {
+        snap.space_amplification_ratio =
+            static_cast<double>(snap.storage_allocated_bytes) / static_cast<double>(generatedBytes);
+    }
+    return snap;
 }
 
 } // namespace
@@ -561,10 +722,23 @@ public:
                               configPath.string());
                 return false;
             }
+            const bool packedEnabled = benchPackedStorageEnabled();
+            const std::size_t packMaxObj = benchPackMaxObjectBytes();
+            const std::uint64_t packSegBytes =
+                std::max<std::uint64_t>(benchPackSegmentBytes(), packMaxObj);
             configFile << "config_version = 3\n"
                           "[embeddings]\n"
                           "backend = \"simeon\"\n"
-                          "preferred_model = \"simeon-default\"\n";
+                          "preferred_model = \"simeon-default\"\n"
+                          "[storage]\n"
+                          "packed_enabled = "
+                       << (packedEnabled ? "true" : "false")
+                       << "\n"
+                          "pack_max_object_bytes = "
+                       << packMaxObj
+                       << "\n"
+                          "pack_segment_bytes = "
+                       << packSegBytes << "\n";
         }
 
 #ifdef YAMS_TEST_PROVIDER_CONTROLS
@@ -575,11 +749,11 @@ public:
         // Benchmark embedding-mode contract:
         // - YAMS_BENCH_FORCE_MOCK_EMBEDDINGS=1 forces mock model provider
         // - YAMS_DISABLE_VECTORS=1 also implies mock/FTS-only mode
-        const char* forceMockEmbeddings = std::getenv("YAMS_BENCH_FORCE_MOCK_EMBEDDINGS");
-        const bool mockEmbeddingsRequested =
-            forceMockEmbeddings && std::string(forceMockEmbeddings) == "1";
-        const char* disableVectors = std::getenv("YAMS_DISABLE_VECTORS");
-        bool vectorsDisabled = disableVectors && std::string(disableVectors) == "1";
+        const auto forceMockEmbeddings =
+            yams::config::getenv_optional("YAMS_BENCH_FORCE_MOCK_EMBEDDINGS");
+        const bool mockEmbeddingsRequested = forceMockEmbeddings && *forceMockEmbeddings == "1";
+        const auto disableVectors = yams::config::getenv_optional("YAMS_DISABLE_VECTORS");
+        bool vectorsDisabled = disableVectors && *disableVectors == "1";
         vectorsDisabled = vectorsDisabled || mockEmbeddingsRequested;
 
         yams::test::DaemonHarness::Options options;
@@ -596,12 +770,16 @@ public:
         options.configureDaemon = [](yams::daemon::DaemonConfig& config) {
             config.tuning.postIngestCoalesceMs = benchPostIngestCoalesceMs();
             config.embeddingService.maxPreparedPayloadBytes = benchPreparedPayloadBytes();
+            config.packedStorage.enabled = benchPackedStorageEnabled();
+            config.packedStorage.maxObjectBytes = benchPackMaxObjectBytes();
+            config.packedStorage.segmentBytes = std::max<std::uint64_t>(
+                benchPackSegmentBytes(), config.packedStorage.maxObjectBytes);
         };
 
         glinerRequested_ = !envFlagEnabled("YAMS_DISABLE_GLINER_TITLES");
-        if (const char* pluginDir = std::getenv("YAMS_BENCH_GLINT_PLUGIN_DIR");
-            glinerRequested_ && pluginDir && *pluginDir && fs::is_directory(pluginDir)) {
-            options.pluginDir = fs::absolute(pluginDir);
+        if (const auto pluginDir = yams::config::getenv_optional("YAMS_BENCH_GLINT_PLUGIN_DIR");
+            glinerRequested_ && pluginDir && !pluginDir->empty() && fs::is_directory(*pluginDir)) {
+            options.pluginDir = fs::absolute(*pluginDir);
             options.pluginDirStrict = true;
             options.trustedPluginPaths = {*options.pluginDir};
             pluginAutoloadEnabled_ = true;
@@ -612,7 +790,8 @@ public:
             options.autoLoadPlugins = false;
             spdlog::info("Using mock model provider (YAMS_BENCH_FORCE_MOCK_EMBEDDINGS={} "
                          "YAMS_DISABLE_VECTORS={})",
-                         mockEmbeddingsRequested ? 1 : 0, disableVectors ? disableVectors : "0");
+                         mockEmbeddingsRequested ? 1 : 0,
+                         disableVectors ? disableVectors->c_str() : "0");
         } else {
             // Simeon is the benchmark's fixed production-default embedding provider. Optional
             // Glint autoload exercises the independent GLiNER title stage without changing the
@@ -746,14 +925,23 @@ struct CorpusGenerator {
     static constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
     static constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
 
+    struct DocumentRecord {
+        std::string filename;
+        std::string sha256;
+        std::uint64_t sizeBytes{0};
+    };
+
     fs::path corpusDir;
     std::vector<std::string> createdFiles;
+    std::vector<DocumentRecord> documents;
     std::mt19937 rng{kSeed};
     size_t docSize;
+    std::string profile{"uniform"};
     std::uint64_t generatedBytes{0};
     std::uint64_t fingerprintValue{kFnvOffsetBasis};
 
-    CorpusGenerator(const fs::path& dir, size_t size) : corpusDir(dir), docSize(size) {
+    CorpusGenerator(const fs::path& dir, size_t size, std::string corpusProfile = "uniform")
+        : corpusDir(dir), docSize(size), profile(std::move(corpusProfile)) {
         yams::common::ensureDirectories(corpusDir);
     }
 
@@ -770,39 +958,126 @@ struct CorpusGenerator {
         return out.str();
     }
 
+    size_t targetSizeForDocument(int index) {
+        if (profile != "mixed_sizes") {
+            return docSize;
+        }
+        const int bucket = index % 10;
+        if (bucket < 6) {
+            // 60% small objects (512 B .. 4 KiB)
+            std::uniform_int_distribution<size_t> dist(512, 4096);
+            return dist(rng);
+        }
+        if (bucket < 9) {
+            // 30% medium objects (16 KiB .. 64 KiB)
+            std::uniform_int_distribution<size_t> dist(16384, 65536);
+            return dist(rng);
+        }
+        // 10% large objects (256 KiB .. 1 MiB) to exercise chunking + fallback
+        std::uniform_int_distribution<size_t> dist(262144, 1048576);
+        return dist(rng);
+    }
+
     void generateDocuments(int count) {
-        spdlog::info("Generating {} documents of ~{} bytes each", count, docSize);
+        spdlog::info("Generating {} documents (profile={}, base doc_size={})", count, profile,
+                     docSize);
         std::uniform_int_distribution<int> wordDist(0, 999);
+        auto hasher = yams::crypto::createSHA256Hasher();
 
         for (int i = 0; i < count; ++i) {
-            std::ostringstream content;
-            content << "Document " << i << " - Synthetic Test Corpus\n\n";
-
-            // Generate content to approximately match docSize
-            size_t written = content.str().size();
-            while (written < docSize) {
-                content << "word" << wordDist(rng) << " ";
-                written += 10; // Approximate word length
-                if (written % 100 == 0) {
-                    content << "\n";
+            const size_t targetSize = targetSizeForDocument(i);
+            // Generate content to match targetSize accurately
+            std::string document = "Document " + std::to_string(i) + " - Synthetic Test Corpus\n\n";
+            document.reserve(targetSize + 32);
+            size_t lineChars = 0;
+            while (document.size() < targetSize) {
+                const std::string token = "word" + std::to_string(wordDist(rng)) + " ";
+                document.append(token);
+                lineChars += token.size();
+                if (lineChars >= 100) {
+                    document.push_back('\n');
+                    lineChars = 0;
                 }
             }
 
             std::string filename = "doc_" + std::to_string(i) + ".txt";
-            const std::string document = content.str();
-            std::ofstream(corpusDir / filename) << document;
+            std::ofstream(corpusDir / filename, std::ios::binary) << document;
             generatedBytes = saturatedAdd(generatedBytes, document.size());
             hashBytes(filename);
             hashBytes(document);
+            const std::string docSha = hasher->hash(std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(document.data()), document.size()));
+            documents.push_back(DocumentRecord{filename, docSha, document.size()});
             createdFiles.push_back(filename);
 
             if ((i + 1) % 10 == 0 || (i + 1) == count) {
                 spdlog::debug("Generated {}/{} documents", i + 1, count);
             }
         }
-        spdlog::info("Corpus generation complete: {} files", createdFiles.size());
+        spdlog::info("Corpus generation complete: {} files ({} bytes)", createdFiles.size(),
+                     generatedBytes);
     }
 };
+
+struct ContentIntegrityOracleSnapshot {
+    bool complete{false};
+    std::string error;
+    std::uint64_t expected{0};
+    std::uint64_t checked{0};
+    std::uint64_t missing{0};
+    std::uint64_t mismatches{0};
+    std::uint64_t retrieved_bytes{0};
+    int64_t retrieval_ms{0};
+    std::string fingerprint;
+};
+
+ContentIntegrityOracleSnapshot
+captureContentIntegrityOracle(yams::api::IContentStore& contentStore,
+                              const std::vector<CorpusGenerator::DocumentRecord>& docs) {
+    ContentIntegrityOracleSnapshot snap;
+    snap.expected = docs.size();
+    const auto start = std::chrono::steady_clock::now();
+    auto hasher = yams::crypto::createSHA256Hasher();
+    Fnv1a64 fp;
+    fp.addInteger(docs.size());
+
+    for (const auto& doc : docs) {
+        auto retrieved = contentStore.retrieveBytes(doc.sha256);
+        if (!retrieved) {
+            ++snap.missing;
+            if (snap.error.empty()) {
+                snap.error = "missing " + doc.filename + " (" + doc.sha256.substr(0, 12) +
+                             "): " + retrieved.error().message;
+            }
+            continue;
+        }
+        const auto& bytes = retrieved.value();
+        snap.retrieved_bytes = saturatedAdd(snap.retrieved_bytes, bytes.size());
+        const std::string actualSha = hasher->hash(std::span<const std::byte>(bytes));
+        if (bytes.size() != doc.sizeBytes || actualSha != doc.sha256) {
+            ++snap.mismatches;
+            if (snap.error.empty()) {
+                snap.error = "mismatch " + doc.filename +
+                             ": expected_size=" + std::to_string(doc.sizeBytes) +
+                             " actual_size=" + std::to_string(bytes.size()) +
+                             " expected_sha=" + doc.sha256.substr(0, 12) +
+                             " actual_sha=" + actualSha.substr(0, 12);
+            }
+            continue;
+        }
+        ++snap.checked;
+        fp.addBytes(doc.filename);
+        fp.addBytes(doc.sha256);
+        fp.addInteger(doc.sizeBytes);
+    }
+
+    snap.retrieval_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+    snap.fingerprint = fp.fingerprint();
+    snap.complete = (snap.missing == 0 && snap.mismatches == 0 && snap.checked == snap.expected);
+    return snap;
+}
 
 struct VectorOracleSnapshot {
     bool complete{false};
@@ -1219,7 +1494,11 @@ struct BenchmarkResult {
     int doc_size = 0;
     int poll_interval_ms = 0;
     std::uint32_t corpus_seed = CorpusGenerator::kSeed;
+    std::string corpus_profile = "uniform";
     std::string corpus_fingerprint;
+    bool storage_packed_enabled = false;
+    std::size_t storage_pack_max_object_bytes = 256u * 1024u;
+    std::uint64_t storage_pack_segment_bytes = 64ULL * 1024ULL * 1024ULL;
     std::string ingest_mode = "single_file_serial";
     std::size_t ingest_concurrency = 1;
     std::string fixture_phase = "initial";
@@ -1287,6 +1566,8 @@ struct BenchmarkResult {
     std::uint64_t stored_documents = 0;
     bool stored_document_count_readable = false;
     std::string stored_document_count_error;
+    ContentIntegrityOracleSnapshot content_oracle;
+    DiskFootprintSnapshot disk_footprint;
     VectorOracleSnapshot vector_oracle;
     bool vector_rebuild_ok = false;
     std::string vector_rebuild_error;
@@ -1299,6 +1580,7 @@ struct BenchmarkResult {
     bool startup_oracle_complete = false;
     std::uint64_t startup_stored_documents = 0;
     bool startup_stored_document_count_readable = false;
+    ContentIntegrityOracleSnapshot startup_content_oracle;
     bool startup_vector_reusable = false;
     VectorOracleSnapshot startup_vector_oracle;
     yams::daemon::VectorIndexTelemetry startup_vector_index_telemetry;
@@ -1362,7 +1644,11 @@ struct BenchmarkResult {
                             {"doc_size", doc_size},
                             {"poll_interval_ms", poll_interval_ms},
                             {"corpus_seed", corpus_seed},
+                            {"corpus_profile", corpus_profile},
                             {"corpus_fingerprint", corpus_fingerprint},
+                            {"storage_packed_enabled", storage_packed_enabled},
+                            {"storage_pack_max_object_bytes", storage_pack_max_object_bytes},
+                            {"storage_pack_segment_bytes", storage_pack_segment_bytes},
                             {"ingest_mode", ingest_mode},
                             {"ingest_concurrency", ingest_concurrency},
                             {"fixture_phase", fixture_phase},
@@ -1415,6 +1701,15 @@ struct BenchmarkResult {
             {"stored_documents", stored_documents},
             {"stored_document_count_readable", stored_document_count_readable},
             {"stored_document_count_error", stored_document_count_error},
+            {"content_integrity_complete", content_oracle.complete},
+            {"content_integrity_error", content_oracle.error},
+            {"content_integrity_expected", content_oracle.expected},
+            {"content_integrity_checked", content_oracle.checked},
+            {"content_integrity_missing", content_oracle.missing},
+            {"content_integrity_mismatches", content_oracle.mismatches},
+            {"content_integrity_retrieved_bytes", content_oracle.retrieved_bytes},
+            {"content_retrieval_ms", content_oracle.retrieval_ms},
+            {"content_integrity_fingerprint", content_oracle.fingerprint},
             {"stored_vectors", vector_oracle.storedVectors},
             {"fetched_vectors", vector_oracle.fetchedVectors},
             {"embedded_documents", vector_oracle.embeddedDocuments},
@@ -1430,11 +1725,32 @@ struct BenchmarkResult {
             {"embedding_fingerprint", vector_oracle.fingerprint},
             {"search_result_fingerprint", search_result_fingerprint},
             {"search_score_fingerprint", search_score_fingerprint}};
+        j["disk_footprint"] = {
+            {"complete", disk_footprint.complete},
+            {"error", disk_footprint.error},
+            {"storage_logical_bytes", disk_footprint.storage_logical_bytes},
+            {"storage_allocated_bytes", disk_footprint.storage_allocated_bytes},
+            {"storage_file_count", disk_footprint.storage_file_count},
+            {"storage_dir_count", disk_footprint.storage_dir_count},
+            {"pack_file_count", disk_footprint.pack_file_count},
+            {"pack_bytes", disk_footprint.pack_bytes},
+            {"loose_object_file_count", disk_footprint.loose_object_file_count},
+            {"loose_object_bytes", disk_footprint.loose_object_bytes},
+            {"data_dir_logical_bytes", disk_footprint.data_dir_logical_bytes},
+            {"data_dir_allocated_bytes", disk_footprint.data_dir_allocated_bytes},
+            {"space_amplification_ratio", disk_footprint.space_amplification_ratio}};
         j["restart_oracle"] = {
             {"required", startup_oracle_required},
             {"complete", startup_oracle_complete},
             {"stored_documents", startup_stored_documents},
             {"stored_document_count_readable", startup_stored_document_count_readable},
+            {"content_integrity_complete", startup_content_oracle.complete},
+            {"content_integrity_error", startup_content_oracle.error},
+            {"content_integrity_checked", startup_content_oracle.checked},
+            {"content_integrity_missing", startup_content_oracle.missing},
+            {"content_integrity_mismatches", startup_content_oracle.mismatches},
+            {"content_retrieval_ms", startup_content_oracle.retrieval_ms},
+            {"content_integrity_fingerprint", startup_content_oracle.fingerprint},
             {"vector_reusable", startup_vector_reusable},
             {"stored_vectors", startup_vector_oracle.storedVectors},
             {"embedded_documents", startup_vector_oracle.embeddedDocuments},
@@ -1851,8 +2167,8 @@ QueueSnapshot captureQueueSnapshot() {
 std::vector<SearchImpactProbe>
 runSearchImpactProbes(const std::shared_ptr<yams::daemon::DaemonClient>& client,
                       bool vectorsDisabled, bool kgEnabled, bool pipelineComplete) {
-    if (const char* searchProbes = std::getenv("YAMS_BENCH_SEARCH_PROBES");
-        searchProbes != nullptr && std::string(searchProbes) == "0") {
+    if (const auto searchProbes = yams::config::getenv_optional("YAMS_BENCH_SEARCH_PROBES");
+        searchProbes && *searchProbes == "0") {
         return {};
     }
 
@@ -1985,6 +2301,11 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
     result.peak_rss_before_bytes = peakRssBytes();
     result.corpus_size = corpusSize;
     result.doc_size = docSize;
+    result.corpus_profile = benchCorpusProfile();
+    result.storage_packed_enabled = benchPackedStorageEnabled();
+    result.storage_pack_max_object_bytes = benchPackMaxObjectBytes();
+    result.storage_pack_segment_bytes =
+        std::max<std::uint64_t>(benchPackSegmentBytes(), result.storage_pack_max_object_bytes);
     result.poll_interval_ms = pollIntervalMs;
     result.ingest_mode = std::move(ingestMode);
     result.ingest_concurrency = std::max<std::size_t>(1, ingestConcurrency);
@@ -1994,20 +2315,23 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
     result.prepared_batch_payload_bytes = benchPreparedBatchPayloadBytes();
     result.pipeline_timeout_ms = static_cast<std::uint64_t>(benchPipelineTimeout().count());
     result.timestamp = nowIso8601();
-    const char* forceMockEmbeddings = std::getenv("YAMS_BENCH_FORCE_MOCK_EMBEDDINGS");
-    const bool mockEmbeddingsRequested =
-        forceMockEmbeddings != nullptr && std::string(forceMockEmbeddings) == "1";
-    const char* disableVectors = std::getenv("YAMS_DISABLE_VECTORS");
-    const bool vectorsDisabled = mockEmbeddingsRequested ||
-                                 (disableVectors != nullptr && std::string(disableVectors) == "1");
+    const auto forceMockEmbeddings =
+        yams::config::getenv_optional("YAMS_BENCH_FORCE_MOCK_EMBEDDINGS");
+    const bool mockEmbeddingsRequested = forceMockEmbeddings && *forceMockEmbeddings == "1";
+    const auto disableVectors = yams::config::getenv_optional("YAMS_DISABLE_VECTORS");
+    const bool vectorsDisabled =
+        mockEmbeddingsRequested || (disableVectors && *disableVectors == "1");
     if (vectorsDisabled) {
         result.embedding_backend = "mock";
     }
     result.kg_enabled = !envFlagEnabled("YAMS_BENCH_DISABLE_KG");
 
     spdlog::info("=== Ingestion E2E Benchmark ===");
-    spdlog::info("Corpus size: {}", corpusSize);
+    spdlog::info("Corpus size: {} (profile={})", corpusSize, result.corpus_profile);
     spdlog::info("Doc size: {} bytes", docSize);
+    spdlog::info("Storage backend: {} (max_obj={}, segment={})",
+                 result.storage_packed_enabled ? "packed" : "loose",
+                 result.storage_pack_max_object_bytes, result.storage_pack_segment_bytes);
     spdlog::info("Poll interval: {} ms", pollIntervalMs);
     spdlog::info("Ingest mode: {} (concurrency={})", result.ingest_mode, result.ingest_concurrency);
     spdlog::info("Fixture phase: {}", result.fixture_phase);
@@ -2029,8 +2353,8 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
     result.gliner_requested = harness.glinerRequested();
     result.plugin_autoload_enabled = harness.pluginAutoloadEnabled();
     result.simeon_recipe = !vectorsDisabled ? yams::vector::simeonRecipeLabel() : "";
-    if (const char* modelPath = std::getenv("YAMS_GLINT_MODEL_PATH"); modelPath != nullptr) {
-        result.gliner_model_path = modelPath;
+    if (const auto modelPath = yams::config::getenv_optional("YAMS_GLINT_MODEL_PATH"); modelPath) {
+        result.gliner_model_path = *modelPath;
     }
     result.wal_bytes_before = sidecarBytes(harness.dataDir(), "-wal");
 
@@ -2054,7 +2378,7 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
     // Phase 2: Generate corpus
     spdlog::info("Phase 2: Generating test corpus...");
     fs::path corpusDir = harness.root() / "corpus";
-    CorpusGenerator corpus(corpusDir, docSize);
+    CorpusGenerator corpus(corpusDir, docSize, result.corpus_profile);
     corpus.generateDocuments(corpusSize);
     result.corpus_fingerprint = corpus.fingerprint();
     result.generated_bytes = corpus.generatedBytes;
@@ -2124,9 +2448,17 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
                 }
             }
 
+            if (auto contentStore = serviceManager->getContentStore()) {
+                result.startup_content_oracle =
+                    captureContentIntegrityOracle(*contentStore, corpus.documents);
+            } else {
+                result.startup_content_oracle.error = "content store unavailable";
+            }
+
             const bool startupStorageComplete =
                 result.startup_stored_document_count_readable &&
-                result.startup_stored_documents == static_cast<std::uint64_t>(corpusSize);
+                result.startup_stored_documents == static_cast<std::uint64_t>(corpusSize) &&
+                result.startup_content_oracle.complete;
             const bool startupVectorComplete =
                 vectorsDisabled ||
                 (result.startup_vector_reusable && result.startup_vector_oracle.complete &&
@@ -2547,6 +2879,18 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
                 result.stored_document_count_error = countResult.error().message;
             }
         }
+        if (auto contentStore = serviceManager->getContentStore()) {
+            result.content_oracle = captureContentIntegrityOracle(*contentStore, corpus.documents);
+            if (!result.content_oracle.complete) {
+                spdlog::error("Content integrity oracle failed: checked={}/{} missing={} "
+                              "mismatches={} error={}",
+                              result.content_oracle.checked, result.content_oracle.expected,
+                              result.content_oracle.missing, result.content_oracle.mismatches,
+                              result.content_oracle.error);
+            }
+        } else {
+            result.content_oracle.error = "content store unavailable";
+        }
 
         if (!vectorsDisabled) {
             const auto vectorFinalizeStart = std::chrono::steady_clock::now();
@@ -2598,8 +2942,9 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
     }
 
     const auto expectedStoredDocuments = static_cast<std::uint64_t>(corpusSize);
-    const bool documentOracleComplete =
-        result.stored_document_count_readable && result.stored_documents == expectedStoredDocuments;
+    const bool documentOracleComplete = result.stored_document_count_readable &&
+                                        result.stored_documents == expectedStoredDocuments &&
+                                        result.content_oracle.complete;
     const bool vectorOracleComplete =
         vectorsDisabled || (result.vector_rebuild_ok && result.vector_oracle.complete &&
                             result.vector_oracle.embeddedDocuments == expectedStoredDocuments);
@@ -2608,6 +2953,7 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
                                vectorOracleComplete && glinerOracleComplete && searchOracleComplete;
     if (result.startup_oracle_required) {
         const bool replayFingerprintsStable =
+            result.startup_content_oracle.fingerprint == result.content_oracle.fingerprint &&
             result.startup_vector_oracle.fingerprint == result.vector_oracle.fingerprint &&
             result.startup_vector_oracle.searchFingerprint ==
                 result.vector_oracle.searchFingerprint &&
@@ -2656,6 +3002,7 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
                                   : 0;
 
     stopHarness(true);
+    result.disk_footprint = captureDiskFootprint(harness.dataDir(), result.generated_bytes);
 
     result.peak_rss_after_bytes = peakRssBytes();
     const auto cpuEnd = std::clock();
@@ -2689,8 +3036,8 @@ BenchmarkResult runBenchmark(int corpusSize, int docSize, int pollIntervalMs,
 int main(int /*argc*/, char* /*argv*/[]) noexcept {
     try {
         // Set log level
-        const char* logLevel = std::getenv("YAMS_LOG_LEVEL");
-        if (logLevel != nullptr && std::string(logLevel) == "debug") {
+        const auto logLevel = yams::config::getenv_optional("YAMS_LOG_LEVEL");
+        if (logLevel && *logLevel == "debug") {
             spdlog::set_level(spdlog::level::debug);
         } else {
             spdlog::set_level(spdlog::level::info);
@@ -2702,23 +3049,23 @@ int main(int /*argc*/, char* /*argv*/[]) noexcept {
         const int pollInterval = benchEnvInt("YAMS_BENCH_POLL_INTERVAL_MS", 100, 1, 60000);
 
         std::string ingestMode = "single_file_serial";
-        if (const char* env = std::getenv("YAMS_BENCH_INGEST_MODE")) {
-            ingestMode = env;
+        if (const auto env = yams::config::getenv_optional("YAMS_BENCH_INGEST_MODE"); env) {
+            ingestMode = *env;
         }
 
         const auto ingestConcurrency =
             static_cast<std::size_t>(benchEnvInt("YAMS_BENCH_INGEST_CONCURRENCY", 4, 1, 1024));
 
-        const char* outputPath = std::getenv("YAMS_BENCH_OUTPUT");
+        const auto outputPath = yams::config::getenv_optional("YAMS_BENCH_OUTPUT");
 
         BenchmarkResult result =
             runBenchmark(corpusSize, docSize, pollInterval, ingestMode, ingestConcurrency);
         const std::string jsonStr = result.toJson().dump(2);
 
-        if (outputPath != nullptr) {
-            std::ofstream outFile(outputPath);
+        if (outputPath && !outputPath->empty()) {
+            std::ofstream outFile(*outputPath);
             outFile << jsonStr << '\n';
-            spdlog::info("Results written to: {}", outputPath);
+            spdlog::info("Results written to: {}", *outputPath);
         } else {
             std::cout << jsonStr << '\n';
         }

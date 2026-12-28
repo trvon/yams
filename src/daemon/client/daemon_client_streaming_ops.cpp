@@ -901,7 +901,7 @@ boost::asio::awaitable<Result<void>> streamGetToSink(DaemonClient& client, const
 
 boost::asio::awaitable<Result<void>> DaemonClient::getToStdout(const GetInitRequest& req) {
     co_return co_await streamGetToSink(
-        *this, config_, req, [](const std::string& data) -> Result<void> {
+        *this, clientConfig(), req, [](const std::string& data) -> Result<void> {
             std::cout.write(data.data(), static_cast<std::streamsize>(data.size()));
             return Result<void>();
         });
@@ -932,7 +932,7 @@ DaemonClient::getToFile(const GetInitRequest& req, const std::filesystem::path& 
         co_return dl.error();
     if (!out)
         co_return Error{ErrorCode::WriteError, "Failed closing output file"};
-    if (config_.singleUseConnections)
+    if (clientConfig().singleUseConnections)
         disconnect();
     co_return Result<void>();
 }

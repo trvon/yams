@@ -49,6 +49,21 @@ compression_pareto_bench = executable('compression_pareto_bench',
 )
 alias_target('bench_compression_pareto', compression_pareto_bench)
 
+packed_storage_scaling_bench = executable('packed_storage_scaling_bench',
+  files('packed_storage_scaling_bench.cpp'),
+  include_directories: incs,
+  dependencies: tune_advisor_testing_link + [
+    dependency('yams_storage_engine'),
+    dependency('yams_compression'),
+    dependency('yams_crypto'),
+    dependency('yams_core'),
+    dependency('spdlog'),
+  ] + yams_tracy_deps,
+  cpp_args: ['-DYAMS_TESTING=1'] + yams_tracy_args,
+  install: false,
+)
+alias_target('bench_packed_storage_scaling', packed_storage_scaling_bench)
+
 topology_build_bench = executable('topology_build_bench', files('topology_build_bench.cpp'),
   include_directories: incs,
   dependencies: tune_advisor_testing_link + [

@@ -22,6 +22,7 @@
 #include <vector>
 
 // pi-lens-ignore: fatal error
+#include <yams/core/fsm_helpers.h>
 #include <yams/core/thread_name.h>
 #include <yams/core/types.h>
 #include <yams/memory_sync/lifecycle_drain.h>
@@ -313,6 +314,7 @@ public:
         callbackGeneration_.fetch_add(1, std::memory_order_acq_rel);
         stop_.store(false, std::memory_order_release);
         if (auto lease = refreshSessionLease(); !lease) {
+            stop_.store(true, std::memory_order_release);
             return lease.error();
         }
         namespaceCleaned_.store(false, std::memory_order_release);
@@ -324,6 +326,7 @@ public:
             });
         } catch (const std::exception& e) {
             workerRunning_.store(false, std::memory_order_release);
+            stop_.store(true, std::memory_order_release);
             return Error{ErrorCode::InternalError, e.what()};
         }
         return {};
@@ -334,7 +337,10 @@ public:
         stop_.store(true, std::memory_order_release);
         callbackGeneration_.fetch_add(1, std::memory_order_acq_rel);
         backend_->requestCancel();
-        sleepCv_.notify_all();
+        {
+            std::lock_guard<std::mutex> sleepLock(sleepMutex_);
+            sleepCv_.notify_all();
+        }
         if (activeCallbackSnapshot() != nullptr ||
             std::hash<std::thread::id>{}(std::this_thread::get_id()) ==
                 workerIdHash_.load(std::memory_order_acquire)) {
@@ -404,8 +410,8 @@ public:
     [[nodiscard]] bool directP2pReady(std::string_view nodeId, std::string_view corpusId,
                                       std::uint64_t corpusEpoch) const noexcept {
         return writerAuthenticationReady() && !config_.controlScope.empty() &&
-               fullRecoveryCompleted_.load(std::memory_order_acquire) &&
-               !legacyUnauthenticatedHistory_.load(std::memory_order_acquire) &&
+               recoveryTrust_.load(std::memory_order_acquire) ==
+                   RecoveryTrustState::VerifiedReady &&
                config_.nodeId == nodeId && config_.corpusId == corpusId &&
                config_.corpusEpoch == corpusEpoch;
     }
@@ -931,8 +937,8 @@ public:
             const auto generation = loop_.durableQuarantineGeneration();
             result = loop_.sync();
             if (loop_.legacyUnauthenticatedHistoryObserved()) {
-                legacyUnauthenticatedHistory_.store(true, std::memory_order_release);
-                fullRecoveryCompleted_.store(false, std::memory_order_release);
+                recoveryTrust_.store(RecoveryTrustState::LegacyUnauthenticated,
+                                     std::memory_order_release);
             }
             quarantineChanged = generation != loop_.durableQuarantineGeneration();
             if ((result && !reusedUnchangedScan()) || quarantineChanged) {
@@ -953,9 +959,11 @@ public:
             const auto generation = loop_.durableQuarantineGeneration();
             result = loop_.syncFully();
             const bool legacyHistory = loop_.legacyUnauthenticatedHistoryObserved();
-            legacyUnauthenticatedHistory_.store(legacyHistory, std::memory_order_release);
-            fullRecoveryCompleted_.store(result.has_value() && !legacyHistory,
-                                         std::memory_order_release);
+            recoveryTrust_.store(legacyHistory
+                                     ? RecoveryTrustState::LegacyUnauthenticated
+                                     : (result.has_value() ? RecoveryTrustState::VerifiedReady
+                                                           : RecoveryTrustState::Unrecovered),
+                                 std::memory_order_release);
             quarantineChanged = generation != loop_.durableQuarantineGeneration();
             if (result || quarantineChanged) {
                 refreshCommittedState();
@@ -1284,10 +1292,11 @@ private:
                 }
                 completedSweep = snapshot && !loop_.sweepInProgress();
                 if (loop_.legacyUnauthenticatedHistoryObserved()) {
-                    legacyUnauthenticatedHistory_.store(true, std::memory_order_release);
-                    fullRecoveryCompleted_.store(false, std::memory_order_release);
+                    recoveryTrust_.store(RecoveryTrustState::LegacyUnauthenticated,
+                                         std::memory_order_release);
                 } else if (completedSweep) {
-                    fullRecoveryCompleted_.store(true, std::memory_order_release);
+                    (void)recoveryTrust_.transition(RecoveryTrustState::Unrecovered,
+                                                    RecoveryTrustState::VerifiedReady);
                 }
                 quarantineChanged = generation != loop_.durableQuarantineGeneration();
                 if ((completedSweep && !reusedUnchangedScan()) || quarantineChanged) {
@@ -1402,8 +1411,12 @@ private:
     SyncFailureReporter syncFailures_;
     std::atomic<std::int64_t> lastSuccessfulSyncSteadyMs_{0};
     std::atomic<bool> namespaceCleaned_{false};
-    std::atomic<bool> fullRecoveryCompleted_{false};
-    std::atomic<bool> legacyUnauthenticatedHistory_{false};
+    enum class RecoveryTrustState : std::uint8_t {
+        Unrecovered,
+        VerifiedReady,
+        LegacyUnauthenticated
+    };
+    yams::core::AtomicFsm<RecoveryTrustState> recoveryTrust_{RecoveryTrustState::Unrecovered};
     mutable std::mutex snapshotMutex_;
     std::shared_ptr<const MemorySyncLoop::CommittedState> committed_;
 };

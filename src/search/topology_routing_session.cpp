@@ -1993,50 +1993,33 @@ TopologyRoutingSnapshotCache::TopologyRoutingSnapshotCache(
     TopologyRoutingSharedSnapshotLoader loader)
     : loader_(std::move(loader)) {}
 
-Result<TopologyRoutingSnapshotLookup>
-TopologyRoutingSnapshotCache::refresh(bool requireDenseAnnIndex, std::size_t bqPrefixDimension,
-                                      yams::vector::BinaryRotation bqRotation) {
-    const std::uint64_t bqRotationSeed = bqRotation == yams::vector::BinaryRotation::None
-                                             ? 0
-                                             : yams::vector::kDefaultBinaryRotationSeed;
-    YAMS_ZONE_SCOPED_N("search::topology::snapshotCacheRefresh");
-    std::lock_guard lock(mutex_);
-    if (!loader_) {
-        return Error{ErrorCode::InvalidState, "topology snapshot cache requires a loader"};
-    }
+namespace {
 
-    auto loaded = loader_();
-    if (!loaded) {
-        return loaded.error();
+void upgradeCachedRoutingSnapshot(std::shared_ptr<const TopologyRoutingSnapshot>& cached,
+                                  bool requireDenseAnnIndex, std::size_t bqPrefixDimension,
+                                  yams::vector::BinaryRotation bqRotation,
+                                  std::uint64_t bqRotationSeed) {
+    const bool needsDenseAnn = requireDenseAnnIndex && !cached->denseAnnBuildAttempted;
+    if (!needsDenseAnn && cached->bqPrefixDimension == bqPrefixDimension &&
+        cached->bqRotation == bqRotation && cached->bqRotationSeed == bqRotationSeed) {
+        return;
     }
-    if (!loaded.value()) {
-        cached_.reset();
-        return TopologyRoutingSnapshotLookup{};
-    }
+    auto upgraded = std::make_shared<TopologyRoutingSnapshot>(*cached);
+    upgraded->denseAnnBuildAttempted = cached->denseAnnBuildAttempted || needsDenseAnn;
+    upgraded->bqPrefixDimension = bqPrefixDimension;
+    upgraded->bqRotation = bqRotation;
+    upgraded->bqRotationSeed = bqRotationSeed;
+    upgraded->sparseRouteIndex = yams::topology::SparseGuidedClusterRouter::buildRouteIndex(
+        *upgraded->artifacts, upgraded->denseAnnBuildAttempted, true, bqPrefixDimension,
+        bqRotation);
+    cached = std::move(upgraded);
+}
 
-    std::shared_ptr<const yams::topology::TopologyArtifactBatch> artifacts =
-        std::move(loaded.value());
-    if (cached_ && cached_->artifacts == artifacts) {
-        const bool needsDenseAnn = requireDenseAnnIndex && !cached_->denseAnnBuildAttempted;
-        if (needsDenseAnn || cached_->bqPrefixDimension != bqPrefixDimension ||
-            cached_->bqRotation != bqRotation || cached_->bqRotationSeed != bqRotationSeed) {
-            auto upgraded = std::make_shared<TopologyRoutingSnapshot>(*cached_);
-            upgraded->denseAnnBuildAttempted = cached_->denseAnnBuildAttempted || needsDenseAnn;
-            upgraded->bqPrefixDimension = bqPrefixDimension;
-            upgraded->bqRotation = bqRotation;
-            upgraded->bqRotationSeed = bqRotationSeed;
-            upgraded->sparseRouteIndex = yams::topology::SparseGuidedClusterRouter::buildRouteIndex(
-                *upgraded->artifacts, upgraded->denseAnnBuildAttempted, true, bqPrefixDimension,
-                bqRotation);
-            cached_ = std::move(upgraded);
-        }
-        return TopologyRoutingSnapshotLookup{.snapshot = cached_, .cacheHit = true};
-    }
-
-    if (auto invalid = validateTopologyArtifactBatchForRouting(*artifacts); invalid.has_value()) {
-        return Error{ErrorCode::InvalidData, std::string{"invalid_artifact:"} + *invalid};
-    }
-
+Result<std::shared_ptr<const TopologyRoutingSnapshot>>
+buildTopologyRoutingSnapshot(std::shared_ptr<const yams::topology::TopologyArtifactBatch> artifacts,
+                             bool requireDenseAnnIndex, std::size_t bqPrefixDimension,
+                             yams::vector::BinaryRotation bqRotation,
+                             std::uint64_t bqRotationSeed) {
     auto snapshot = std::make_shared<TopologyRoutingSnapshot>();
     snapshot->artifacts = std::move(artifacts);
     snapshot->constructionFingerprint =
@@ -2068,7 +2051,50 @@ TopologyRoutingSnapshotCache::refresh(bool requireDenseAnnIndex, std::size_t bqP
                      std::string{"invalid_artifact:"} + protectedRelationCover.error().message};
     }
     snapshot->protectedRelationCover = std::move(protectedRelationCover.value());
-    cached_ = std::move(snapshot);
+    return std::shared_ptr<const TopologyRoutingSnapshot>(std::move(snapshot));
+}
+
+} // namespace
+
+Result<TopologyRoutingSnapshotLookup>
+TopologyRoutingSnapshotCache::refresh(bool requireDenseAnnIndex, std::size_t bqPrefixDimension,
+                                      yams::vector::BinaryRotation bqRotation) {
+    const std::uint64_t bqRotationSeed = bqRotation == yams::vector::BinaryRotation::None
+                                             ? 0
+                                             : yams::vector::kDefaultBinaryRotationSeed;
+    YAMS_ZONE_SCOPED_N("search::topology::snapshotCacheRefresh");
+    std::lock_guard lock(mutex_);
+    if (!loader_) {
+        return Error{ErrorCode::InvalidState, "topology snapshot cache requires a loader"};
+    }
+
+    auto loaded = loader_();
+    if (!loaded) {
+        return loaded.error();
+    }
+    if (!loaded.value()) {
+        cached_.reset();
+        return TopologyRoutingSnapshotLookup{};
+    }
+
+    std::shared_ptr<const yams::topology::TopologyArtifactBatch> artifacts =
+        std::move(loaded.value());
+    if (cached_ && cached_->artifacts == artifacts) {
+        upgradeCachedRoutingSnapshot(cached_, requireDenseAnnIndex, bqPrefixDimension, bqRotation,
+                                     bqRotationSeed);
+        return TopologyRoutingSnapshotLookup{.snapshot = cached_, .cacheHit = true};
+    }
+
+    if (auto invalid = validateTopologyArtifactBatchForRouting(*artifacts); invalid.has_value()) {
+        return Error{ErrorCode::InvalidData, std::string{"invalid_artifact:"} + *invalid};
+    }
+
+    auto built = buildTopologyRoutingSnapshot(std::move(artifacts), requireDenseAnnIndex,
+                                              bqPrefixDimension, bqRotation, bqRotationSeed);
+    if (!built) {
+        return built.error();
+    }
+    cached_ = std::move(built.value());
     return TopologyRoutingSnapshotLookup{.snapshot = cached_, .cacheHit = false};
 }
 
@@ -2084,19 +2110,8 @@ TopologyRoutingSnapshotCache::get(std::uint64_t expectedEpoch, bool requireDense
     // of each constructing the route index.
     std::lock_guard lock(mutex_);
     if (cached_ && (expectedEpoch == 0 || cached_->artifacts->topologyEpoch == expectedEpoch)) {
-        const bool needsDenseAnn = requireDenseAnnIndex && !cached_->denseAnnBuildAttempted;
-        if (needsDenseAnn || cached_->bqPrefixDimension != bqPrefixDimension ||
-            cached_->bqRotation != bqRotation || cached_->bqRotationSeed != bqRotationSeed) {
-            auto upgraded = std::make_shared<TopologyRoutingSnapshot>(*cached_);
-            upgraded->denseAnnBuildAttempted = cached_->denseAnnBuildAttempted || needsDenseAnn;
-            upgraded->bqPrefixDimension = bqPrefixDimension;
-            upgraded->bqRotation = bqRotation;
-            upgraded->bqRotationSeed = bqRotationSeed;
-            upgraded->sparseRouteIndex = yams::topology::SparseGuidedClusterRouter::buildRouteIndex(
-                *upgraded->artifacts, upgraded->denseAnnBuildAttempted, true, bqPrefixDimension,
-                bqRotation);
-            cached_ = std::move(upgraded);
-        }
+        upgradeCachedRoutingSnapshot(cached_, requireDenseAnnIndex, bqPrefixDimension, bqRotation,
+                                     bqRotationSeed);
         return TopologyRoutingSnapshotLookup{.snapshot = cached_, .cacheHit = true};
     }
     if (!loader_) {
@@ -2123,38 +2138,12 @@ TopologyRoutingSnapshotCache::get(std::uint64_t expectedEpoch, bool requireDense
                          ",actual=" + std::to_string(artifacts->topologyEpoch)};
     }
 
-    auto snapshot = std::make_shared<TopologyRoutingSnapshot>();
-    snapshot->artifacts = std::move(artifacts);
-    snapshot->constructionFingerprint =
-        topologyRoutingConstructionFingerprint(*snapshot->artifacts);
-    snapshot->representationFingerprint =
-        topologyRoutingRepresentationFingerprint(*snapshot->artifacts);
-    snapshot->roadFingerprint = topologyRoadFingerprint(*snapshot->artifacts);
-    snapshot->roadAdjacency = buildTopologyRoadAdjacency(*snapshot->artifacts);
-    snapshot->orderedMemberHashes = buildTopologyOrderedMemberHashes(*snapshot->artifacts);
-    snapshot->sparseRouteIndex = yams::topology::SparseGuidedClusterRouter::buildRouteIndex(
-        *snapshot->artifacts, requireDenseAnnIndex, true, bqPrefixDimension, bqRotation);
-    snapshot->denseAnnBuildAttempted = requireDenseAnnIndex;
-    snapshot->bqPrefixDimension = bqPrefixDimension;
-    snapshot->bqRotation = bqRotation;
-    snapshot->bqRotationSeed = bqRotationSeed;
-    snapshot->clustersById.reserve(snapshot->artifacts->clusters.size());
-    for (std::size_t index = 0; index < snapshot->artifacts->clusters.size(); ++index) {
-        snapshot->clustersById.emplace(snapshot->artifacts->clusters[index].clusterId, index);
+    auto built = buildTopologyRoutingSnapshot(std::move(artifacts), requireDenseAnnIndex,
+                                              bqPrefixDimension, bqRotation, bqRotationSeed);
+    if (!built) {
+        return built.error();
     }
-    snapshot->membershipsByDocumentHash.reserve(snapshot->artifacts->memberships.size());
-    for (std::size_t index = 0; index < snapshot->artifacts->memberships.size(); ++index) {
-        snapshot->membershipsByDocumentHash.emplace(
-            snapshot->artifacts->memberships[index].documentHash, index);
-    }
-    auto protectedRelationCover =
-        yams::topology::buildProtectedRelationCoverIndex(*snapshot->artifacts);
-    if (!protectedRelationCover) {
-        return Error{ErrorCode::InvalidData,
-                     std::string{"invalid_artifact:"} + protectedRelationCover.error().message};
-    }
-    snapshot->protectedRelationCover = std::move(protectedRelationCover.value());
-    cached_ = std::move(snapshot);
+    cached_ = std::move(built.value());
     return TopologyRoutingSnapshotLookup{.snapshot = cached_, .cacheHit = false};
 }
 

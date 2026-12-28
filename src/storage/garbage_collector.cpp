@@ -55,7 +55,7 @@ void recordCollectionStatistics(ReferenceCounter& refCounter, const GCOptions& o
 // Implementation details
 struct GarbageCollector::Impl {
     ReferenceCounter& refCounter;
-    StorageEngine& storageEngine;
+    IStorageEngine& storageEngine;
 
     // Scheduling state
     std::thread schedulerThread;
@@ -68,7 +68,7 @@ struct GarbageCollector::Impl {
     mutable std::mutex statsMutex;
     GCStats lastStats;
 
-    Impl(ReferenceCounter& rc, StorageEngine& se) : refCounter(rc), storageEngine(se) {}
+    Impl(ReferenceCounter& rc, IStorageEngine& se) : refCounter(rc), storageEngine(se) {}
 
     ~Impl() { stopScheduledCollection(); }
 
@@ -86,7 +86,7 @@ struct GarbageCollector::Impl {
 
 namespace {
 
-void processCollectibleBlock(ReferenceCounter& refCounter, StorageEngine& storageEngine,
+void processCollectibleBlock(ReferenceCounter& refCounter, IStorageEngine& storageEngine,
                              const GCOptions& options, const std::string& blockHash,
                              GCStats& stats) {
     const auto blockSizeResult = storageEngine.getBlockSize(blockHash);
@@ -120,7 +120,7 @@ void processCollectibleBlock(ReferenceCounter& refCounter, StorageEngine& storag
 } // namespace
 
 // Constructor
-GarbageCollector::GarbageCollector(ReferenceCounter& refCounter, StorageEngine& storageEngine)
+GarbageCollector::GarbageCollector(ReferenceCounter& refCounter, IStorageEngine& storageEngine)
     : pImpl(std::make_unique<Impl>(refCounter, storageEngine)) {}
 
 // Destructor
@@ -282,7 +282,7 @@ GCStats GarbageCollector::getLastStats() const {
 
 // Factory function
 std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCounter,
-                                                         StorageEngine& storageEngine) {
+                                                         IStorageEngine& storageEngine) {
     return std::make_unique<GarbageCollector>(refCounter, storageEngine);
 }
 
@@ -447,6 +447,134 @@ Result<bool> scanMetadataDirectDocuments(const std::filesystem::path& metadataDb
     return true;
 }
 
+struct RebuildObjectSizes {
+    size_t compressedSize{0};
+    size_t uncompressedSize{0};
+};
+
+Result<void> writeRebuiltReferenceDatabase(
+    const std::filesystem::path& dbPath,
+    const std::unordered_map<std::string, RebuildObjectSizes>& onDiskSizes,
+    const std::unordered_map<std::string, uint64_t>& refCounts,
+    const std::unordered_set<std::string>& manifestedDocHashes, bool scannedMetadataDb,
+    size_t totalSize) {
+    namespace fs = std::filesystem;
+    if (!dbPath.parent_path().empty()) {
+        std::error_code dirEc;
+        fs::create_directories(dbPath.parent_path(), dirEc);
+        if (dirEc) {
+            return Error{ErrorCode::IOError,
+                         "Failed to create reference database directory: " + dirEc.message()};
+        }
+    }
+    auto tempDbPath = dbPath;
+    tempDbPath += ".rebuild.tmp." + yams::common::detail::randomTempSuffixHex();
+    std::error_code rmEc;
+    fs::remove(tempDbPath, rmEc);
+    auto tempWal = tempDbPath;
+    tempWal += "-wal";
+    auto tempShm = tempDbPath;
+    tempShm += "-shm";
+    fs::remove(tempWal, rmEc);
+    fs::remove(tempShm, rmEc);
+
+    size_t blocksRecorded = 0;
+    {
+        ReferenceCounter::Config config{
+            .databasePath = tempDbPath, .enableWAL = false, .enableStatistics = true};
+        auto refCounter = createReferenceCounter(config);
+
+        auto txn = refCounter->beginTransaction();
+        if (!txn) {
+            fs::remove(tempDbPath, rmEc);
+            return Result<void>(ErrorCode::TransactionFailed);
+        }
+
+        // Record every on-disk object with its true manifest+document reference multiplicity.
+        for (const auto& [blockHash, sizes] : onDiskSizes) {
+            const size_t recordedDisk = std::max<size_t>(sizes.compressedSize, 1);
+            const size_t recordedUncompressed =
+                std::max<size_t>(sizes.uncompressedSize, recordedDisk);
+
+            const auto it = refCounts.find(blockHash);
+            if (it != refCounts.end() && it->second > 0) {
+                for (uint64_t i = 0; i < it->second; ++i) {
+                    txn->increment(blockHash, recordedDisk, recordedUncompressed);
+                }
+            } else if (!scannedMetadataDb) {
+                txn->increment(blockHash, recordedDisk, recordedUncompressed);
+            } else {
+                txn->increment(blockHash, recordedDisk, recordedUncompressed);
+                txn->decrement(blockHash);
+            }
+
+            blocksRecorded++;
+            if (blocksRecorded % 1000 == 0) {
+                spdlog::info("Processed {} blocks ({} bytes)", blocksRecorded, totalSize);
+            }
+        }
+
+        // Also record referenced chunk hashes that are currently missing from disk so
+        // reference counts remain accurate to manifests/documents.
+        for (const auto& [refHash, count] : refCounts) {
+            if (count == 0 || onDiskSizes.find(refHash) != onDiskSizes.end()) {
+                continue;
+            }
+            for (uint64_t i = 0; i < count; ++i) {
+                txn->increment(refHash, 1, 1);
+            }
+            blocksRecorded++;
+        }
+
+        // Record one live manifest reference for every valid manifest found.
+        for (const auto& docHash : manifestedDocHashes) {
+            txn->incrementManifest(docHash + std::string(kManifestKeySuffix));
+        }
+
+        auto commitResult = txn->commit();
+        if (!commitResult) {
+            fs::remove(tempDbPath, rmEc);
+            return Result<void>(ErrorCode::TransactionFailed);
+        }
+    }
+
+    if (!yams::common::fsyncFile(tempDbPath)) {
+        fs::remove(tempDbPath, rmEc);
+        return Error{ErrorCode::IOError,
+                     "fsync failed on rebuilt reference database " + tempDbPath.string()};
+    }
+
+    auto destWal = dbPath;
+    destWal += "-wal";
+    auto destShm = dbPath;
+    destShm += "-shm";
+    for (const auto& sidecar : {destWal, destShm}) {
+        std::error_code scRmEc;
+        fs::remove(sidecar, scRmEc);
+        std::error_code scExistsEc;
+        const bool stillExists = fs::exists(sidecar, scExistsEc);
+        if (scRmEc && (scExistsEc || stillExists)) {
+            fs::remove(tempDbPath, rmEc);
+            return Error{ErrorCode::IOError, "Failed to remove stale database sidecar " +
+                                                 sidecar.string() + ": " + scRmEc.message()};
+        }
+    }
+    if (auto swapRes = yams::common::atomicReplaceFile(tempDbPath, dbPath); !swapRes) {
+        fs::remove(tempDbPath, rmEc);
+        return Error{ErrorCode::IOError,
+                     "Failed to swap rebuilt reference database: " + swapRes.error().message};
+    }
+
+    if (!yams::common::fsyncDirectory(dbPath.parent_path())) {
+        spdlog::warn("Directory fsync failed after reference database swap at {}",
+                     dbPath.parent_path().string());
+    }
+
+    spdlog::info("Reference database rebuild completed: {} blocks, {} bytes total", blocksRecorded,
+                 totalSize);
+    return {};
+}
+
 } // namespace
 
 // Utility function to rebuild reference database
@@ -527,11 +655,7 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
         }
 
         // 3. Scan CAS object shards for on-disk sizes (do not skip 0-byte objects).
-        struct ObjectSizes {
-            size_t compressedSize{0};
-            size_t uncompressedSize{0};
-        };
-        std::unordered_map<std::string, ObjectSizes> onDiskSizes;
+        std::unordered_map<std::string, RebuildObjectSizes> onDiskSizes;
         size_t totalSize = 0;
 
         for (const auto& shardEntry : fs::directory_iterator(storagePath)) {
@@ -577,139 +701,127 @@ Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
                     }
                 }
 
-                onDiskSizes.emplace(blockHash, ObjectSizes{compressedSize, uncompressedSize});
+                onDiskSizes.emplace(blockHash,
+                                    RebuildObjectSizes{compressedSize, uncompressedSize});
                 totalSize += compressedSize;
             }
         }
 
         // 4. Rebuild into a unique temporary database before atomically swapping into dbPath.
-        if (!dbPath.parent_path().empty()) {
-            std::error_code dirEc;
-            fs::create_directories(dbPath.parent_path(), dirEc);
-            if (dirEc) {
-                return Error{ErrorCode::IOError,
-                             "Failed to create reference database directory: " + dirEc.message()};
-            }
-        }
-        auto tempDbPath = dbPath;
-        tempDbPath += ".rebuild.tmp." + yams::common::detail::randomTempSuffixHex();
-        std::error_code rmEc;
-        fs::remove(tempDbPath, rmEc);
-        auto tempWal = tempDbPath;
-        tempWal += "-wal";
-        auto tempShm = tempDbPath;
-        tempShm += "-shm";
-        fs::remove(tempWal, rmEc);
-        fs::remove(tempShm, rmEc);
-
-        size_t blocksRecorded = 0;
-        {
-            ReferenceCounter::Config config{
-                .databasePath = tempDbPath, .enableWAL = false, .enableStatistics = true};
-            auto refCounter = createReferenceCounter(config);
-
-            auto txn = refCounter->beginTransaction();
-            if (!txn) {
-                fs::remove(tempDbPath, rmEc);
-                return Result<void>(ErrorCode::TransactionFailed);
-            }
-
-            // Record every on-disk object with its true manifest+document reference multiplicity.
-            for (const auto& [blockHash, sizes] : onDiskSizes) {
-                // Schema enforces CHECK (block_size > 0) and uncompressed_size >= block_size;
-                // use a 1-byte sentinel for 0-byte objects so they are tracked rather than skipped.
-                const size_t recordedDisk = std::max<size_t>(sizes.compressedSize, 1);
-                const size_t recordedUncompressed =
-                    std::max<size_t>(sizes.uncompressedSize, recordedDisk);
-
-                const auto it = refCounts.find(blockHash);
-                if (it != refCounts.end() && it->second > 0) {
-                    for (uint64_t i = 0; i < it->second; ++i) {
-                        txn->increment(blockHash, recordedDisk, recordedUncompressed);
-                    }
-                } else if (!scannedMetadataDb) {
-                    // Without yams.db we cannot distinguish a live direct blob from an orphan,
-                    // so retain ref_count = 1 conservatively.
-                    txn->increment(blockHash, recordedDisk, recordedUncompressed);
-                } else {
-                    // Both manifests and yams.db were scanned and neither references this object.
-                    // Record it with ref_count = 0 so GC can reclaim it after minAge.
-                    txn->increment(blockHash, recordedDisk, recordedUncompressed);
-                    txn->decrement(blockHash);
-                }
-
-                blocksRecorded++;
-                if (blocksRecorded % 1000 == 0) {
-                    spdlog::info("Processed {} blocks ({} bytes)", blocksRecorded, totalSize);
-                }
-            }
-
-            // Also record referenced chunk hashes that are currently missing from disk so
-            // reference counts remain accurate to manifests/documents.
-            for (const auto& [refHash, count] : refCounts) {
-                if (count == 0 || onDiskSizes.find(refHash) != onDiskSizes.end()) {
-                    continue;
-                }
-                for (uint64_t i = 0; i < count; ++i) {
-                    txn->increment(refHash, 1, 1);
-                }
-                blocksRecorded++;
-            }
-
-            // Record one live manifest reference for every valid manifest found on disk.
-            for (const auto& docHash : manifestedDocHashes) {
-                txn->incrementManifest(docHash + std::string(kManifestKeySuffix));
-            }
-
-            auto commitResult = txn->commit();
-            if (!commitResult) {
-                fs::remove(tempDbPath, rmEc);
-                return Result<void>(ErrorCode::TransactionFailed);
-            }
-        }
-
-        if (!yams::common::fsyncFile(tempDbPath)) {
-            fs::remove(tempDbPath, rmEc);
-            return Error{ErrorCode::IOError,
-                         "fsync failed on rebuilt reference database " + tempDbPath.string()};
-        }
-
-        // Remove stale sidecars at destination before swapping rebuilt DB into place.
-        // Fail before swapping if either sidecar cannot be removed so SQLite never replays
-        // stale WAL/SHM frames onto the newly rebuilt database.
-        auto destWal = dbPath;
-        destWal += "-wal";
-        auto destShm = dbPath;
-        destShm += "-shm";
-        for (const auto& sidecar : {destWal, destShm}) {
-            std::error_code scRmEc;
-            fs::remove(sidecar, scRmEc);
-            std::error_code scExistsEc;
-            const bool stillExists = fs::exists(sidecar, scExistsEc);
-            if (scRmEc && (scExistsEc || stillExists)) {
-                fs::remove(tempDbPath, rmEc);
-                return Error{ErrorCode::IOError, "Failed to remove stale database sidecar " +
-                                                     sidecar.string() + ": " + scRmEc.message()};
-            }
-        }
-        if (auto swapRes = yams::common::atomicReplaceFile(tempDbPath, dbPath); !swapRes) {
-            fs::remove(tempDbPath, rmEc);
-            return Error{ErrorCode::IOError,
-                         "Failed to swap rebuilt reference database: " + swapRes.error().message};
-        }
-
-        if (!yams::common::fsyncDirectory(dbPath.parent_path())) {
-            spdlog::warn("Directory fsync failed after reference database swap at {}",
-                         dbPath.parent_path().string());
-        }
-
-        spdlog::info("Reference database rebuild completed: {} blocks, {} bytes total",
-                     blocksRecorded, totalSize);
-
-        return {};
+        return writeRebuiltReferenceDatabase(dbPath, onDiskSizes, refCounts, manifestedDocHashes,
+                                             scannedMetadataDb, totalSize);
 
     } catch (const std::exception& e) {
         spdlog::error("Failed to rebuild reference database: {}", e.what());
+        return Result<void>(ErrorCode::Unknown);
+    }
+}
+
+Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
+                                      const IStorageEngine& storageEngine,
+                                      const std::filesystem::path& metadataDbPath) {
+    namespace fs = std::filesystem;
+    try {
+        auto keysRes = storageEngine.list();
+        if (!keysRes) {
+            return keysRes.error();
+        }
+
+        std::vector<std::string> manifestKeys;
+        std::vector<std::string> objectKeys;
+        for (auto& key : keysRes.value()) {
+            if (isManifestKey(key)) {
+                manifestKeys.push_back(std::move(key));
+            } else if (isValidStorageKey(key)) {
+                objectKeys.push_back(std::move(key));
+            }
+        }
+
+        // 1. Decode all manifests via IStorageEngine (covers packed + loose manifests; fail
+        // closed).
+        manifest::ManifestManager::Config manifestCfg;
+        manifestCfg.enableCaching = false;
+        manifest::ManifestManager manifestManager(manifestCfg);
+        std::unordered_set<std::string> manifestedDocHashes;
+        std::unordered_map<std::string, uint64_t> refCounts;
+
+        for (const auto& manifestKey : manifestKeys) {
+            auto rawRes = storageEngine.retrieve(manifestKey);
+            if (!rawRes) {
+                return Error{rawRes.error().code, "Failed to read manifest " + manifestKey + ": " +
+                                                      rawRes.error().message};
+            }
+            std::vector<std::byte> payload = std::move(rawRes).value();
+            auto decoded = bytesForContentHash(payload);
+            if (!decoded) {
+                return Error{decoded.error().code, "Failed to decode manifest " + manifestKey +
+                                                       ": " + decoded.error().message};
+            }
+            auto manifestRes = manifestManager.deserialize(decoded.value());
+            if (!manifestRes || !manifestRes.value().isValid()) {
+                return Error{ErrorCode::CorruptedData, "Failed to parse manifest " + manifestKey};
+            }
+            const auto& manifest = manifestRes.value();
+            const std::string docHash = manifest.fileHash;
+            if (!manifestedDocHashes.insert(docHash).second) {
+                continue;
+            }
+            for (const auto& chunk : manifest.chunks) {
+                if (!isValidStorageKey(chunk.hash) || isManifestKey(chunk.hash)) {
+                    return Error{ErrorCode::CorruptedData,
+                                 "Invalid chunk hash in manifest " + manifestKey};
+                }
+                refCounts[chunk.hash] += 1;
+            }
+        }
+
+        // 2. Scan optional yams.db for direct (non-manifested) document references.
+        fs::path effectiveMetadataDbPath = metadataDbPath;
+        if (effectiveMetadataDbPath.empty()) {
+            if (auto base = storageEngine.storageBasePath(); base && !base->empty()) {
+                std::error_code ec;
+                fs::path normalized = base->lexically_normal();
+                if (!normalized.has_filename() && normalized.has_parent_path()) {
+                    normalized = normalized.parent_path();
+                }
+                const fs::path candidate = normalized.parent_path() / "yams.db";
+                if (fs::exists(candidate, ec) && !ec) {
+                    effectiveMetadataDbPath = candidate;
+                }
+            }
+        }
+        bool scannedMetadataDb = false;
+        if (!effectiveMetadataDbPath.empty()) {
+            auto metaScan = scanMetadataDirectDocuments(effectiveMetadataDbPath,
+                                                        manifestedDocHashes, refCounts);
+            if (!metaScan) {
+                return metaScan.error();
+            }
+            scannedMetadataDb = metaScan.value();
+        }
+
+        // 3. Probe sizes for all object keys (64-byte header-only probe, zero full-file reads).
+        std::unordered_map<std::string, RebuildObjectSizes> onDiskSizes;
+        size_t totalSize = 0;
+        for (const auto& objectKey : objectKeys) {
+            auto sizesRes = storageEngine.getBlockSizes(objectKey);
+            if (!sizesRes) {
+                if (sizesRes.error().code == ErrorCode::ChunkNotFound) {
+                    continue;
+                }
+                return sizesRes.error();
+            }
+            const auto& info = sizesRes.value();
+            onDiskSizes.emplace(objectKey,
+                                RebuildObjectSizes{static_cast<size_t>(info.storedBytes),
+                                                   static_cast<size_t>(info.uncompressedBytes)});
+            totalSize += static_cast<size_t>(info.storedBytes);
+        }
+
+        return writeRebuiltReferenceDatabase(dbPath, onDiskSizes, refCounts, manifestedDocHashes,
+                                             scannedMetadataDb, totalSize);
+    } catch (const std::exception& e) {
+        spdlog::error("Failed to rebuild reference database via IStorageEngine: {}", e.what());
         return Result<void>(ErrorCode::Unknown);
     }
 }

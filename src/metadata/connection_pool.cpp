@@ -2,6 +2,7 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <limits>
 #include <source_location>
@@ -209,6 +210,9 @@ Result<void> ConnectionPool::initialize() {
     if (shutdown_) {
         return Error{ErrorCode::InvalidState, "Pool is shut down"};
     }
+    if (initialized_) {
+        return {};
+    }
     for (size_t i = 0; i < config_.minConnections; ++i) {
         auto connResult = createConnection();
         if (!connResult) {
@@ -224,6 +228,7 @@ Result<void> ConnectionPool::initialize() {
         available_.push(std::move(pooledConn));
         totalConnections_++;
     }
+    initialized_ = true;
     spdlog::debug("Connection pool initialized with {} connections", config_.minConnections);
 #if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
     startMaintenanceThread();
@@ -588,7 +593,10 @@ ConnectionPool::Stats ConnectionPool::getStats() const {
 }
 
 void ConnectionPool::interruptPendingAcquires() {
-    acquireInterrupted_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        acquireInterrupted_.store(true, std::memory_order_release);
+    }
     cv_.notify_all();
 }
 
@@ -753,9 +761,23 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
         return timeoutResult.error();
     }
 
+    bool walEnabled = false;
     if (config_.enableWAL && !config_.readOnly) {
-        if (auto walResult = db.enableWAL(); !walResult) {
-            spdlog::warn("WAL enable failed: {}", walResult.error().message);
+        if (auto walStmt = db.prepare("PRAGMA journal_mode = WAL"); !walStmt) {
+            spdlog::warn("WAL enable failed: {}", walStmt.error().message);
+        } else if (auto step = walStmt.value().step(); !step || !step.value()) {
+            spdlog::warn("WAL enable returned no journal_mode row");
+        } else {
+            auto mode = walStmt.value().getString(0);
+            std::transform(mode.begin(), mode.end(), mode.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (mode == "wal") {
+                walEnabled = true;
+            } else {
+                spdlog::warn("SQLite refused WAL mode (active journal_mode='{}'); enforcing "
+                             "PRAGMA synchronous = FULL",
+                             mode);
+            }
         }
     }
     if (config_.enableForeignKeys) {
@@ -766,9 +788,15 @@ Result<void> ConnectionPool::configureConnection(Database& db) {
 
 #ifdef YAMS_TESTING
     const bool relaxedSync = !yams::config::getenv_copy("YAMS_TEST_TMPDIR").empty();
-    (void)db.execute(relaxedSync ? "PRAGMA synchronous = OFF" : "PRAGMA synchronous = NORMAL");
+    if (!config_.readOnly && !walEnabled) {
+        // Non-WAL rollback journal requires FULL to avoid DB corruption on power loss.
+        (void)db.execute(relaxedSync ? "PRAGMA synchronous = OFF" : "PRAGMA synchronous = FULL");
+    } else {
+        (void)db.execute(relaxedSync ? "PRAGMA synchronous = OFF" : "PRAGMA synchronous = NORMAL");
+    }
 #else
-    (void)db.execute("PRAGMA synchronous = NORMAL");
+    (void)db.execute((!config_.readOnly && !walEnabled) ? "PRAGMA synchronous = FULL"
+                                                        : "PRAGMA synchronous = NORMAL");
 #endif
     (void)db.execute("PRAGMA temp_store = MEMORY");
     (void)db.execute("PRAGMA mmap_size = 268435456"); // 256MB

@@ -87,30 +87,6 @@ private:
     // Use weak_ptr to allow connections to be destroyed when not in use
     std::vector<std::weak_ptr<AsioConnection>> connection_pool_;
     static constexpr size_t kMaxPoolSize = 32; // Cap concurrent connections per socket path
-
-    // RAII wrapper for automatic checkin on destruction
-    class ConnectionGuard {
-    public:
-        explicit ConnectionGuard(std::shared_ptr<AsioConnection> conn) : conn_(std::move(conn)) {
-            if (conn_) {
-                conn_->in_use.store(true, std::memory_order_relaxed);
-            }
-        }
-        ~ConnectionGuard() {
-            if (conn_) {
-                conn_->in_use.store(false, std::memory_order_relaxed);
-            }
-        }
-        ConnectionGuard(const ConnectionGuard&) = delete;
-        ConnectionGuard& operator=(const ConnectionGuard&) = delete;
-        ConnectionGuard(ConnectionGuard&&) = default;
-        ConnectionGuard& operator=(ConnectionGuard&&) = default;
-
-        std::shared_ptr<AsioConnection> get() const { return conn_; }
-
-    private:
-        std::shared_ptr<AsioConnection> conn_;
-    };
 };
 
 } // namespace yams::daemon

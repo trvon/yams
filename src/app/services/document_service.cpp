@@ -1992,7 +1992,7 @@ public:
             if (!explicitCas) {
                 auto protRes = ctx_.metadataRepo->hasActivePathProtection(info.filePath);
                 if (!protRes) {
-                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                    if (!out.hash.empty()) {
                         (void)ctx_.store->remove(out.hash);
                     }
                     return protRes.error();
@@ -2027,7 +2027,7 @@ public:
                 }
                 recordDocumentStorePhase("metadata_insert", repoInsertStart);
                 if (!casIns) {
-                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                    if (!out.hash.empty()) {
                         (void)ctx_.store->remove(out.hash);
                     }
                     return casIns.error();
@@ -2040,7 +2040,7 @@ public:
                 applyStoreInlineContentIndex(req, info, docId, usePath);
             } else {
                 if (!ctx_.metadataInsertWriter) {
-                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                    if (!out.hash.empty()) {
                         (void)ctx_.store->remove(out.hash);
                     }
                     return Error{ErrorCode::InternalError,
@@ -2065,7 +2065,7 @@ public:
                     ins = ctx_.metadataInsertWriter->submit(std::move(insertRecord)).get();
                     recordDocumentStorePhase("metadata_insert", repoInsertStart);
                     if (!ins) {
-                        if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                        if (!out.hash.empty()) {
                             (void)ctx_.store->remove(out.hash);
                         }
                         return ins.error();
@@ -2083,7 +2083,7 @@ public:
                             if (ins.value().insertedNewDocument) {
                                 if (auto deleted = ctx_.metadataRepo->deleteDocument(docId);
                                     deleted) {
-                                    if (out.bytesStored > 0 && out.bytesDeduped == 0) {
+                                    if (!out.hash.empty()) {
                                         (void)ctx_.store->remove(out.hash);
                                     }
                                 }

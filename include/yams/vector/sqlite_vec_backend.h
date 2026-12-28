@@ -70,6 +70,9 @@ public:
         VectorSearchEngine search_engine = VectorSearchEngine::SimeonPqAdc;
         bool vec0_phss_enabled = false;
         size_t vec0_phss_candidates = 64;
+        std::string vec0_quantization = "none"; ///< "none", "lvq8", "lvq4", "rabitq"
+        size_t vec0_rerank_factor = 0;          ///< 0 = vec0 default
+        size_t vec0_ef_search = 0;              ///< 0 = vec0 default
         /// PQ subquantizers. Jégou et al. 2011: subvector-dim=dim/m. At 1024d,
         /// m=32 gives subdim=32 → ~50% recall@10 (benchmarks). Literature
         /// suggests subdim 8-16 for recall-sensitive apps. Consider m=64 (subdim=16)

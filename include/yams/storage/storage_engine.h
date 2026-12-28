@@ -42,6 +42,10 @@ struct StorageConfig {
     /// every retrieve() call. Catches bit-rot in long-lived archives.
     /// Default false — most callers trust the filesystem.
     bool verifyReads = false;
+    /// When true, do not create/fsync storage directories on open and reject
+    /// all mutating operations (store, replace, remove, compact, cleanupTempFiles)
+    /// with PermissionDenied. Intended for read-only inspection (e.g. `yams doctor`).
+    bool readOnly = false;
 };
 
 // Storage operation statistics
@@ -89,6 +93,12 @@ public:
         std::optional<compression::CompressionHeader> header;
     };
 
+    struct BlockSizeInfo {
+        uint64_t storedBytes{0};
+        uint64_t uncompressedBytes{0};
+        bool compressed{false};
+    };
+
     // Core operations
     virtual Result<void> store(std::string_view hash, std::span<const std::byte> data) = 0;
     virtual Result<void> replace(std::string_view hash, std::span<const std::byte> data) {
@@ -116,6 +126,47 @@ public:
     // Get on-disk size of a block (returns compressed size if compression is enabled)
     virtual Result<uint64_t> getBlockSize(std::string_view hash) const = 0;
 
+    /// Classify a stored object's logical vs physical size from its leading header bytes.
+    /// Matches `parseExactCompressionHeader()` / `CompressedStorageEngine::size()` semantics:
+    /// - Objects shorter than `CompressionHeader::SIZE` or without a `VERSION` / non-`None`
+    ///   CNRK header are treated as uncompressed.
+    /// - Objects carrying a `VERSION` + non-`None` CNRK header whose `compressedSize` does not
+    ///   equal `storedBytes - CompressionHeader::SIZE` fail closed with `CorruptedData`.
+    static Result<BlockSizeInfo> classifyBlockSizes(uint64_t storedBytes,
+                                                    std::span<const std::byte> headerBytes) {
+        BlockSizeInfo info{storedBytes, storedBytes, false};
+        if (storedBytes < compression::CompressionHeader::SIZE ||
+            headerBytes.size() < compression::CompressionHeader::SIZE) {
+            return info;
+        }
+        auto parsed = compression::CompressionHeader::parse(headerBytes);
+        if (!parsed) {
+            return info;
+        }
+        const auto& hdr = parsed.value();
+        if (hdr.version != compression::CompressionHeader::VERSION ||
+            hdr.algorithm == static_cast<uint8_t>(compression::CompressionAlgorithm::None)) {
+            return info;
+        }
+        if (hdr.compressedSize != storedBytes - compression::CompressionHeader::SIZE) {
+            return Error{ErrorCode::CorruptedData, "Truncated or malformed compressed object"};
+        }
+        info.uncompressedBytes = hdr.uncompressedSize;
+        info.compressed = true;
+        return info;
+    }
+
+    // Header-only size probe returning both stored and uncompressed byte sizes without reading
+    // full payloads when overridden by local storage engines.
+    virtual Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const {
+        auto raw = retrieveRaw(hash);
+        if (!raw) {
+            return raw.error();
+        }
+        const uint64_t stored = static_cast<uint64_t>(raw.value().data.size());
+        return classifyBlockSizes(stored, std::span<const std::byte>(raw.value().data));
+    }
+
     // Async operations
     virtual std::future<Result<void>> storeAsync(std::string_view hash,
                                                  std::span<const std::byte> data) = 0;
@@ -142,10 +193,20 @@ public:
         return sized;
     }
 
-    // Statistics
+    // Statistics & maintenance hooks (polymorphic defaults avoid concrete StorageEngine downcasts)
     virtual StorageStats getStats() const noexcept = 0;
     virtual Result<uint64_t> getStorageSize() const = 0;
     virtual Result<std::vector<std::string>> list(std::string_view prefix = "") const = 0;
+
+    virtual Result<void> verifyStorage() const {
+        return Error{ErrorCode::NotSupported, "Verification not supported by storage engine"};
+    }
+    virtual Result<void> compactStorage() {
+        return Error{ErrorCode::NotSupported, "Compaction not supported by storage engine"};
+    }
+    virtual bool isVerifyReadsEnabled() const noexcept { return false; }
+    virtual bool supportsPackedSegments() const noexcept { return false; }
+    virtual std::optional<std::filesystem::path> storageBasePath() const { return std::nullopt; }
 };
 
 /// Logical bytes of a stored object: decompressed if it carries a compression header.
@@ -172,6 +233,7 @@ public:
     Result<bool> exists(std::string_view hash) const noexcept override;
     Result<void> remove(std::string_view hash) override;
     Result<uint64_t> getBlockSize(std::string_view hash) const override;
+    Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const override;
 
     // Async operations with C++20 coroutines
     std::future<Result<void>> storeAsync(std::string_view hash,
@@ -200,6 +262,11 @@ public:
     // empty shard directories. It does not rewrite live objects or replace garbage collection.
     virtual Result<void> compact();
     Result<void> cleanupTempFiles();
+
+    Result<void> verifyStorage() const override { return verify(); }
+    Result<void> compactStorage() override { return compact(); }
+    bool isVerifyReadsEnabled() const noexcept override { return verifyReadsEnabled(); }
+    std::optional<std::filesystem::path> storageBasePath() const override { return getBasePath(); }
 
 #ifdef YAMS_TESTING
     static void testing_setAtomicWriteFailureAfterBytes(size_t bytes);

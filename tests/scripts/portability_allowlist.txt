@@ -17,7 +17,7 @@ include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw 
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
 include/yams/mcp/tool_registry.h:33:portability/env-read # reviewed raw environment read
-include/yams/metadata/connection_pool.h:330:portability/jthread # feature-test guarded std::jthread
+include/yams/metadata/connection_pool.h:331:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:101:portability/env-read # reviewed raw environment read
@@ -66,7 +66,7 @@ src/cli/commands/update_command.cpp:567:portability/env-read # reviewed raw envi
 src/daemon/components/DaemonMetrics.cpp:229:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1374:portability/env-read # reviewed raw environment read
 src/daemon/components/RequestDispatcher.cpp:1377:portability/env-read # reviewed raw environment read
-src/metadata/connection_pool.cpp:924:portability/jthread # feature-test guarded std::jthread
+src/metadata/connection_pool.cpp:952:portability/jthread # feature-test guarded std::jthread
 src/metadata/database.cpp:433:portability/path-cstr # std::string filename, not filesystem::path
 src/metadata/migration.cpp:1615:portability/env-read # reviewed raw environment read
 src/metadata/repository/search_ops.cpp:122:portability/env-read # reviewed raw environment read
@@ -145,26 +145,6 @@ tests/benchmarks/retrieval_service_benchmarks.cpp:92:portability/env-read # revi
 tests/benchmarks/retrieval_service_benchmarks.cpp:473:portability/env-read # reviewed raw environment read
 tests/benchmarks/retrieval_service_benchmarks.cpp:525:portability/env-read # reviewed raw environment read
 tests/benchmarks/retrieval_service_benchmarks.cpp:541:portability/env-read # reviewed raw environment read
-tests/benchmarks/search/ingestion_e2e_bench.cpp:330:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:346:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:357:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:371:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:380:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:396:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:411:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:425:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:440:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:457:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:578:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:581:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:602:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:1854:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:1997:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:2000:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:2032:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:2692:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:2705:portability/env-read # reviewed benchmark-only environment input
-tests/benchmarks/search/ingestion_e2e_bench.cpp:2712:portability/env-read # reviewed benchmark-only environment input
 tests/benchmarks/search/simeon_arm_quality_bench.cpp:67:portability/env-read # reviewed raw environment read
 tests/benchmarks/search/simeon_arm_quality_bench.cpp:236:portability/env-read # reviewed raw environment read
 tests/benchmarks/simeon_lexical_score_bench.cpp:216:portability/env-read # reviewed raw environment read

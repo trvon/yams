@@ -62,6 +62,7 @@ public:
 
     [[nodiscard]] Result<void> remove(std::string_view hash) override;
     [[nodiscard]] Result<uint64_t> getBlockSize(std::string_view hash) const override;
+    [[nodiscard]] Result<BlockSizeInfo> getBlockSizes(std::string_view hash) const override;
 
     // Async operations
     std::future<Result<void>> storeAsync(std::string_view hash,
@@ -82,6 +83,9 @@ public:
     Result<std::vector<std::string>> list(std::string_view prefix = "") const override;
     [[nodiscard]] Result<void> verify() const override;
     [[nodiscard]] Result<void> compact() override;
+    [[nodiscard]] bool isVerifyReadsEnabled() const noexcept override;
+    [[nodiscard]] bool supportsPackedSegments() const noexcept override;
+    [[nodiscard]] std::optional<std::filesystem::path> storageBasePath() const override;
 
     // Compression-specific methods
 

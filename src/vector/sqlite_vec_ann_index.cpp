@@ -214,9 +214,6 @@ bool SqliteVecBackend::Impl::hasCurrentSimeonPqStateUnlocked(size_t dim) const {
     if (it == simeon_pq_indices_.end() || !it->second) {
         return false;
     }
-    if (it->second->exact_fallback) {
-        return true;
-    }
     std::uint64_t currentGeneration = 0;
     return loadCurrentGenerationUnlocked(currentGeneration) &&
            currentGeneration == it->second->source_generation;
@@ -875,8 +872,19 @@ Result<std::vector<size_t>> SqliteVecBackend::Impl::queryVectorDimsUnlocked() {
 }
 
 Result<void> SqliteVecBackend::Impl::ensureVec0TableUnlocked(size_t dim) {
+    std::string options;
+    const std::string& quant = config_.vec0_quantization;
+    if (quant == "lvq8" || quant == "lvq4" || quant == "rabitq") {
+        options += ", quantization=" + quant;
+        if (config_.vec0_rerank_factor > 0) {
+            options += ", rerank_factor=" + std::to_string(config_.vec0_rerank_factor);
+        }
+    } else if (!quant.empty() && quant != "none") {
+        spdlog::warn("[vec0] Unrecognized vec0_quantization='{}'; falling back to 'none'", quant);
+    }
     const std::string sql = "CREATE VIRTUAL TABLE IF NOT EXISTS \"" + vec0TableName(dim) +
-                            "\" USING vec0(embedding float[" + std::to_string(dim) + "])";
+                            "\" USING vec0(embedding float[" + std::to_string(dim) + "]" + options +
+                            ")";
     char* err_msg = nullptr;
     int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &err_msg);
     if (rc != SQLITE_OK) {
@@ -1075,24 +1083,25 @@ bool SqliteVecBackend::Impl::appendSimeonRowMetadataUnlocked(
 // export/sync and exact cosine scoring. Zero rows have no direction: they are left out and
 // never match, as in the exact scan and the Simeon PQ index.
 Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
-    auto table_result = ensureVec0TableUnlocked(dim);
-    if (!table_result) {
-        return table_result;
-    }
-
-    // Mark dirty/unready before clearing vec0 so any error mid-rebuild never leaves
-    // a cleared or partial table marked ready.
+    // Mark dirty/unready before dropping/recreating vec0 so any error mid-rebuild never leaves
+    // a cleared or partial table marked ready, and so updated vec0_quantization /
+    // vec0_rerank_factor DDL options take effect on pre-existing vectors.db files.
     vec0_dims_.markDirty(dim);
 
-    const std::string delete_sql = "DELETE FROM \"" + vec0TableName(dim) + "\"";
+    const std::string drop_sql = "DROP TABLE IF EXISTS \"" + vec0TableName(dim) + "\"";
     char* err_msg = nullptr;
-    int rc = sqlite3_exec(db_, delete_sql.c_str(), nullptr, nullptr, &err_msg);
+    int rc = sqlite3_exec(db_, drop_sql.c_str(), nullptr, nullptr, &err_msg);
     if (rc != SQLITE_OK) {
         std::string err = err_msg ? err_msg : "Unknown error";
         sqlite3_free(err_msg);
-        spdlog::warn("[vec0] Failed to clear aux table for dim {}: {}", dim, err);
+        spdlog::warn("[vec0] Failed to drop aux table for dim {}: {}", dim, err);
         return Error{ErrorCode::DatabaseError,
-                     "Failed to clear vec0 table for dim " + std::to_string(dim) + ": " + err};
+                     "Failed to drop vec0 table for dim " + std::to_string(dim) + ": " + err};
+    }
+
+    auto table_result = ensureVec0TableUnlocked(dim);
+    if (!table_result) {
+        return table_result;
     }
 
     sqlite3_stmt* insert_stmt = nullptr;
@@ -1469,6 +1478,7 @@ Result<void> SqliteVecBackend::Impl::rebuildSimeonPqDimUnlocked(size_t dim) {
                          "Vectors changed while building the Simeon PQ snapshot"};
         }
     }
+    state->rebuildPacked4Codes();
     if (!loadSimeonRowMetadataUnlocked(dim, state->rowids, state->tie_break_keys,
                                        state->document_index)) {
         return Error{ErrorCode::DatabaseError,
@@ -1577,6 +1587,7 @@ SqliteVecBackend::Impl::readReusablePersistedSimeonPqDimUnlocked(size_t dim) {
         state->rowids.size() != vectorCount) {
         return nullptr;
     }
+    state->rebuildPacked4Codes();
     if (!loadSimeonRowMetadataUnlocked(dim, state->rowids, state->tie_break_keys,
                                        state->document_index)) {
         return nullptr;
@@ -1761,6 +1772,21 @@ bool SqliteVecBackend::Impl::tryAppendSimeonPqDimUnlocked(size_t dim) {
         return false;
     }
     state.document_index.mergeBatch(appendedDocBatch);
+    if (state.pq.k() == 16 && (state.pq.m() & 1u) == 0u) {
+        const std::size_t packedStride = static_cast<std::size_t>(state.pq.m()) / 2u;
+        if (state.packed4_codes.size() == previousCount * packedStride) {
+            state.packed4_codes.resize(state.rowids.size() * packedStride);
+            if (!newRowids.empty() &&
+                !simeon::pack_pq_codes_4bit(
+                    std::span{state.codes}.subspan(previousCount * m).data(),
+                    std::span{state.packed4_codes}.subspan(previousCount * packedStride).data(),
+                    state.pq.m(), newRowids.size())) {
+                state.packed4_codes.clear();
+            }
+        } else {
+            state.rebuildPacked4Codes();
+        }
+    }
     state.updateDocumentIndexPayloadBytes();
     state.source_generation = generation;
     state.persisted_snapshot = false;
@@ -1926,7 +1952,16 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::simeonPqSearchUnlocked
     std::vector<float> approxScores(candidateCount);
     const std::uint8_t* codes = it->second->codes.data();
     if (candidateHashes == nullptr) {
-        pqQuery.inner_product_batch(codes, candidateCount, approxScores.data());
+        const std::size_t expectedPacked4Bytes =
+            candidateCount * (static_cast<std::size_t>(it->second->pq.m()) / 2u);
+        if (it->second->pq.k() == 16 && (it->second->pq.m() & 1u) == 0u &&
+            !it->second->packed4_codes.empty() &&
+            it->second->packed4_codes.size() == expectedPacked4Bytes) {
+            pqQuery.inner_product_batch_fastscan_packed4(it->second->packed4_codes.data(),
+                                                         candidateCount, approxScores.data());
+        } else {
+            pqQuery.inner_product_batch(codes, candidateCount, approxScores.data());
+        }
         if (dedupeGlobalByDoc) {
             // Keep the highest-scoring PQ chunk per unique document so a single pass yields
             // up to k unique documents without triggering a 2x document-crowding refill scan.
@@ -2738,12 +2773,25 @@ SqliteVecBackend::Impl::vec0SearchUnlocked(const std::vector<float>& query_embed
     sqlite3_stmt* stmt = nullptr;
     std::string sql = "SELECT rowid, distance FROM \"" + vec0TableName(query_dim) +
                       "\" WHERE embedding MATCH ?1 AND k = ?2";
+    int nextBindIdx = 3;
+    int phssBindIdx = 0;
+    int phssCandidatesBindIdx = 0;
+    int efSearchBindIdx = 0;
+    int candidateRowidsBindIdx = 0;
     if (config_.vec0_phss_enabled) {
-        sql += " AND phss = ?3 AND phss_candidates = ?4";
+        phssBindIdx = nextBindIdx++;
+        phssCandidatesBindIdx = nextBindIdx++;
+        sql += " AND phss = ?" + std::to_string(phssBindIdx) + " AND phss_candidates = ?" +
+               std::to_string(phssCandidatesBindIdx);
+    }
+    if (config_.vec0_ef_search > 0) {
+        efSearchBindIdx = nextBindIdx++;
+        sql += " AND ef_search = ?" + std::to_string(efSearchBindIdx);
     }
     if (candidateRowids != nullptr) {
-        sql += config_.vec0_phss_enabled ? " AND rowid IN (SELECT value FROM json_each(?5))"
-                                         : " AND rowid IN (SELECT value FROM json_each(?3))";
+        candidateRowidsBindIdx = nextBindIdx++;
+        sql += " AND rowid IN (SELECT value FROM json_each(?" +
+               std::to_string(candidateRowidsBindIdx) + "))";
     }
     sql += " ORDER BY distance";
     int rc = sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr);
@@ -2758,13 +2806,17 @@ SqliteVecBackend::Impl::vec0SearchUnlocked(const std::vector<float>& query_embed
                       static_cast<int>(unit_query.size() * sizeof(float)), SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(k));
     if (config_.vec0_phss_enabled) {
-        sqlite3_bind_int(stmt, 3, 1);
-        sqlite3_bind_int64(stmt, 4,
+        sqlite3_bind_int(stmt, phssBindIdx, 1);
+        sqlite3_bind_int64(stmt, phssCandidatesBindIdx,
                            static_cast<sqlite3_int64>(std::max(k, config_.vec0_phss_candidates)));
+    }
+    if (config_.vec0_ef_search > 0) {
+        sqlite3_bind_int64(stmt, efSearchBindIdx,
+                           static_cast<sqlite3_int64>(std::max(k, config_.vec0_ef_search)));
     }
     if (candidateRowids != nullptr) {
         const std::string candidateRowidsJson = nlohmann::json(*candidateRowids).dump();
-        sqlite3_bind_text(stmt, config_.vec0_phss_enabled ? 5 : 3, candidateRowidsJson.c_str(), -1,
+        sqlite3_bind_text(stmt, candidateRowidsBindIdx, candidateRowidsJson.c_str(), -1,
                           SQLITE_TRANSIENT);
     }
 

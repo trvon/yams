@@ -7,6 +7,7 @@
 #include <boost/asio/local/connect_pair.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/use_future.hpp>
+#include <boost/asio/write.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -20,6 +21,7 @@
 #include <yams/daemon/client/asio_connection_pool.h>
 #include <yams/daemon/client/global_io_context.h>
 #include <yams/daemon/client/ipc_failure.h>
+#include <yams/daemon/ipc/message_framing.h>
 
 #ifndef _WIN32
 #include <sys/socket.h>
@@ -1288,4 +1290,146 @@ TEST_CASE("AsioConnectionPool detects dead socket after release",
     acceptor.close(bec);
     fs::remove(socketPath, ec);
     AsioConnectionPool::shutdown_all(100ms);
+}
+
+TEST_CASE("AsioConnection AtomicFsm and multiplexed stream refcount stay conserved",
+          "[daemon][connection-pool][fsm]") {
+    using State = AsioConnection::ReadLoopState;
+    yams::core::AtomicFsm<State> fsm{State::Stopped};
+    REQUIRE(fsm.load() == State::Stopped);
+    REQUIRE(fsm.transition(State::Stopped, State::Running));
+    REQUIRE_FALSE(fsm.transition(State::Stopped, State::Exited));
+    State prior = State::Stopped;
+    REQUIRE(fsm.transitionIf([](State s) { return s == State::Running; }, State::Exited, &prior));
+    CHECK(prior == State::Running);
+    CHECK(fsm.load() == State::Exited);
+
+    // Verify Overloaded visitor compiles and dispatches exhaustively.
+    std::variant<int, std::string> v{42};
+    const int visited = std::visit(
+        yams::core::Overloaded{[](int x) { return x; }, [](const std::string&) { return -1; }}, v);
+    CHECK(visited == 42);
+
+#ifndef _WIN32
+    // Multiplex two chunked streaming requests on one connection: finishing stream 1 must NOT
+    // clear active_streams while stream 2 is still mid-body.
+    auto runtimeDir = makeTempRuntimeDir("multiplex-stream-refcount-" + randomSuffix());
+    auto socketPath = runtimeDir / "ipc.sock";
+    std::error_code ec;
+    fs::remove(socketPath, ec);
+
+    boost::asio::io_context server_io;
+    boost::asio::local::stream_protocol::acceptor acceptor(
+        server_io, boost::asio::local::stream_protocol::endpoint(socketPath.string()));
+
+    std::promise<void> releaseStream2Final;
+    auto releaseStream2Future = releaseStream2Final.get_future();
+
+    std::thread server_thread([&] {
+        boost::system::error_code bec;
+        boost::asio::local::stream_protocol::socket sock(server_io);
+        acceptor.accept(sock, bec);
+        if (bec) {
+            return;
+        }
+        MessageFramer framer;
+        auto sendFrame = [&](uint64_t reqId, bool headerOnly, bool lastChunk) {
+            Message msg;
+            msg.version = PROTOCOL_VERSION;
+            msg.requestId = reqId;
+            msg.timestamp = std::chrono::steady_clock::now();
+            msg.payload = PongResponse{};
+            std::vector<uint8_t> raw;
+            if (!framer.frame_message_into(msg, raw)) {
+                return;
+            }
+            MessageFramer::FrameHeader hdr{};
+            std::memcpy(&hdr, raw.data(), sizeof(hdr));
+            hdr.from_network();
+            hdr.set_chunked(true);
+            hdr.set_header_only(headerOnly);
+            hdr.set_last_chunk(lastChunk);
+            hdr.to_network();
+            std::memcpy(raw.data(), &hdr, sizeof(hdr));
+            boost::asio::write(sock, boost::asio::buffer(raw), bec);
+        };
+
+        // Start both streams (header-only frames) -> active_streams should reach 2.
+        sendFrame(101, /*headerOnly=*/true, /*lastChunk=*/false);
+        sendFrame(102, /*headerOnly=*/true, /*lastChunk=*/false);
+        // Complete stream 101 -> active_streams must remain 1 (NOT 0).
+        sendFrame(101, /*headerOnly=*/false, /*lastChunk=*/true);
+
+        // Wait until test asserts active_streams == 1 while stream 102 is still open.
+        (void)releaseStream2Future.wait_for(2s);
+        sendFrame(102, /*headerOnly=*/false, /*lastChunk=*/true);
+        sock.close(bec);
+    });
+
+    TransportOptions opts;
+    opts.socketPath = socketPath;
+    opts.requestTimeout = 2s;
+    opts.headerTimeout = 2s;
+    opts.bodyTimeout = 2s;
+    opts.poolEnabled = true;
+
+    auto pool = AsioConnectionPool::get_or_create(opts);
+    auto fut = boost::asio::co_spawn(GlobalIOContext::global_executor(), pool->acquire(),
+                                     boost::asio::use_future);
+    REQUIRE(fut.wait_for(2s) == std::future_status::ready);
+    auto connRes = fut.get();
+    REQUIRE(connRes);
+    auto conn = connRes.value();
+
+    auto p1 = std::make_shared<AsioConnection::void_promise_t>();
+    auto f1 = p1->get_future();
+    auto p2 = std::make_shared<AsioConnection::void_promise_t>();
+    auto f2 = p2->get_future();
+    std::promise<void> h2Seen;
+    auto h2SeenFut = h2Seen.get_future();
+
+    {
+        std::lock_guard<std::mutex> lk(conn->handlers_mutex);
+        AsioConnection::Handler h1;
+        h1.streaming.emplace([](const Response&) {}, [](const Response&, bool) { return true; },
+                             [](const yams::Error&) {}, []() {});
+        h1.streaming->done_promise = p1;
+        conn->handlers.emplace(101, std::move(h1));
+
+        AsioConnection::Handler h2;
+        h2.streaming.emplace([&h2Seen](const Response&) { h2Seen.set_value(); },
+                             [](const Response&, bool) { return true; }, [](const yams::Error&) {},
+                             []() {});
+        h2.streaming->done_promise = p2;
+        conn->handlers.emplace(102, std::move(h2));
+    }
+
+    auto startFut =
+        boost::asio::co_spawn(GlobalIOContext::global_executor(),
+                              pool->ensure_read_loop_started(conn), boost::asio::use_future);
+    REQUIRE(startFut.wait_for(2s) == std::future_status::ready);
+    startFut.get();
+
+    REQUIRE(h2SeenFut.wait_for(2s) == std::future_status::ready);
+    REQUIRE(f1.wait_for(2s) == std::future_status::ready);
+    REQUIRE(f1.get());
+
+    // Stream 101 finished, stream 102 still active: active_streams MUST still be 1.
+    CHECK(conn->active_streams.load(std::memory_order_acquire) == 1);
+    CHECK(conn->has_active_streams());
+
+    releaseStream2Final.set_value();
+    REQUIRE(f2.wait_for(2s) == std::future_status::ready);
+    REQUIRE(f2.get());
+
+    CHECK(conn->active_streams.load(std::memory_order_acquire) == 0);
+    CHECK_FALSE(conn->has_active_streams());
+
+    pool->release(conn);
+    server_thread.join();
+    boost::system::error_code bec;
+    acceptor.close(bec);
+    fs::remove(socketPath, ec);
+    AsioConnectionPool::shutdown_all(100ms);
+#endif
 }

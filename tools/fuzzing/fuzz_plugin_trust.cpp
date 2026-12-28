@@ -44,11 +44,24 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     // Fuzz the trust list parsing (should never throw).
     auto roots = yams::daemon::plugin_trust::parseTrustList(trustBody);
 
-    // Exercise component-wise containment checks.
+    // Exercise component-wise containment checks with explicit security oracles.
     (void)yams::daemon::plugin_trust::isPathWithin(base, candidate);
     for (const auto& r : roots) {
         (void)yams::daemon::plugin_trust::isPathWithin(r, candidate);
         (void)yams::daemon::plugin_trust::isPathWithin(r, base);
+
+        // Security oracle 1: sibling prefix bypass (e.g. /trusted vs /trusted_evil) must fail.
+        if (r.is_absolute() && !r.filename().empty()) {
+            auto sibling = r.parent_path() / (r.filename().string() + "_evil");
+            if (yams::daemon::plugin_trust::isPathWithin(r, sibling)) {
+                __builtin_trap();
+            }
+            // Security oracle 2: parent-traversal escape must fail.
+            auto escaped = r / ".." / "yams_fuzz_escape";
+            if (yams::daemon::plugin_trust::isPathWithin(r, escaped)) {
+                __builtin_trap();
+            }
+        }
     }
 
     return 0;

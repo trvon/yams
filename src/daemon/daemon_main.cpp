@@ -445,6 +445,10 @@ int main(int argc, char* argv[]) {
                     "Config: refusing to start with invalid [storage.disk_pressure] settings");
                 return 1;
             }
+            if (!yams::daemon::ConfigResolver::applyStoragePacked(tomlConfig, config)) {
+                spdlog::error("Config: refusing to start with invalid [storage] packed settings");
+                return 1;
+            }
             if (!yams::daemon::ConfigResolver::applyMemorySync(tomlConfig, config)) {
                 spdlog::error("Config: refusing to start with invalid [memory_sync] settings");
                 return 1;

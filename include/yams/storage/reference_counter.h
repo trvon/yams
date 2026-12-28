@@ -25,6 +25,7 @@ namespace yams::storage {
 // Forward declarations
 class Database;
 class GarbageCollector;
+class IStorageEngine;
 class StorageEngine;
 
 // Reference counting statistics
@@ -357,7 +358,7 @@ private:
 // Garbage collector for unreferenced blocks
 class GarbageCollector {
 public:
-    GarbageCollector(ReferenceCounter& refCounter, StorageEngine& storageEngine);
+    GarbageCollector(ReferenceCounter& refCounter, IStorageEngine& storageEngine);
     ~GarbageCollector();
 
     // Delete copy, enable move
@@ -393,12 +394,16 @@ private:
 std::unique_ptr<IReferenceCounter> createReferenceCounter(ReferenceCounter::Config config);
 
 std::unique_ptr<GarbageCollector> createGarbageCollector(ReferenceCounter& refCounter,
-                                                         StorageEngine& storageEngine);
+                                                         IStorageEngine& storageEngine);
 
 // Utility functions
 Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
                                       const std::filesystem::path& storagePath,
                                       const std::filesystem::path& manifestsPath = {},
+                                      const std::filesystem::path& metadataDbPath = {});
+
+Result<void> rebuildReferenceDatabase(const std::filesystem::path& dbPath,
+                                      const IStorageEngine& storageEngine,
                                       const std::filesystem::path& metadataDbPath = {});
 
 } // namespace yams::storage

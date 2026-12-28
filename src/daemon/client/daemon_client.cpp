@@ -1,7 +1,9 @@
+#include "async_timeout.hpp"
 #include "daemon_client_helpers.hpp"
 #include <yams/common/fs_utils.h>
 #include <yams/common/string_utils.h>
 #include <yams/compression/framed_payload.h>
+#include <yams/core/fsm_helpers.h>
 #include <yams/daemon/client/asio_connection_pool.h>
 #include <yams/daemon/client/asio_transport.h>
 #include <yams/daemon/client/await_result_sync.h>
@@ -197,26 +199,62 @@ computeInitializingRetryDelay(const std::optional<ErrorResponse::RetryInfo>& ret
 // Implementation class
 class DaemonClient::Impl {
 public:
+    enum class LifecycleState : std::uint8_t { Ready, Disconnected, ShuttingDown };
+
     explicit Impl(const ClientConfig& config)
         : config_(config), headerTimeout_(config.headerTimeout), bodyTimeout_(config.bodyTimeout) {}
 
     ~Impl() = default;
 
     // Mark as shutting down - checked by coroutines to exit early
-    void markShuttingDown() { shutting_down_.store(true, std::memory_order_release); }
-    bool isShuttingDown() const { return shutting_down_.load(std::memory_order_acquire); }
+    void markShuttingDown() {
+        lifecycle_.store(LifecycleState::ShuttingDown, std::memory_order_release);
+    }
+    bool isShuttingDown() const {
+        return lifecycle_.load(std::memory_order_acquire) == LifecycleState::ShuttingDown;
+    }
+    bool isDisconnected() const {
+        return lifecycle_.load(std::memory_order_acquire) == LifecycleState::Disconnected;
+    }
+    void markConnected() {
+        (void)lifecycle_.transitionIf(
+            [](LifecycleState s) { return s != LifecycleState::ShuttingDown; },
+            LifecycleState::Ready);
+    }
+    void markDisconnected() {
+        (void)lifecycle_.transitionIf(
+            [](LifecycleState s) { return s != LifecycleState::ShuttingDown; },
+            LifecycleState::Disconnected);
+    }
 
     ClientConfig config_;
     std::shared_ptr<IClientTransport> transport_;
     ClientTransportMode resolvedTransportMode_{ClientTransportMode::Socket};
+    mutable std::mutex transportMutex_;
     std::chrono::milliseconds headerTimeout_{30000}; // 30s default
     std::chrono::milliseconds bodyTimeout_{60000};   // 60s default
     TransportOptions transportOptions_;
     std::shared_ptr<AsioConnectionPool> pool_;
-    bool explicitly_disconnected_{false};    // Track explicit disconnect() calls
-    std::atomic<bool> shutting_down_{false}; // Set when DaemonClient is being destroyed
+    yams::core::AtomicFsm<LifecycleState> lifecycle_{LifecycleState::Ready};
+
+    std::shared_ptr<AsioConnectionPool> poolSnapshot() const {
+        std::lock_guard<std::mutex> lk(transportMutex_);
+        return pool_;
+    }
+
+    void shutdownOwnedPool() {
+        auto pool = poolSnapshot();
+        if (pool && !pool->is_shared()) {
+            pool->shutdown();
+        }
+    }
 
     void refresh_transport() {
+        std::lock_guard<std::mutex> lk(transportMutex_);
+        refresh_transport_locked();
+    }
+
+    void refresh_transport_locked() {
         if (transport_) {
             pool_.reset();
             return;
@@ -333,29 +371,30 @@ DaemonClient::~DaemonClient() {
     // when they resume, preventing use-after-free crashes
     if (pImpl) {
         pImpl->markShuttingDown();
-    }
-    // Only shut down non-shared pools. Shared pools (from the registry) may be
-    // in use by other clients and will be cleaned up by shutdown_all() or when
-    // the io_context is reset.
-    if (pImpl && pImpl->pool_ && !pImpl->pool_->is_shared()) {
-        pImpl->pool_->shutdown();
+        pImpl->shutdownOwnedPool();
     }
 }
 
 DaemonClient::DaemonClient(DaemonClient&&) noexcept = default;
 DaemonClient& DaemonClient::operator=(DaemonClient&&) noexcept = default;
 
+const ClientConfig& DaemonClient::clientConfig() const {
+    return pImpl->config_;
+}
+
 void DaemonClient::setHeaderTimeout(std::chrono::milliseconds timeout) {
     if (pImpl) {
+        std::lock_guard<std::mutex> lk(pImpl->transportMutex_);
         pImpl->headerTimeout_ = timeout;
-        pImpl->refresh_transport();
+        pImpl->refresh_transport_locked();
     }
 }
 
 void DaemonClient::setBodyTimeout(std::chrono::milliseconds timeout) {
     if (pImpl) {
+        std::lock_guard<std::mutex> lk(pImpl->transportMutex_);
         pImpl->bodyTimeout_ = timeout;
-        pImpl->refresh_transport();
+        pImpl->refresh_transport_locked();
     }
 }
 
@@ -528,7 +567,7 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
     // Capture shared_ptr to extend Impl lifetime across co_await suspension points
     auto impl = pImpl;
     if (impl->transport_) {
-        impl->explicitly_disconnected_ = false;
+        impl->markConnected();
         co_return Result<void>();
     }
     // Async variant using adapter's connect helper and timers; avoids blocking sleeps
@@ -551,53 +590,18 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
         boost::asio::local::stream_protocol::socket sock(ex);
         boost::asio::local::stream_protocol::endpoint ep(socketPath.string());
         try {
-            // Race connect against timeout using async_initiate (no experimental APIs)
-            using ConnectResult = std::tuple<boost::system::error_code>;
-            using RaceResult = std::variant<ConnectResult, bool>;
+            auto connect_result = co_await detail::asyncWithTimeout<boost::system::error_code>(
+                ex, timeout, [&sock, &ep](auto complete) mutable {
+                    sock.async_connect(
+                        ep, [complete = std::move(complete)](
+                                const boost::system::error_code& ec) mutable { complete(ec); });
+                });
 
-            auto connect_result = co_await boost::asio::async_initiate<
-                decltype(use_awaitable), void(std::exception_ptr, RaceResult)>(
-                [&sock, &ep, ex, timeout](auto handler) mutable {
-                    auto completed = std::make_shared<std::atomic<bool>>(false);
-                    auto timer = std::make_shared<boost::asio::steady_timer>(ex);
-                    timer->expires_after(timeout);
-
-                    using HandlerT = std::decay_t<decltype(handler)>;
-                    auto handlerPtr = std::make_shared<HandlerT>(std::move(handler));
-                    auto completion_exec = boost::asio::get_associated_executor(*handlerPtr, ex);
-
-                    timer->async_wait([completed, handlerPtr, completion_exec](
-                                          const boost::system::error_code& ec) mutable {
-                        if (ec == boost::asio::error::operation_aborted)
-                            return;
-                        if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                            boost::asio::post(
-                                completion_exec, [h = std::move(*handlerPtr)]() mutable {
-                                    std::move(h)(std::exception_ptr{},
-                                                 RaceResult(std::in_place_index<1>, true));
-                                });
-                        }
-                    });
-
-                    sock.async_connect(ep, [timer, completed, handlerPtr, completion_exec](
-                                               const boost::system::error_code& ec) mutable {
-                        if (!completed->exchange(true, std::memory_order_acq_rel)) {
-                            timer->cancel();
-                            boost::asio::post(completion_exec, [h = std::move(*handlerPtr),
-                                                                ec]() mutable {
-                                std::move(h)(std::exception_ptr{},
-                                             RaceResult(std::in_place_index<0>, ConnectResult{ec}));
-                            });
-                        }
-                    });
-                },
-                use_awaitable);
-
-            if (connect_result.index() == 1) {
+            if (!connect_result.has_value()) {
                 co_return Error{ErrorCode::Timeout, "Connection timeout"};
             }
 
-            auto& [ec] = std::get<0>(connect_result);
+            const auto ec = *connect_result;
             if (ec) {
                 co_return Error{ErrorCode::NetworkError, ec.message()};
             }
@@ -625,11 +629,11 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
             auto r = co_await try_connect(impl->config_.connectTimeout);
             if (r) {
                 updateSocketHealthCache(socketPath, true);
-                // Clear explicitly disconnected flag on successful connection
-                impl->explicitly_disconnected_ = false;
+                impl->markConnected();
                 // Refresh transport to get a fresh pool in case the old one was shut down
                 // This handles reconnection after daemon restart
-                if (impl->pool_ && impl->pool_->is_shutdown()) {
+                auto currentPool = impl->poolSnapshot();
+                if (currentPool && currentPool->is_shutdown()) {
                     spdlog::debug(
                         "[DaemonClient::connect] pool was shutdown, refreshing transport");
                     impl->refresh_transport();
@@ -675,8 +679,7 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
         if (r) {
             spdlog::debug("Daemon started successfully after {} retries", i + 1);
             updateSocketHealthCache(socketPath, true);
-            // Clear explicitly disconnected flag on successful connection
-            impl->explicitly_disconnected_ = false;
+            impl->markConnected();
             co_return Result<void>();
         }
         steady_timer t(co_await boost::asio::this_coro::executor);
@@ -688,16 +691,12 @@ boost::asio::awaitable<Result<void>> DaemonClient::connect() {
 }
 
 void DaemonClient::disconnect() {
-    // Only shut down non-shared pools. Shared pools may be in use by other clients.
-    if (pImpl->pool_ && !pImpl->pool_->is_shared()) {
-        pImpl->pool_->shutdown();
-    }
-    pImpl->explicitly_disconnected_ = true;
+    pImpl->shutdownOwnedPool();
+    pImpl->markDisconnected();
 }
 
 bool DaemonClient::isConnected() const {
-    // If explicitly disconnected, return false until reconnect
-    if (pImpl->explicitly_disconnected_) {
+    if (pImpl->isDisconnected() || pImpl->isShuttingDown()) {
         return false;
     }
     if (pImpl->transport_) {

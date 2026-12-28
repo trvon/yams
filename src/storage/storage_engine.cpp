@@ -411,6 +411,9 @@ struct StorageEngine::Impl {
 
     explicit Impl(StorageConfig cfg)
         : config(std::move(cfg)), writeMutexPool(config.mutexPoolSize) {
+        if (config.readOnly) {
+            return;
+        }
         // Initialize storage directory
         std::error_code ec;
         if (!yams::common::ensureDirectories(config.basePath / "objects", ec)) {
@@ -770,6 +773,9 @@ bool StorageEngine::verifyReadsEnabled() const noexcept {
 }
 
 Result<void> StorageEngine::store(std::string_view hash, std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     // Allow manifest keys (hash.manifest) and regular hashes. Both forms must be hex-only
     // to keep sharded paths below the storage root.
     if (!isValidStorageKey(hash)) {
@@ -788,18 +794,69 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
     auto& hashMutex = pImpl->writeMutexPool.getMutex(hash);
     std::lock_guard<std::mutex> lock(hashMutex);
 
-    // Double-check after acquiring lock
-    if (std::filesystem::exists(objectPath)) {
-        return {};
+    // Double-check after acquiring lock. Never trust a 0-byte truncated existing object for
+    // non-empty data, and when verifyReads is enabled heal bit-rotted existing objects on re-store.
+    bool healExisting = false;
+    uint64_t existingSize = 0;
+    std::error_code existsEc;
+    const bool pathExists = std::filesystem::exists(objectPath, existsEc);
+    if (existsEc) {
+        pImpl->stats.failedOperations.fetch_add(1);
+        return Error{ErrorCode::IOError, "Failed to check object path: " + existsEc.message()};
+    }
+    if (pathExists) {
+        std::error_code szEc;
+        existingSize = std::filesystem::file_size(objectPath, szEc);
+        if (szEc || (existingSize == 0 && !data.empty())) {
+            spdlog::warn("Healing truncated/unreadable CAS object {} (existingSize={}, newSize={})",
+                         hash, existingSize, data.size());
+            if (szEc) {
+                existingSize = 0;
+            }
+            healExisting = true;
+        } else if (pImpl->config.verifyReads && !hash.ends_with(".manifest")) {
+            std::ifstream existingFile(objectPath, std::ios::binary);
+            std::vector<std::byte> storedBytes(static_cast<size_t>(existingSize));
+            if (!existingFile || !existingFile.read(reinterpret_cast<char*>(storedBytes.data()),
+                                                    static_cast<std::streamsize>(existingSize))) {
+                spdlog::warn("Healing unreadable CAS object {}", hash);
+                healExisting = true;
+            } else {
+                auto contentBytes = bytesForContentHash(storedBytes);
+                if (!contentBytes ||
+                    crypto::SHA256Hasher::hash(std::span<const std::byte>(
+                        contentBytes.value().data(), contentBytes.value().size())) != hash) {
+                    spdlog::warn("Healing corrupted CAS object {} during store()", hash);
+                    healExisting = true;
+                }
+            }
+        }
+        if (!healExisting) {
+            return {};
+        }
     }
 
-    // Perform atomic write
-    auto result = atomicWrite(objectPath, data);
+    // Perform atomic write (overwrite when healing a damaged existing object)
+    auto result = atomicWrite(objectPath, data, /*treatExistingAsSuccess=*/!healExisting);
 
     if (result) {
-        // Update statistics
-        pImpl->stats.totalObjects.fetch_add(1);
-        pImpl->stats.totalBytes.fetch_add(data.size());
+        // Update statistics without double-counting totalObjects when healing an existing file.
+        if (!healExisting) {
+            pImpl->stats.totalObjects.fetch_add(1);
+            pImpl->stats.totalBytes.fetch_add(data.size());
+        } else if (data.size() >= existingSize) {
+            pImpl->stats.totalBytes.fetch_add(data.size() - existingSize);
+        } else {
+            const uint64_t delta = existingSize - data.size();
+            uint64_t cur = pImpl->stats.totalBytes.load(std::memory_order_relaxed);
+            while (cur > 0) {
+                const uint64_t next = (cur > delta) ? (cur - delta) : 0;
+                if (pImpl->stats.totalBytes.compare_exchange_weak(cur, next,
+                                                                  std::memory_order_relaxed)) {
+                    break;
+                }
+            }
+        }
         pImpl->stats.writeOperations.fetch_add(1);
         spdlog::debug("Stored object {} ({} bytes)", hash, data.size());
     } else {
@@ -810,6 +867,9 @@ Result<void> StorageEngine::store(std::string_view hash, std::span<const std::by
 }
 
 Result<void> StorageEngine::replace(std::string_view hash, std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     if (!isValidStorageKey(hash)) {
         spdlog::error(
             "Invalid storage key for replace: expected hex hash or hex hash manifest, got '{}'",
@@ -861,6 +921,9 @@ Result<void> StorageEngine::replace(std::string_view hash, std::span<const std::
 
 Result<void> StorageEngine::replaceIfExists(std::string_view hash,
                                             std::span<const std::byte> data) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     if (!isValidStorageKey(hash)) {
         spdlog::error("Invalid storage key for replaceIfExists: expected hex hash or hex hash "
                       "manifest, got '{}'",
@@ -918,6 +981,10 @@ std::vector<Result<void>> StorageEngine::storeBatch(
     const std::vector<std::pair<std::string, std::vector<std::byte>>>& items) {
     if (items.empty())
         return {};
+    if (pImpl->config.readOnly) {
+        return std::vector<Result<void>>(
+            items.size(), Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"});
+    }
 
     std::vector<Result<void>> results(items.size());
     const std::size_t maxConfiguredWriters =
@@ -1161,6 +1228,9 @@ Result<bool> StorageEngine::exists(std::string_view hash) const noexcept {
 }
 
 Result<void> StorageEngine::remove(std::string_view hash) {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     // Allow manifest keys (hash.manifest) and regular hashes. Both forms must be hex-only
     // to keep sharded paths below the storage root.
     if (!isValidStorageKey(hash)) {
@@ -1214,6 +1284,11 @@ Result<void> StorageEngine::remove(std::string_view hash) {
         }
         return Error{ErrorCode::IOError, "Object was not removed"};
     }
+    if (pImpl->config.fsyncBeforeRename) {
+        if (!fsyncDirectory(objectPath.parent_path())) {
+            spdlog::warn("Failed to fsync parent directory after removing {}", hash);
+        }
+    }
 
     // Update statistics using saturating subtraction to prevent underflow
     core::saturating_sub(pImpl->stats.totalObjects, uint64_t{1});
@@ -1223,6 +1298,37 @@ Result<void> StorageEngine::remove(std::string_view hash) {
     spdlog::debug("Removed object {} ({} bytes)", hash, fileSize);
 
     return {};
+}
+
+Result<IStorageEngine::BlockSizeInfo> StorageEngine::getBlockSizes(std::string_view hash) const {
+    if (!isValidStorageKey(hash)) {
+        return Error{ErrorCode::InvalidArgument, "Invalid hash format"};
+    }
+    const auto objectPath = getObjectPath(hash);
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(objectPath, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            return Error{ErrorCode::ChunkNotFound, "Object not found"};
+        }
+        return Error{ErrorCode::IOError, ec.message()};
+    }
+    const uint64_t stored = static_cast<uint64_t>(sz);
+    if (stored < compression::CompressionHeader::SIZE) {
+        return BlockSizeInfo{stored, stored, false};
+    }
+    std::ifstream in(objectPath, std::ios::binary);
+    if (!in) {
+        return Error{ErrorCode::IOError,
+                     "Failed to open storage object for header probe: " + objectPath.string()};
+    }
+    std::array<std::byte, compression::CompressionHeader::SIZE> hdrBuf{};
+    in.read(reinterpret_cast<char*>(hdrBuf.data()), static_cast<std::streamsize>(hdrBuf.size()));
+    if (in.gcount() != static_cast<std::streamsize>(hdrBuf.size())) {
+        return Error{ErrorCode::IOError,
+                     "Short read probing storage object header: " + objectPath.string()};
+    }
+    return classifyBlockSizes(stored, hdrBuf);
 }
 
 Result<uint64_t> StorageEngine::getBlockSize(std::string_view hash) const {
@@ -1372,6 +1478,7 @@ Result<std::vector<std::string>> StorageEngine::list(std::string_view prefix) co
     }
 
     std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
     return keys;
 }
 
@@ -1466,6 +1573,9 @@ Result<void> StorageEngine::verify() const {
 }
 
 Result<void> StorageEngine::compact() {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     spdlog::debug("Starting storage compaction");
 
     // Serialize with store/remove so empty shard pruning cannot race target parent creation.
@@ -1500,6 +1610,9 @@ Result<void> StorageEngine::compact() {
 }
 
 Result<void> StorageEngine::cleanupTempFiles() {
+    if (pImpl->config.readOnly) {
+        return Error{ErrorCode::PermissionDenied, "StorageEngine is read-only"};
+    }
     spdlog::debug("Cleaning up temporary files...");
 
     auto cleaned = cleanupStaleTempFiles(pImpl->config.basePath / "temp");

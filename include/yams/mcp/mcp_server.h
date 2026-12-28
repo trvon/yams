@@ -12,6 +12,7 @@
 #include <yams/app/services/retrieval_service.h>
 #include <yams/cli/daemon_helpers.h>
 #endif
+#include <yams/core/fsm_helpers.h>
 #include <yams/core/types.h>
 #include <yams/mcp/error_handling.h>
 #include <yams/mcp/mode_router.h>
@@ -117,21 +118,8 @@ private:
     std::atomic<bool>* externalShutdown_{nullptr};
     std::atomic<size_t> errorCount_{0};
 
-    // Receive poll timeout (ms). Default 500ms; configurable via env YAMS_MCP_RECV_TIMEOUT_MS.
-    int recvTimeoutMs_{500};
-
     // Mutex for thread-safe output operations (sending only) - instance member for proper RAII
     mutable std::mutex outMutex_;
-    // Outbound writer queue + thread to avoid blocking on stdout writes
-    std::mutex queueMutex_;
-    std::condition_variable queueCv_;
-    std::deque<std::string> outQueue_;
-    std::thread writerThread_;
-    std::atomic<bool> writerRunning_{false};
-    void writerLoop();
-
-    // Helper for non-blocking stdin check
-    bool isInputAvailable(int timeoutMs = 100) const;
 
     void sendSerialized(const std::string& payload);
 
@@ -151,11 +139,26 @@ public:
               const std::optional<boost::asio::any_io_executor>& executor = std::nullopt);
     ~MCPServer();
 
+    enum class LifecycleState : std::uint8_t {
+        Idle,
+        Running,
+        ShutdownRequested,
+        Stopping,
+        Stopped
+    };
+
     void start();
     // Async variant (preferred) when transport supports async stdio
     boost::asio::awaitable<void> startAsync();
     void stop();
-    bool isRunning() const { return running_.load(); }
+    bool isRunning() const {
+        const auto s = lifecycle_.load(std::memory_order_acquire);
+        return s == LifecycleState::Running || s == LifecycleState::ShutdownRequested;
+    }
+    bool isStopping() const {
+        const auto s = lifecycle_.load(std::memory_order_acquire);
+        return s == LifecycleState::Stopping || s == LifecycleState::Stopped;
+    }
 
     // Shared ownership is required because MCPServer spawns detached coroutines
     // that capture a shared_ptr to keep the server alive while work is in flight.
@@ -193,7 +196,7 @@ public:
 
 private:
     // Refactored members: No direct backend components
-    std::atomic<bool> running_{false};
+    yams::core::AtomicFsm<LifecycleState> lifecycle_{LifecycleState::Idle};
     std::unique_ptr<ITransport> transport_;
     StdioTransport* cachedStdioTransport_{nullptr}; // Cache to avoid repeated dynamic_cast
     std::unique_ptr<ToolRegistry> toolRegistry_;
@@ -201,8 +204,6 @@ private:
     // toolRegistry_ holds the composite tools (query/execute/session) exposed to clients.
     std::unique_ptr<ToolRegistry> internalRegistry_;
     std::atomic<bool>* externalShutdown_;
-    std::atomic<bool> exitRequested_{false};     // Set when handling explicit 'exit' request
-    std::atomic<bool> shutdownRequested_{false}; // Set when 'shutdown' request received
 
     // Exposed capability flags (snapshotted during initialize)
     bool cancellationSupported_{true};
@@ -219,7 +220,6 @@ private:
     std::mutex addThrottleMutex_;
     std::deque<std::function<void()>> addWaiters_;
     // Handshake state / diagnostics
-    std::atomic<int> readyClientCount_{0};
     std::atomic<bool> initializedNotificationSeen_{false};
     std::atomic<bool> earlyFeatureUse_{
         false}; // Set when client invokes feature (tools/list, tools/call) pre-initialized
@@ -253,7 +253,6 @@ private:
     std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> cancelTokens_;
     std::unordered_map<std::string, std::shared_ptr<ActiveRequestSlot>> activeRequestSlots_;
     std::atomic<std::size_t> activeRequestCount_{0};
-    std::atomic<bool> stopping_{false};
     std::condition_variable shutdownDrainCv_;
     std::chrono::milliseconds toolCallTimeout_{std::chrono::seconds(30)};
     std::chrono::milliseconds stopDrainTimeout_{std::chrono::seconds(2)};
@@ -308,6 +307,7 @@ private:
     void markClientInitialized(); // Accept canonical and compatibility initialized notifications
     // Cancellation helpers
     void registerCancelable(const nlohmann::json& id);
+    void unregisterCancelable(const nlohmann::json& id);
     void cancelRequest(const nlohmann::json& id);
     bool isCanceled(const nlohmann::json& id) const;
     // Capability builder
@@ -354,7 +354,8 @@ private:
 
     // Notification routing for HTTP mode
     static thread_local std::string tlsSessionId_;
-    std::function<void(const std::string&, const nlohmann::json&)> httpPublisher_;
+    static thread_local std::function<void(const std::string&, const nlohmann::json&)>
+        tlsHttpPublisher_;
 
     // Telemetry counters (FSM-integrated)
     std::atomic<uint64_t> telemetrySentBytes_{0};

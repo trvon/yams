@@ -845,6 +845,7 @@ public:
     SessionHandler handler;
     boost::asio::io_context io;
     std::unique_ptr<Tcp::acceptor> acceptor;
+    std::atomic<std::uint16_t> boundPort{0};
     struct SessionWorker {
         std::thread thread;
         std::shared_ptr<std::atomic<bool>> completed;
@@ -936,6 +937,9 @@ public:
             // NOLINTNEXTLINE(bugprone-unused-return-value) -- error is checked immediately.
             candidate->listen(boost::asio::socket_base::max_listen_connections, error);
             if (!error) {
+                boost::system::error_code epErr;
+                const auto localEp = candidate->local_endpoint(epErr);
+                boundPort.store(epErr ? 0 : localEp.port(), std::memory_order_release);
                 acceptor = std::move(candidate);
                 break;
             }
@@ -1183,6 +1187,7 @@ public:
             std::lock_guard<std::mutex> lock(sessionsMutex);
             activeSessions.clear();
         }
+        boundPort.store(0, std::memory_order_release);
         acceptor.reset();
     }
 };
@@ -1196,12 +1201,7 @@ Result<void> P2pListener::start() {
     return impl_->start();
 }
 std::uint16_t P2pListener::boundPort() const {
-    if (!impl_ || !impl_->acceptor) {
-        return 0;
-    }
-    boost::system::error_code error;
-    const auto endpoint = impl_->acceptor->local_endpoint(error);
-    return error ? 0 : endpoint.port();
+    return impl_ ? impl_->boundPort.load(std::memory_order_acquire) : 0;
 }
 void P2pListener::stop() noexcept {
     if (impl_) {

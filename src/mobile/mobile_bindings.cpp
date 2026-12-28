@@ -242,13 +242,19 @@ yams_mobile_status validate_config_header(const yams_mobile_context_config* conf
         set_last_error("yams_mobile_context_config.reserved must be zero");
         return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
     }
-    if (config->flags != 0U) {
-        set_last_error("yams_mobile_context_config.flags must be zero");
+    constexpr uint32_t kSupportedContextFlags = YAMS_MOBILE_FLAG_PACKED_STORAGE;
+    if ((config->flags & ~kSupportedContextFlags) != 0U) {
+        set_last_error("yams_mobile_context_config.flags uses unsupported bits");
         return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
     }
     if (config->backend_mode != YAMS_MOBILE_BACKEND_EMBEDDED &&
         config->backend_mode != YAMS_MOBILE_BACKEND_DAEMON) {
         set_last_error("yams_mobile_context_config.backend_mode must be embedded or daemon");
+        return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
+    }
+    if (config->backend_mode == YAMS_MOBILE_BACKEND_DAEMON &&
+        (config->flags & YAMS_MOBILE_FLAG_PACKED_STORAGE) != 0U) {
+        set_last_error("YAMS_MOBILE_FLAG_PACKED_STORAGE is only supported in embedded mode");
         return YAMS_MOBILE_STATUS_INVALID_ARGUMENT;
     }
     return YAMS_MOBILE_STATUS_OK;
@@ -1285,12 +1291,15 @@ YAMS_MOBILE_API yams_mobile_status yams_mobile_context_create(
             }
 
             // Content store — enable Zstd level 5 + deduplication for mobile storage efficiency.
+            const bool packedStorage =
+                (ctx->state.config.flags & YAMS_MOBILE_FLAG_PACKED_STORAGE) != 0U;
             yams::api::ContentStoreBuilder builder;
             auto storeRes = builder.withStoragePath(ctx->state.config.storage_directory)
                                 .withCompression(true)
                                 .withCompressionType("zstd")
                                 .withCompressionLevel(5)
                                 .withDeduplication(true)
+                                .withPackedStorage(packedStorage)
                                 .build();
             if (!storeRes) {
                 set_last_error(storeRes.error().message);

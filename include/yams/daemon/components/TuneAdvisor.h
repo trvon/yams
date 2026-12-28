@@ -153,15 +153,24 @@ public:
     // constructor fails before commit, one waiter takes ownership and initializes instead.
     class ConfiguredOverrideLifecycleLease {
     public:
+        enum class LeaseState : std::uint8_t {
+            Released,
+            Secondary,
+            PrimaryInitializing,
+            PrimaryCommitted
+        };
+
         ConfiguredOverrideLifecycleLease() {
             std::unique_lock lock(TuneAdvisor::configuredOverrideLifecycleMutex());
             TuneAdvisor::configuredOverrideLifecycleCv().wait(
                 lock, [] { return !TuneAdvisor::configuredOverrideLifecycleInitializing(); });
             auto& count = TuneAdvisor::configuredOverrideLifecycleCount();
-            primary_ = count == 0;
-            if (primary_) {
+            if (count == 0) {
+                state_ = LeaseState::PrimaryInitializing;
                 TuneAdvisor::configuredOverrideLifecycleInitializing() = true;
                 TuneAdvisor::resetPostIngestRuntimeStateForNewLifecycle();
+            } else {
+                state_ = LeaseState::Secondary;
             }
             ++count;
         }
@@ -171,36 +180,38 @@ public:
         ConfiguredOverrideLifecycleLease&
         operator=(const ConfiguredOverrideLifecycleLease&) = delete;
 
-        [[nodiscard]] bool ownsInitialization() const noexcept { return primary_; }
+        [[nodiscard]] bool ownsInitialization() const noexcept {
+            return state_ == LeaseState::PrimaryInitializing ||
+                   state_ == LeaseState::PrimaryCommitted;
+        }
         void release() noexcept {
             std::lock_guard lock(TuneAdvisor::configuredOverrideLifecycleMutex());
-            if (!active_) {
+            if (state_ == LeaseState::Released) {
                 return;
             }
-            active_ = false;
+            const bool wasPrimaryInitializing = (state_ == LeaseState::PrimaryInitializing);
+            state_ = LeaseState::Released;
             auto& count = TuneAdvisor::configuredOverrideLifecycleCount();
             if (count > 0) {
                 --count;
             }
-            if (primary_ && !committed_) {
+            if (wasPrimaryInitializing) {
                 TuneAdvisor::configuredOverrideLifecycleInitializing() = false;
                 TuneAdvisor::configuredOverrideLifecycleCv().notify_all();
             }
         }
         void commitInitialization() noexcept {
-            if (!primary_ || committed_) {
+            std::lock_guard lock(TuneAdvisor::configuredOverrideLifecycleMutex());
+            if (state_ != LeaseState::PrimaryInitializing) {
                 return;
             }
-            std::lock_guard lock(TuneAdvisor::configuredOverrideLifecycleMutex());
-            committed_ = true;
+            state_ = LeaseState::PrimaryCommitted;
             TuneAdvisor::configuredOverrideLifecycleInitializing() = false;
             TuneAdvisor::configuredOverrideLifecycleCv().notify_all();
         }
 
     private:
-        bool primary_{false};
-        bool committed_{false};
-        bool active_{true};
+        LeaseState state_{LeaseState::Released};
     };
 
     static std::uint64_t configuredOverridesVersion() noexcept;
