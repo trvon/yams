@@ -76,10 +76,10 @@ src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environ
 src/storage/reference_counter.cpp:61:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:108:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:263:portability/path-cstr # std::string filename, not filesystem::path
-src/storage/s3_signer.cpp:73:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:150:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:152:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:154:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:68:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:145:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:147:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:149:portability/env-read # reviewed raw environment read
 src/vector/sqlite_vec_schema_conn.cpp:351:portability/path-cstr # std::string filename, not filesystem::path
 tests/benchmarks/beir_loader.h:89:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:42:portability/env-read # reviewed raw environment read

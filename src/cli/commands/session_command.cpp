@@ -9,6 +9,7 @@
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
 #include <yams/common/fs_utils.h>
+#include <yams/common/string_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/metadata/metadata_repository.h>
 
@@ -361,11 +362,7 @@ Env:
             if (!dirPrefix.empty())
                 q.pathPrefix = dirPrefix;
             if (!typeFilter.empty()) {
-                auto toLower = [](std::string s) {
-                    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-                    return s;
-                };
-                auto tf = toLower(typeFilter);
+                auto tf = yams::common::asciiToLowerCopy(typeFilter);
                 if (tf == "added")
                     q.typeFilter = yams::metadata::TreeChangeType::Added;
                 else if (tf == "modified")

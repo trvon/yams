@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <yams/common/fs_utils.h>
+#include <yams/common/string_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/config/config_migration.h>
 #include <yams/config/detail/config_parse_utils.h>
@@ -748,13 +749,7 @@ ConfigMigrator::parseTomlConfig(const fs::path& path) {
         return std::string(text);
     };
     const auto trim = [](std::string_view text) -> std::string {
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
-            text.remove_prefix(1);
-        }
-        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
-            text.remove_suffix(1);
-        }
-        return std::string(text);
+        return yams::common::trimCopy(text);
     };
     const auto bracketDelta = [](std::string_view text) -> int {
         int delta = 0;

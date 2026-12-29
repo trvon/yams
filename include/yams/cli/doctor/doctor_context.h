@@ -99,7 +99,6 @@ public:
 
     yams::config::DimensionConfig readConfigDims() const;
     bool writeConfigDims(size_t dim) const;
-    std::map<std::string, std::string> parseToml() const;
 
     // ── Storage/config diagnostics ──────────────────────────────────────────
 

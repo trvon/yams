@@ -3,6 +3,7 @@
 #include <yams/cli/plugin_util.h>
 #include <yams/cli/result_helpers.h>
 #include <yams/cli/yams_cli.h>
+#include <yams/common/string_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/daemon/client/daemon_client.h>
 
@@ -180,15 +181,9 @@ std::optional<std::filesystem::path> PluginTrust::resolveByName(const std::strin
 std::optional<std::string> PluginTrust::findOnnxPlugin(const daemon::StatusResponse* daemonStatus) {
     namespace fs = std::filesystem;
 
-    auto toLower = [](std::string s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return s;
-    };
-
     if (daemonStatus) {
         for (const auto& provider : daemonStatus->providers) {
-            const std::string lowerName = toLower(provider.name);
+            const std::string lowerName = yams::common::asciiToLowerCopy(provider.name);
             if ((lowerName.find("onnx") != std::string::npos ||
                  lowerName.find("abimodelprovider") != std::string::npos) &&
                 provider.ready && !provider.degraded) {
@@ -214,7 +209,8 @@ std::optional<std::string> PluginTrust::findOnnxPlugin(const daemon::StatusRespo
         }
         if (fs::is_regular_file(root, ec)) {
             if (plugin::hasPluginExtension(root) &&
-                toLower(root.filename().string()).find("yams_onnx_plugin") != std::string::npos) {
+                yams::common::asciiToLowerCopy(root.filename().string()).find("yams_onnx_plugin") !=
+                    std::string::npos) {
                 return root.string();
             }
             continue;
@@ -230,7 +226,8 @@ std::optional<std::string> PluginTrust::findOnnxPlugin(const daemon::StatusRespo
             if (!plugin::hasPluginExtension(path)) {
                 continue;
             }
-            if (toLower(path.filename().string()).find("yams_onnx_plugin") != std::string::npos) {
+            if (yams::common::asciiToLowerCopy(path.filename().string()).find("yams_onnx_plugin") !=
+                std::string::npos) {
                 return path.string();
             }
         }

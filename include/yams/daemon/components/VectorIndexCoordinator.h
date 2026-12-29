@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yams/core/thread_annotations.h>
 #include <yams/core/types.h>
 
 #include <atomic>
@@ -268,7 +269,7 @@ private:
     std::chrono::milliseconds checkpointWaitTimeout_{std::chrono::seconds(30)};
 
     mutable std::mutex checkpointMutex_;
-    std::shared_ptr<CheckpointAttempt> checkpointAttempt_; // guarded by checkpointMutex_
+    std::shared_ptr<CheckpointAttempt> checkpointAttempt_ YAMS_GUARDED_BY(checkpointMutex_);
     std::atomic<VectorCheckpointPhase> checkpointPhase_{VectorCheckpointPhase::Idle};
     std::atomic<uint64_t> checkpointGeneration_{0};
     std::atomic<uint64_t> checkpointRequests_{0};
