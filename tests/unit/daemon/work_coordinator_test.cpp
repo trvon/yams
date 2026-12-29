@@ -1001,7 +1001,7 @@ namespace {
 // before it releases the work guard.
 struct FailingExecutor {
     boost::asio::io_context::executor_type inner;
-    std::shared_ptr<std::atomic<bool>> fail;
+    std::shared_ptr<std::atomic<std::thread::id>> failThread;
 
     boost::asio::execution_context& query(boost::asio::execution::context_t) const noexcept {
         return inner.context();
@@ -1012,7 +1012,8 @@ struct FailingExecutor {
     FailingExecutor require(boost::asio::execution::blocking_t::never_t) const { return *this; }
 
     template <typename F> void execute(F&& f) const {
-        if (fail->load(std::memory_order_acquire)) {
+        const auto target = failThread->load(std::memory_order_acquire);
+        if (target != std::thread::id{} && std::this_thread::get_id() == target) {
             throw std::runtime_error("injected executor failure");
         }
         boost::asio::require(inner, boost::asio::execution::blocking.never)
@@ -1020,7 +1021,7 @@ struct FailingExecutor {
     }
 
     bool operator==(const FailingExecutor& other) const noexcept {
-        return inner == other.inner && fail == other.fail;
+        return inner == other.inner && failThread == other.failThread;
     }
     bool operator!=(const FailingExecutor& other) const noexcept { return !(*this == other); }
 };
@@ -1031,7 +1032,7 @@ TEST_CASE("WorkCoordinator destructor returns when stop() throws",
     auto coordinator = std::make_unique<WorkCoordinator>();
     coordinator->start(2);
 
-    auto fail = std::make_shared<std::atomic<bool>>(false);
+    auto failThread = std::make_shared<std::atomic<std::thread::id>>(std::thread::id{});
     auto started = std::make_shared<std::atomic<bool>>(false);
     auto ioCtx = coordinator->getIOContext();
     auto task = [started, ioCtx]() -> boost::asio::awaitable<void> {
@@ -1040,16 +1041,17 @@ TEST_CASE("WorkCoordinator destructor returns when stop() throws",
         timer.expires_after(1h);
         co_await timer.async_wait(boost::asio::use_awaitable);
     };
-    coordinator->spawnDetached(FailingExecutor{coordinator->getExecutor(), fail}, task());
+    coordinator->spawnDetached(FailingExecutor{coordinator->getExecutor(), failThread}, task());
     REQUIRE(
         wait_for_condition(2000ms, 1ms, [&] { return started->load(std::memory_order_acquire); }));
 
-    fail->store(true, std::memory_order_release);
-
     // Destroy on another thread so a regression fails the test instead of hanging the suite.
+    // Scope the injected executor failure to the destroyer thread so io_context worker threads
+    // finishing coroutine setup cannot trip it and call std::terminate() before stop() runs.
     auto destroyed = std::make_shared<std::promise<void>>();
     auto done = destroyed->get_future();
-    std::thread destroyer([c = std::move(coordinator), destroyed]() mutable {
+    std::thread destroyer([c = std::move(coordinator), destroyed, failThread]() mutable {
+        failThread->store(std::this_thread::get_id(), std::memory_order_release);
         c.reset();
         destroyed->set_value();
     });
