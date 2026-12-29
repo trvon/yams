@@ -1338,16 +1338,24 @@ void MCPServer::start() {
                     return;
                 }
 
-                spdlog::debug("MCP server received message: {}", request.dump());
+                if (spdlog::should_log(spdlog::level::debug)) {
+                    spdlog::debug("MCP server received message: {}", request.dump());
+                }
                 const bool isNotification = !request.contains("id");
                 auto id_val = request.value("id", json{});
                 if (!isNotification && this->isCanceled(id_val)) {
-                    spdlog::debug("Dropping response for cancelled request id={}", id_val.dump());
+                    if (spdlog::should_log(spdlog::level::debug)) {
+                        spdlog::debug("Dropping response for cancelled request id={}",
+                                      id_val.dump());
+                    }
                     return;
                 }
 
                 std::string method = request.value("method", "");
-                json params = request.value("params", json::object());
+                static const json kEmptyParams = json::object();
+                const auto paramsIt = request.find("params");
+                const json& params =
+                    (paramsIt != request.end() && !paramsIt->is_null()) ? *paramsIt : kEmptyParams;
 
                 if (isNotification) {
                     (void)this->handleRequest(request);
