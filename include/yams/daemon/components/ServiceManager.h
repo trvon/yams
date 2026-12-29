@@ -806,7 +806,7 @@ public:
     }
     void __test_setGraphQueryService(
         std::shared_ptr<app::services::IGraphQueryService> graphQueryService) {
-        graphQueryServiceOverride_ = std::move(graphQueryService);
+        graphQueryServiceOverride_.store(std::move(graphQueryService), std::memory_order_release);
     }
     void __test_setAdoptedProviderPluginName(const std::string& name) {
         embeddingLifecycle_.setAdoptedPluginName(name);
@@ -1008,9 +1008,9 @@ private:
     // All the services managed by this component
     yams::features::AtomicSharedPtr<metadata::Database> database_;
     yams::features::AtomicSharedPtr<GraphComponent> graphComponent_;
-    std::shared_ptr<app::services::IGraphQueryService> graphQueryServiceOverride_;
+    yams::features::AtomicSharedPtr<app::services::IGraphQueryService> graphQueryServiceOverride_;
     yams::features::AtomicSharedPtr<IModelProvider> modelProvider_;
-    std::shared_ptr<IModelProvider> simeonRerankerProvider_;
+    yams::features::AtomicSharedPtr<IModelProvider> simeonRerankerProvider_;
     // Static-embedding table from <dataDir>/models/static/*.smstat, loaded once (see
     // loadStaticEmbeddingTable()).
     std::shared_ptr<const simeon::StaticEmbedding> staticEmbeddingTable_;

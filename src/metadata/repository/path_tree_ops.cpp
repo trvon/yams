@@ -242,12 +242,27 @@ MetadataRepository::accumulatePathTreeCentroid(int64_t nodeId,
         return Result<void>();
 
     return executeQuery<void>([&](Database& db) -> Result<void> {
-        auto selectStmtResult =
-            db.prepare("SELECT centroid, centroid_weight FROM path_tree_nodes WHERE node_id = ?");
+        if (auto beginRes = repository::beginTransactionWithRetry(db); !beginRes)
+            return beginRes.error();
+
+        bool committed = false;
+        struct RollbackGuard {
+            Database& db;
+            bool& committed;
+            ~RollbackGuard() {
+                if (!committed) {
+                    (void)db.execute("ROLLBACK");
+                }
+            }
+        } rollbackGuard{db, committed};
+
+        auto selectStmtResult = db.prepareCached(
+            "SELECT centroid, centroid_weight FROM path_tree_nodes WHERE node_id = ?");
         if (!selectStmtResult)
             return selectStmtResult.error();
 
-        auto selectStmt = std::move(selectStmtResult).value();
+        auto selectStmtHolder = std::move(selectStmtResult).value();
+        auto& selectStmt = *selectStmtHolder;
         if (auto bindNode = selectStmt.bind(1, nodeId); !bindNode)
             return bindNode.error();
 
@@ -270,6 +285,9 @@ MetadataRepository::accumulatePathTreeCentroid(int64_t nodeId,
             centroid.assign(embeddingValues.begin(), embeddingValues.end());
             currentWeight = 0;
         }
+        // Reset the SELECT cursor before executing the UPDATE/COMMIT (avoids holding WAL read
+        // mark).
+        selectStmtHolder->reset();
 
         int64_t newWeight = currentWeight + 1;
         if (currentWeight > 0) {
@@ -284,13 +302,14 @@ MetadataRepository::accumulatePathTreeCentroid(int64_t nodeId,
         }
 
         auto updateStmtResult =
-            db.prepare("UPDATE path_tree_nodes "
-                       "SET centroid = ?, centroid_weight = ?, last_updated = unixepoch() "
-                       "WHERE node_id = ?");
+            db.prepareCached("UPDATE path_tree_nodes "
+                             "SET centroid = ?, centroid_weight = ?, last_updated = unixepoch() "
+                             "WHERE node_id = ?");
         if (!updateStmtResult)
             return updateStmtResult.error();
 
-        auto updateStmt = std::move(updateStmtResult).value();
+        auto updateStmtHolder = std::move(updateStmtResult).value();
+        auto& updateStmt = *updateStmtHolder;
 
         std::span<const std::byte> blob(reinterpret_cast<const std::byte*>(centroid.data()),
                                         centroid.size() * sizeof(float));
@@ -301,7 +320,14 @@ MetadataRepository::accumulatePathTreeCentroid(int64_t nodeId,
         if (auto bindNode = updateStmt.bind(3, nodeId); !bindNode)
             return bindNode.error();
 
-        return updateStmt.execute();
+        if (auto execRes = updateStmt.execute(); !execRes)
+            return execRes.error();
+        updateStmtHolder->reset();
+
+        if (auto commitRes = db.execute("COMMIT"); !commitRes)
+            return commitRes.error();
+        committed = true;
+        return Result<void>();
     });
 }
 

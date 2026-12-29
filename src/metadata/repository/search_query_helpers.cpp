@@ -531,8 +531,16 @@ static std::string stripMatchedXmlPairs(const std::string& input) {
 }
 
 static std::string stripXmlTags(const std::string& input) {
+    // Fast path: 99.9% of queries contain no XML tags; skip scanning and regex engine completely.
+    if (input.find('<') == std::string::npos) {
+        return input;
+    }
+
     // Phase 1: strip matched pairs (tag + content between them)
     std::string result = stripMatchedXmlPairs(input);
+    if (result.find('<') == std::string::npos) {
+        return result;
+    }
 
     // Phase 2: strip remaining orphaned opening/closing tags (markup only, keep surrounding text)
     static const std::regex orphanedTag("</?[a-zA-Z_][a-zA-Z0-9_-]*>", std::regex::ECMAScript);

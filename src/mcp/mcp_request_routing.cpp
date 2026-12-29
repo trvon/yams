@@ -34,7 +34,9 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
     }
 
     if (method == "initialize") {
-        spdlog::debug("MCP handling initialize request with params: {}", params.dump());
+        if (spdlog::should_log(spdlog::level::debug)) {
+            spdlog::debug("MCP handling initialize request with params: {}", params.dump());
+        }
         auto initResult = initialize(params);
 
         spdlog::debug("MCP initialize returned: is_null={}, is_object={}, empty={}, size={}",
@@ -114,9 +116,14 @@ MCPServer::dispatchCoreMethod(const json& id, const std::string& method, const j
 #endif
         recordEarlyFeatureUse();
         const auto toolName = params.value("name", "");
-        const auto toolArgs = params.value("arguments", json::object());
+        static const json kEmptyArgs = json::object();
+        const auto argsIt = params.find("arguments");
+        const json& toolArgs =
+            (argsIt != params.end() && !argsIt->is_null()) ? *argsIt : kEmptyArgs;
         const auto progressToken = extractProgressToken(params);
-        spdlog::debug("MCP tool call: '{}' with args: {}", toolName, toolArgs.dump());
+        if (spdlog::should_log(spdlog::level::debug)) {
+            spdlog::debug("MCP tool call: '{}' with args: {}", toolName, toolArgs.dump());
+        }
         sendProgress("tool", 0.0, std::string("calling ") + toolName, progressToken);
         json raw = callTool(toolName, toolArgs);
 #ifdef TRACY_ENABLE

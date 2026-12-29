@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <new>
 #include <stdexcept>
 
 namespace yams::daemon {
@@ -35,7 +36,16 @@ uint64_t steadyNowNs() noexcept {
                                      .count());
 }
 
-struct WorkerJobSlot {
+#if defined(__APPLE__) && defined(__aarch64__)
+inline constexpr std::size_t kWorkerSlotCacheLineBytes = 128;
+#elif defined(__cpp_lib_hardware_interference_size)
+inline constexpr std::size_t kWorkerSlotCacheLineBytes =
+    std::hardware_destructive_interference_size;
+#else
+inline constexpr std::size_t kWorkerSlotCacheLineBytes = 64;
+#endif
+
+struct alignas(kWorkerSlotCacheLineBytes) WorkerJobSlot {
     std::atomic<const char*> name{nullptr};
     std::atomic<std::int64_t> startNs{0};
 };

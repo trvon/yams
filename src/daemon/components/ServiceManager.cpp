@@ -1399,7 +1399,7 @@ void ServiceManager::destroyWriteCoordinatorForShutdown() {
 
 void ServiceManager::clearCachedServiceState() {
     storeGraphComponent(std::shared_ptr<GraphComponent>{});
-    graphQueryServiceOverride_.reset();
+    graphQueryServiceOverride_.store(nullptr, std::memory_order_release);
     {
         std::lock_guard lock(contentExtractorsMutex_);
         contentExtractors_.clear();
@@ -3568,19 +3568,31 @@ ServiceManager::co_openDatabase(const std::filesystem::path& dbPath, int /*timeo
         state_.readiness.databasePhaseSince = startedAt;
     }
 
+    // Ensure `completed` always flips even if `co_openDatabase` is cancelled or throws,
+    // so the detached watchdog never outlives `ServiceManager`.
+    struct WatchdogGuard {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~WatchdogGuard() {
+            if (flag) {
+                flag->store(true, std::memory_order_release);
+            }
+        }
+    } watchdogGuard{completed};
+
     // Liveness watchdog: emits periodic progress logs so a slow cold-open on external
-    // volumes doesn't look like a hang. Terminates as soon as `completed` flips.
+    // volumes doesn't look like a hang. Terminates as soon as `completed` flips or
+    // shutdown is requested.
     boost::asio::co_spawn(
         ex,
-        [this, completed, dbPath, startedAt, ex]() -> boost::asio::awaitable<void> {
+        [this, completed, token, dbPath, startedAt, ex]() -> boost::asio::awaitable<void> {
             using namespace std::chrono_literals;
             boost::asio::steady_timer timer(ex);
-            while (!completed->load(std::memory_order_acquire)) {
+            while (!completed->load(std::memory_order_acquire) && !token.stop_requested()) {
                 timer.expires_after(5s);
                 boost::system::error_code ec;
                 co_await timer.async_wait(
                     boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-                if (completed->load(std::memory_order_acquire))
+                if (completed->load(std::memory_order_acquire) || token.stop_requested())
                     break;
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                                    std::chrono::steady_clock::now() - startedAt)
@@ -3836,12 +3848,15 @@ void ServiceManager::wireSearchEngineRuntimeAdapters(
         case RerankerSource::EmbeddingProvider:
             reranker = embeddingProvider;
             break;
-        case RerankerSource::DedicatedSimeon:
-            if (!simeonRerankerProvider_) {
-                simeonRerankerProvider_ = makeSimeonModelProvider(1024, simeonMode);
+        case RerankerSource::DedicatedSimeon: {
+            reranker = simeonRerankerProvider_.load(std::memory_order_acquire);
+            if (!reranker) {
+                std::shared_ptr<IModelProvider> created = makeSimeonModelProvider(1024, simeonMode);
+                simeonRerankerProvider_.store(created, std::memory_order_release);
+                reranker = std::move(created);
             }
-            reranker = simeonRerankerProvider_;
             break;
+        }
     }
     if (reranker && isSimeonModelProvider(*reranker)) {
         // Scoring mode only affects scoreDocuments, so setting it on the shared Simeon
@@ -4169,8 +4184,9 @@ yams::app::services::AppContext ServiceManager::getAppContext() const {
     ctx.vectorDatabase = getVectorDatabase();
     ctx.kgStore = getKgStore(); // PBI-043: tree diff KG integration
     auto graphComponent = loadGraphComponent();
-    ctx.graphQueryService = graphQueryServiceOverride_
-                                ? graphQueryServiceOverride_
+    auto graphQueryOverride = graphQueryServiceOverride_.load(std::memory_order_acquire);
+    ctx.graphQueryService = graphQueryOverride
+                                ? std::move(graphQueryOverride)
                                 : (graphComponent ? graphComponent->getQueryService() : nullptr);
     ctx.contentExtractors = getContentExtractors();
     ctx.cancellationSignal = shutdownCancellation_;
