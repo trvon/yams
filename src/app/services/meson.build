@@ -58,6 +58,7 @@ yams_app_services_lib = static_library('yams_app_services',
     'graph_scope_service.cpp',
     'prune_planner.cpp',
   ],
+  cpp_pch: 'pch/app_services_pch.hpp',
   dependencies: [
     dependency('yams_api'),
     dependency('yams_config'),

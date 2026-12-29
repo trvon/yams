@@ -19,5 +19,9 @@
 #include <variant>
 #include <vector>
 
+#if !defined(__wasi__)
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
+#endif
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
