@@ -3580,7 +3580,6 @@ ServiceManager::co_openDatabase(const std::filesystem::path& dbPath, int /*timeo
                 flag->store(true, std::memory_order_release);
             }
             if (timer) {
-                boost::system::error_code ec;
                 timer->cancel();
             }
         }
