@@ -60,6 +60,13 @@ public:
     getVectorsBatch(const std::vector<std::string>& chunk_ids) = 0;
     virtual Result<std::vector<VectorRecord>>
     getVectorsByDocument(const std::string& document_hash) = 0;
+    virtual Result<size_t> countVectorsByDocument(const std::string& document_hash) {
+        auto vectors = getVectorsByDocument(document_hash);
+        if (!vectors) {
+            return vectors.error();
+        }
+        return vectors.value().size();
+    }
     // Cursor-paged vector reads. This is a capability, not a requirement: it is deliberately not
     // pure so that adding it did not break every existing in-tree and downstream IVectorStore
     // implementation. Backends that support paging override it; the default reports NotSupported,

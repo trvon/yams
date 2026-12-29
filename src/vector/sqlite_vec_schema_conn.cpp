@@ -1241,6 +1241,10 @@ Result<void> SqliteVecBackend::deleteVectorsByDocument(const std::string& docume
     return impl_->deleteVectorsByDocument(document_hash);
 }
 
+Result<size_t> SqliteVecBackend::countVectorsByDocument(const std::string& document_hash) {
+    return impl_->countVectorsByDocument(document_hash);
+}
+
 Result<std::vector<VectorRecord>>
 SqliteVecBackend::searchSimilar(const std::vector<float>& query_embedding, size_t k,
                                 float similarity_threshold,

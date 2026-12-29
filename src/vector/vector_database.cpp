@@ -466,10 +466,10 @@ public:
         }
 
         try {
-            // Count vectors before deletion to update metrics
+            // Count vectors via lightweight SQL COUNT(*) instead of deserializing all blobs.
             size_t countToDelete = 0;
-            if (auto vectors = backend_->getVectorsByDocument(document_hash); vectors) {
-                countToDelete = vectors.value().size();
+            if (auto countRes = backend_->countVectorsByDocument(document_hash); countRes) {
+                countToDelete = countRes.value();
             }
 
             auto result = backend_->deleteVectorsByDocument(document_hash);

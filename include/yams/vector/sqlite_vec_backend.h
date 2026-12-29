@@ -128,6 +128,7 @@ public:
 
     Result<void> deleteVector(const std::string& chunk_id) override;
     Result<void> deleteVectorsByDocument(const std::string& document_hash) override;
+    Result<size_t> countVectorsByDocument(const std::string& document_hash) override;
 
     Result<std::vector<VectorRecord>>
     searchSimilar(const std::vector<float>& query_embedding, size_t k,

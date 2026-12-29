@@ -560,6 +560,7 @@ public:
     Result<void> updateVector(const std::string& chunk_id, const VectorRecord& record);
     Result<void> deleteVector(const std::string& chunk_id);
     Result<void> deleteVectorsByDocument(const std::string& document_hash);
+    Result<size_t> countVectorsByDocument(const std::string& document_hash);
     Result<std::optional<VectorRecord>> getVector(const std::string& chunk_id);
     Result<std::map<std::string, VectorRecord>>
     getVectorsBatch(const std::vector<std::string>& chunk_ids);
