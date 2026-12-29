@@ -54,52 +54,65 @@ Result<void> MetadataRepository::updateDocumentEmbeddingStatus(int64_t documentI
                                                                bool hasEmbedding,
                                                                const std::string& modelId) {
     return executeQuery<void>([&](Database& db) -> Result<void> {
+        if (auto beginRes = beginTransactionWithRetry(db); !beginRes)
+            return beginRes.error();
+        repository::ScopedRollbackGuard txGuard(db);
+
         // Check current embedding status to track changes
         bool hadEmbedding = false;
         {
-            auto checkStmt = db.prepare("SELECT COALESCE(has_embedding, 0) FROM "
-                                        "document_embeddings_status WHERE document_id = ?");
+            auto checkStmt = db.prepareCached("SELECT COALESCE(has_embedding, 0) FROM "
+                                              "document_embeddings_status WHERE document_id = ?");
             if (checkStmt) {
-                auto& stmt = checkStmt.value();
+                auto stmtHolder = std::move(checkStmt).value();
+                auto& stmt = *stmtHolder;
                 stmt.bind(1, documentId);
                 if (auto stepRes = stmt.step(); stepRes && stepRes.value()) {
                     hadEmbedding = stmt.getInt(0) != 0;
                 }
+                stmtHolder->reset();
             }
         }
 
         // Ensure the document exists
-        auto docCheckStmt = db.prepare("SELECT 1 FROM documents WHERE id = ?");
-        if (!docCheckStmt)
-            return docCheckStmt.error();
+        {
+            auto docCheckStmt = db.prepareCached("SELECT 1 FROM documents WHERE id = ?");
+            if (!docCheckStmt)
+                return docCheckStmt.error();
 
-        auto& stmt = docCheckStmt.value();
-        if (auto r = stmt.bind(1, documentId); !r)
-            return r.error();
+            auto stmtHolder = std::move(docCheckStmt).value();
+            auto& stmt = *stmtHolder;
+            if (auto r = stmt.bind(1, documentId); !r)
+                return r.error();
 
-        auto stepResult = stmt.step();
-        if (!stepResult)
-            return stepResult.error();
-        if (!stepResult.value()) {
-            return Error{ErrorCode::NotFound, "Document not found"};
+            auto stepResult = stmt.step();
+            if (!stepResult)
+                return stepResult.error();
+            if (!stepResult.value()) {
+                return Error{ErrorCode::NotFound, "Document not found"};
+            }
+            stmtHolder->reset();
         }
 
         // Ensure model_id exists in vector_models (FK constraint)
         if (!modelId.empty()) {
-            auto ensureModelStmt = db.prepare(R"(
+            auto ensureModelStmt = db.prepareCached(R"(
                 INSERT OR IGNORE INTO vector_models (model_id, model_name, embedding_dim)
                 VALUES (?, ?, 0)
             )");
             if (ensureModelStmt) {
-                auto& mstmt = ensureModelStmt.value();
+                auto mstmtHolder = std::move(ensureModelStmt).value();
+                auto& mstmt = *mstmtHolder;
                 mstmt.bind(1, modelId);
                 mstmt.bind(2, modelId); // Use model_id as name if not registered
                 (void)mstmt.execute();
+                mstmtHolder->reset();
             }
         }
 
         // Insert or update the embedding status
-        auto updateStmt = db.prepare(R"(
+        {
+            auto updateStmt = db.prepareCached(R"(
                 INSERT INTO document_embeddings_status (document_id, has_embedding, model_id, updated_at)
                 VALUES (?, ?, ?, unixepoch())
                 ON CONFLICT(document_id) DO UPDATE SET
@@ -107,20 +120,27 @@ Result<void> MetadataRepository::updateDocumentEmbeddingStatus(int64_t documentI
                     model_id = excluded.model_id,
                     updated_at = excluded.updated_at
             )");
-        if (!updateStmt)
-            return updateStmt.error();
+            if (!updateStmt)
+                return updateStmt.error();
 
-        auto& ustmt = updateStmt.value();
-        if (auto r = ustmt.bind(1, documentId); !r)
-            return r.error();
-        if (auto r = ustmt.bind(2, hasEmbedding ? 1 : 0); !r)
-            return r.error();
-        if (auto r = ustmt.bind(3, modelId.empty() ? nullptr : modelId.c_str()); !r)
-            return r.error();
+            auto ustmtHolder = std::move(updateStmt).value();
+            auto& ustmt = *ustmtHolder;
+            if (auto r = ustmt.bind(1, documentId); !r)
+                return r.error();
+            if (auto r = ustmt.bind(2, hasEmbedding ? 1 : 0); !r)
+                return r.error();
+            if (auto r = ustmt.bind(3, modelId.empty() ? nullptr : modelId.c_str()); !r)
+                return r.error();
 
-        auto execResult = ustmt.execute();
-        if (!execResult)
-            return execResult.error();
+            auto execResult = ustmt.execute();
+            if (!execResult)
+                return execResult.error();
+            ustmtHolder->reset();
+        }
+
+        if (auto commitRes = commitOrRollback(db); !commitRes)
+            return commitRes.error();
+        txGuard.dismiss();
 
         // Note: cachedIndexedCount_ now tracks actual FTS5 rows, not extraction success or
         // embedding status. Embedding status is tracked separately via
@@ -147,46 +167,59 @@ Result<void> MetadataRepository::updateDocumentEmbeddingStatusByHash(const std::
                                                                      bool hasEmbedding,
                                                                      const std::string& modelId) {
     return executeQuery<void>([&](Database& db) -> Result<void> {
+        if (auto beginRes = beginTransactionWithRetry(db); !beginRes)
+            return beginRes.error();
+        repository::ScopedRollbackGuard txGuard(db);
+
+        int64_t documentId = 0;
+        bool hadEmbedding = false;
         // Get document ID and previous embedding status in one query.
-        auto getIdStmt = db.prepare(R"(
-            SELECT d.id, COALESCE(des.has_embedding, 0)
-            FROM documents d
-            LEFT JOIN document_embeddings_status des ON d.id = des.document_id
-            WHERE d.sha256_hash = ?
-        )");
-        if (!getIdStmt)
-            return getIdStmt.error();
+        {
+            auto getIdStmt = db.prepareCached(R"(
+                SELECT d.id, COALESCE(des.has_embedding, 0)
+                FROM documents d
+                LEFT JOIN document_embeddings_status des ON d.id = des.document_id
+                WHERE d.sha256_hash = ?
+            )");
+            if (!getIdStmt)
+                return getIdStmt.error();
 
-        auto& stmt = getIdStmt.value();
-        if (auto r = stmt.bind(1, hash); !r)
-            return r.error();
+            auto stmtHolder = std::move(getIdStmt).value();
+            auto& stmt = *stmtHolder;
+            if (auto r = stmt.bind(1, hash); !r)
+                return r.error();
 
-        auto stepResult = stmt.step();
-        if (!stepResult)
-            return stepResult.error();
-        if (!stepResult.value()) {
-            return Error{ErrorCode::NotFound, "Document with hash not found"};
+            auto stepResult = stmt.step();
+            if (!stepResult)
+                return stepResult.error();
+            if (!stepResult.value()) {
+                return Error{ErrorCode::NotFound, "Document with hash not found"};
+            }
+
+            documentId = stmt.getInt64(0);
+            hadEmbedding = stmt.getInt(1) != 0;
+            stmtHolder->reset();
         }
-
-        int64_t documentId = stmt.getInt64(0);
-        bool hadEmbedding = stmt.getInt(1) != 0;
 
         // Ensure model_id exists in vector_models (FK constraint)
         if (!modelId.empty()) {
-            auto ensureModelStmt = db.prepare(R"(
+            auto ensureModelStmt = db.prepareCached(R"(
                 INSERT OR IGNORE INTO vector_models (model_id, model_name, embedding_dim)
                 VALUES (?, ?, 0)
             )");
             if (ensureModelStmt) {
-                auto& mstmt = ensureModelStmt.value();
+                auto mstmtHolder = std::move(ensureModelStmt).value();
+                auto& mstmt = *mstmtHolder;
                 mstmt.bind(1, modelId);
                 mstmt.bind(2, modelId); // Use model_id as name if not registered
                 (void)mstmt.execute();
+                mstmtHolder->reset();
             }
         }
 
         // Insert or update the embedding status
-        auto updateStmt = db.prepare(R"(
+        {
+            auto updateStmt = db.prepareCached(R"(
                 INSERT INTO document_embeddings_status (document_id, has_embedding, model_id, updated_at)
                 VALUES (?, ?, ?, unixepoch())
                 ON CONFLICT(document_id) DO UPDATE SET
@@ -194,20 +227,27 @@ Result<void> MetadataRepository::updateDocumentEmbeddingStatusByHash(const std::
                     model_id = excluded.model_id,
                     updated_at = excluded.updated_at
             )");
-        if (!updateStmt)
-            return updateStmt.error();
+            if (!updateStmt)
+                return updateStmt.error();
 
-        auto& ustmt = updateStmt.value();
-        if (auto r = ustmt.bind(1, documentId); !r)
-            return r.error();
-        if (auto r = ustmt.bind(2, hasEmbedding ? 1 : 0); !r)
-            return r.error();
-        if (auto r = ustmt.bind(3, modelId.empty() ? nullptr : modelId.c_str()); !r)
-            return r.error();
+            auto ustmtHolder = std::move(updateStmt).value();
+            auto& ustmt = *ustmtHolder;
+            if (auto r = ustmt.bind(1, documentId); !r)
+                return r.error();
+            if (auto r = ustmt.bind(2, hasEmbedding ? 1 : 0); !r)
+                return r.error();
+            if (auto r = ustmt.bind(3, modelId.empty() ? nullptr : modelId.c_str()); !r)
+                return r.error();
 
-        auto execResult = ustmt.execute();
-        if (!execResult)
-            return execResult.error();
+            auto execResult = ustmt.execute();
+            if (!execResult)
+                return execResult.error();
+            ustmtHolder->reset();
+        }
+
+        if (auto commitRes = commitOrRollback(db); !commitRes)
+            return commitRes.error();
+        txGuard.dismiss();
 
         // Update component-owned embedded-doc counter only on state transition.
         if (!hadEmbedding && hasEmbedding) {
