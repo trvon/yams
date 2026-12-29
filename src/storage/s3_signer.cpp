@@ -17,23 +17,18 @@
 #include <sstream>
 #include <string_view>
 
+#include <yams/common/string_utils.h>
+
 namespace yams::storage {
 
 namespace {
 
 std::string toLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return (char)std::tolower(c); });
-    return s;
+    return yams::common::asciiToLowerCopy(std::move(s));
 }
 
-std::string trimWhitespace(std::string s) {
-    const auto first = s.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) {
-        return {};
-    }
-    const auto last = s.find_last_not_of(" \t\r\n");
-    return s.substr(first, last - first + 1);
+std::string trimWhitespace(std::string_view s) {
+    return yams::common::trimCopy(s);
 }
 
 struct ParsedUrl {

@@ -172,10 +172,6 @@ bool DoctorContext::writeConfigDims(size_t dim) const {
     return yams::config::write_dimension_config(configPath(), dim);
 }
 
-std::map<std::string, std::string> DoctorContext::parseToml() const {
-    return yams::config::parse_simple_toml(configPath());
-}
-
 std::pair<size_t, std::string> DoctorContext::resolveEmbeddingDim() {
     auto resolved = vecutil::resolveEmbeddingDimension(cli_, dataDir());
     return {resolved.dimension, resolved.source};

@@ -528,14 +528,12 @@ NormalizedLookupPath normalizeLookupPath(const std::string& path) {
 }
 
 std::string classifyFileType(const std::string& mimeType, const std::string& extension) {
-    auto toLower = [](std::string in) { return yams::common::asciiToLowerCopy(std::move(in)); };
-
     std::string normalizedExt = extension;
     if (!normalizedExt.empty() && normalizedExt.front() != '.')
         normalizedExt.insert(normalizedExt.begin(), '.');
-    normalizedExt = toLower(normalizedExt);
+    normalizedExt = yams::common::asciiToLowerCopy(std::move(normalizedExt));
 
-    std::string mime = toLower(mimeType);
+    std::string mime = yams::common::asciiToLowerCopy(mimeType);
     if (mime.empty()) {
         mime = yams::detection::FileTypeDetector::getMimeTypeFromExtension(normalizedExt);
     }

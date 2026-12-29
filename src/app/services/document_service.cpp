@@ -3446,12 +3446,7 @@ public:
             // Map services::ExtractionQuery -> format::ExtractionQuery
             const auto& q = *req.extractionQuery;
             yams::extraction::format::ExtractionQuery fq;
-            auto toLower = [](std::string s) {
-                std::transform(s.begin(), s.end(), s.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                return s;
-            };
-            const std::string scope = toLower(q.scope);
+            const std::string scope = yams::common::asciiToLowerCopy(q.scope);
             if (scope == "range") {
                 fq.scope = yams::extraction::format::Scope::Range;
             } else if (scope == "section") {

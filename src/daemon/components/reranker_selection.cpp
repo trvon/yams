@@ -1,7 +1,6 @@
+#include <yams/common/string_utils.h>
 #include <yams/daemon/components/reranker_selection.h>
 
-#include <algorithm>
-#include <cctype>
 #include <string>
 #include <utility>
 
@@ -10,10 +9,7 @@ namespace yams::daemon {
 namespace {
 
 std::string toLower(std::string_view value) {
-    std::string out(value);
-    std::transform(out.begin(), out.end(), out.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return out;
+    return yams::common::asciiToLowerCopy(value);
 }
 
 RerankerChoice none(std::string warning = {}) {
