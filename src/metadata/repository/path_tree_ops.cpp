@@ -244,17 +244,7 @@ MetadataRepository::accumulatePathTreeCentroid(int64_t nodeId,
     return executeQuery<void>([&](Database& db) -> Result<void> {
         if (auto beginRes = repository::beginTransactionWithRetry(db); !beginRes)
             return beginRes.error();
-
-        bool committed = false;
-        struct RollbackGuard {
-            Database& db;
-            bool& committed;
-            ~RollbackGuard() {
-                if (!committed) {
-                    (void)db.execute("ROLLBACK");
-                }
-            }
-        } rollbackGuard{db, committed};
+        repository::ScopedRollbackGuard txGuard(db);
 
         auto selectStmtResult = db.prepareCached(
             "SELECT centroid, centroid_weight FROM path_tree_nodes WHERE node_id = ?");
@@ -326,7 +316,7 @@ MetadataRepository::accumulatePathTreeCentroid(int64_t nodeId,
 
         if (auto commitRes = db.execute("COMMIT"); !commitRes)
             return commitRes.error();
-        committed = true;
+        txGuard.dismiss();
         return Result<void>();
     });
 }

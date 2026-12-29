@@ -1010,7 +1010,8 @@ private:
     yams::features::AtomicSharedPtr<GraphComponent> graphComponent_;
     yams::features::AtomicSharedPtr<app::services::IGraphQueryService> graphQueryServiceOverride_;
     yams::features::AtomicSharedPtr<IModelProvider> modelProvider_;
-    yams::features::AtomicSharedPtr<IModelProvider> simeonRerankerProvider_;
+    std::shared_ptr<IModelProvider> simeonRerankerProvider_;
+    std::once_flag simeonRerankerProviderOnce_;
     // Static-embedding table from <dataDir>/models/static/*.smstat, loaded once (see
     // loadStaticEmbeddingTable()).
     std::shared_ptr<const simeon::StaticEmbedding> staticEmbeddingTable_;

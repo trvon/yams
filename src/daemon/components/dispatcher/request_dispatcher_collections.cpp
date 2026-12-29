@@ -19,7 +19,36 @@ namespace yams::daemon {
 
 namespace {
 std::atomic<bool> g_forceRestoreWriteFailureOnce{false};
+
+// Zero-allocation wildcard search matching '*' against any substring (replaces per-document
+// std::regex compilation).
+bool matchesWildcardPattern(std::string_view path, std::string_view pattern) {
+    if (pattern.empty()) {
+        return true;
+    }
+    std::size_t pPos = 0;
+    std::size_t sPos = 0;
+    while (pPos < pattern.size()) {
+        while (pPos < pattern.size() && pattern[pPos] == '*') {
+            ++pPos;
+        }
+        if (pPos == pattern.size()) {
+            return true;
+        }
+        std::size_t nextStar = pattern.find('*', pPos);
+        std::string_view seg = (nextStar == std::string_view::npos)
+                                   ? pattern.substr(pPos)
+                                   : pattern.substr(pPos, nextStar - pPos);
+        std::size_t found = path.find(seg, sPos);
+        if (found == std::string_view::npos) {
+            return false;
+        }
+        sPos = found + seg.size();
+        pPos = (nextStar == std::string_view::npos) ? pattern.size() : nextStar;
+    }
+    return true;
 }
+} // namespace
 
 void RequestDispatcher::__test_forceRestoreWriteFailureOnce() {
     g_forceRestoreWriteFailureOnce.store(true, std::memory_order_release);
@@ -110,42 +139,12 @@ RequestDispatcher::handleRestoreCollectionRequest(const RestoreCollectionRequest
         }
     }
 
-    // Zero-allocation wildcard search matching '*' against any substring (replaces per-document
-    // std::regex compilation).
-    auto matchesPattern = [](std::string_view path, std::string_view pattern) -> bool {
-        if (pattern.empty()) {
-            return true;
-        }
-        // Split pattern on '*' and search for literal segments in order.
-        std::size_t pPos = 0;
-        std::size_t sPos = 0;
-        while (pPos < pattern.size()) {
-            while (pPos < pattern.size() && pattern[pPos] == '*') {
-                ++pPos;
-            }
-            if (pPos == pattern.size()) {
-                return true;
-            }
-            std::size_t nextStar = pattern.find('*', pPos);
-            std::string_view seg = (nextStar == std::string_view::npos)
-                                       ? pattern.substr(pPos)
-                                       : pattern.substr(pPos, nextStar - pPos);
-            std::size_t found = path.find(seg, sPos);
-            if (found == std::string_view::npos) {
-                return false;
-            }
-            sPos = found + seg.size();
-            pPos = (nextStar == std::string_view::npos) ? pattern.size() : nextStar;
-        }
-        return true;
-    };
-
     auto shouldInclude = [&](const metadata::DocumentInfo& doc) -> bool {
         // Check include patterns
         if (!req.includePatterns.empty()) {
             bool matches = false;
             for (const auto& pattern : req.includePatterns) {
-                if (matchesPattern(doc.filePath, pattern)) {
+                if (matchesWildcardPattern(doc.filePath, pattern)) {
                     matches = true;
                     break;
                 }
@@ -156,7 +155,7 @@ RequestDispatcher::handleRestoreCollectionRequest(const RestoreCollectionRequest
 
         // Check exclude patterns
         for (const auto& pattern : req.excludePatterns) {
-            if (matchesPattern(doc.filePath, pattern)) {
+            if (matchesWildcardPattern(doc.filePath, pattern)) {
                 return false;
             }
         }
@@ -363,38 +362,11 @@ RequestDispatcher::handleRestoreSnapshotRequest(const RestoreSnapshotRequest& re
         }
     }
 
-    auto matchesPattern = [](std::string_view path, std::string_view pattern) -> bool {
-        if (pattern.empty()) {
-            return true;
-        }
-        std::size_t pPos = 0;
-        std::size_t sPos = 0;
-        while (pPos < pattern.size()) {
-            while (pPos < pattern.size() && pattern[pPos] == '*') {
-                ++pPos;
-            }
-            if (pPos == pattern.size()) {
-                return true;
-            }
-            std::size_t nextStar = pattern.find('*', pPos);
-            std::string_view seg = (nextStar == std::string_view::npos)
-                                       ? pattern.substr(pPos)
-                                       : pattern.substr(pPos, nextStar - pPos);
-            std::size_t found = path.find(seg, sPos);
-            if (found == std::string_view::npos) {
-                return false;
-            }
-            sPos = found + seg.size();
-            pPos = (nextStar == std::string_view::npos) ? pattern.size() : nextStar;
-        }
-        return true;
-    };
-
     auto shouldInclude = [&](const metadata::DocumentInfo& doc) -> bool {
         if (!req.includePatterns.empty()) {
             bool matches = false;
             for (const auto& pattern : req.includePatterns) {
-                if (matchesPattern(doc.filePath, pattern)) {
+                if (matchesWildcardPattern(doc.filePath, pattern)) {
                     matches = true;
                     break;
                 }
@@ -404,7 +376,7 @@ RequestDispatcher::handleRestoreSnapshotRequest(const RestoreSnapshotRequest& re
         }
 
         for (const auto& pattern : req.excludePatterns) {
-            if (matchesPattern(doc.filePath, pattern)) {
+            if (matchesWildcardPattern(doc.filePath, pattern)) {
                 return false;
             }
         }

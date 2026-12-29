@@ -826,20 +826,27 @@ MessageResult MCPServer::processMessage(const json& message) {
         return result.error();
     }
 
-    const auto& request = result.value();
+    auto& request = result.value();
     if (request.is_object() && request.value("method", std::string{}) == "tools/call") {
+        // Capture id before moving request into the coroutine frame so a 30s timeout cannot
+        // leave `handleRequestAsync` holding a dangling reference to a destroyed local.
+        const json requestId = request.value("id", json(nullptr));
+        auto runAsync = [this,
+                         req = std::move(request)]() -> boost::asio::awaitable<MessageResult> {
+            co_return co_await handleRequestAsync(req);
+        };
 #if defined(YAMS_WASI)
-        auto future = boost::asio::co_spawn(boost::asio::system_executor(),
-                                            handleRequestAsync(request), boost::asio::use_future);
+        auto future = boost::asio::co_spawn(boost::asio::system_executor(), std::move(runAsync),
+                                            boost::asio::use_future);
 #else
         auto future = boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
-                                            handleRequestAsync(request), boost::asio::use_future);
+                                            std::move(runAsync), boost::asio::use_future);
 #endif
         auto status = future.wait_for(std::chrono::seconds(30));
         if (status != std::future_status::ready) {
             return json{{"jsonrpc", "2.0"},
                         {"error", {{"code", -32603}, {"message", "Tool call timed out after 30s"}}},
-                        {"id", request.value("id", nullptr)}};
+                        {"id", requestId}};
         }
         return future.get();
     }

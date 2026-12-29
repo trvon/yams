@@ -3568,39 +3568,53 @@ ServiceManager::co_openDatabase(const std::filesystem::path& dbPath, int /*timeo
         state_.readiness.databasePhaseSince = startedAt;
     }
 
-    // Ensure `completed` always flips even if `co_openDatabase` is cancelled or throws,
-    // so the detached watchdog never outlives `ServiceManager`.
+    // Ensure `completed` always flips and the timer is cancelled even if `co_openDatabase`
+    // is cancelled or throws, so the detached watchdog exits immediately and never outlives
+    // `ServiceManager`.
+    auto watchdogTimer = std::make_shared<boost::asio::steady_timer>(ex);
     struct WatchdogGuard {
         std::shared_ptr<std::atomic<bool>> flag;
+        std::shared_ptr<boost::asio::steady_timer> timer;
         ~WatchdogGuard() {
             if (flag) {
                 flag->store(true, std::memory_order_release);
             }
+            if (timer) {
+                boost::system::error_code ec;
+                timer->cancel();
+            }
         }
-    } watchdogGuard{completed};
+    } watchdogGuard{completed, watchdogTimer};
 
     // Liveness watchdog: emits periodic progress logs so a slow cold-open on external
-    // volumes doesn't look like a hang. Terminates as soon as `completed` flips or
-    // shutdown is requested.
+    // volumes doesn't look like a hang. Holds a weak_ptr to ServiceManager so it can never
+    // dereference `this` after destruction even across cancellation/TOCTOU boundaries.
+    std::weak_ptr<ServiceManager> weakSelf = weak_from_this();
     boost::asio::co_spawn(
         ex,
-        [this, completed, token, dbPath, startedAt, ex]() -> boost::asio::awaitable<void> {
+        [weakSelf, completed, watchdogTimer, token, dbPath,
+         startedAt]() -> boost::asio::awaitable<void> {
             using namespace std::chrono_literals;
-            boost::asio::steady_timer timer(ex);
             while (!completed->load(std::memory_order_acquire) && !token.stop_requested()) {
-                timer.expires_after(5s);
+                watchdogTimer->expires_after(5s);
                 boost::system::error_code ec;
-                co_await timer.async_wait(
+                co_await watchdogTimer->async_wait(
                     boost::asio::redirect_error(boost::asio::use_awaitable, ec));
-                if (completed->load(std::memory_order_acquire) || token.stop_requested())
+                if (ec == boost::asio::error::operation_aborted ||
+                    completed->load(std::memory_order_acquire) || token.stop_requested()) {
                     break;
+                }
+                auto self = weakSelf.lock();
+                if (!self) {
+                    break;
+                }
                 auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                                    std::chrono::steady_clock::now() - startedAt)
                                    .count();
                 std::string phase;
                 {
-                    std::lock_guard<std::mutex> lk(state_.readiness.recoveryMutex);
-                    phase = state_.readiness.databasePhase;
+                    std::lock_guard<std::mutex> lk(self->state_.readiness.recoveryMutex);
+                    phase = self->state_.readiness.databasePhase;
                 }
                 if (phase == dbphase::kCheckingIntegrity) {
                     spdlog::info("[ServiceManager] still checking metadata integrity of '{}' "
@@ -3849,12 +3863,10 @@ void ServiceManager::wireSearchEngineRuntimeAdapters(
             reranker = embeddingProvider;
             break;
         case RerankerSource::DedicatedSimeon: {
-            reranker = simeonRerankerProvider_.load(std::memory_order_acquire);
-            if (!reranker) {
-                std::shared_ptr<IModelProvider> created = makeSimeonModelProvider(1024, simeonMode);
-                simeonRerankerProvider_.store(created, std::memory_order_release);
-                reranker = std::move(created);
-            }
+            std::call_once(simeonRerankerProviderOnce_, [this, simeonMode]() {
+                simeonRerankerProvider_ = makeSimeonModelProvider(1024, simeonMode);
+            });
+            reranker = simeonRerankerProvider_;
             break;
         }
     }
