@@ -188,14 +188,13 @@ NormalizedLegScores normalizeLegScores(const std::vector<SearchLegCandidate>& ca
     }
 
     out.scores.resize(candidates.size(), 0.0);
-    std::vector<double> sanitized(candidates.size(), 0.0);
     double minVal = std::numeric_limits<double>::infinity();
     double maxVal = -std::numeric_limits<double>::infinity();
 
     for (size_t i = 0; i < candidates.size(); ++i) {
         const double raw = candidates[i].rawScore;
         const double s = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
-        sanitized[i] = s;
+        out.scores[i] = s;
         minVal = std::min(minVal, s);
         maxVal = std::max(maxVal, s);
     }
@@ -205,12 +204,12 @@ NormalizedLegScores normalizeLegScores(const std::vector<SearchLegCandidate>& ca
 
     const double span = maxVal - minVal;
     if (span > 0.0) {
-        for (size_t i = 0; i < sanitized.size(); ++i) {
-            out.scores[i] = std::clamp((sanitized[i] - minVal) / span, 0.0, 1.0);
+        for (double& score : out.scores) {
+            score = std::clamp((score - minVal) / span, 0.0, 1.0);
         }
     } else {
-        for (size_t i = 0; i < sanitized.size(); ++i) {
-            out.scores[i] = sanitized[i] > 0.0 ? 1.0 : 0.0;
+        for (double& score : out.scores) {
+            score = score > 0.0 ? 1.0 : 0.0;
         }
     }
     return out;
