@@ -1822,6 +1822,7 @@ std::array<uint32_t, 6> TuneAdvisor::readDynamicCapsConsistent() {
         vals[3] = postEntityConcurrentDynamicCap_.load(std::memory_order_relaxed);
         vals[4] = postTitleConcurrentDynamicCap_.load(std::memory_order_relaxed);
         vals[5] = postEmbedConcurrentDynamicCap_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
         uint64_t seq2 = dynamicCapSeq_.load(std::memory_order_acquire);
         if (seq1 == seq2) {
             return vals; // Consistent read
