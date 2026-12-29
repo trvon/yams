@@ -3568,11 +3568,13 @@ ServiceManager::co_openDatabase(const std::filesystem::path& dbPath, int /*timeo
         state_.readiness.databasePhaseSince = startedAt;
     }
 
-    // Ensure `completed` always flips and the timer is cancelled even if `co_openDatabase`
-    // is cancelled or throws, so the detached watchdog exits immediately and never outlives
-    // `ServiceManager`.
-    auto watchdogTimer = std::make_shared<boost::asio::steady_timer>(ex);
+    // Ensure `completed` always flips and the timer is cancelled on the watchdog's own strand
+    // even if `co_openDatabase` is cancelled or throws (boost::asio::steady_timer is not
+    // thread-safe across threads on a multi-threaded io_context).
+    auto watchdogStrand = boost::asio::make_strand(ex);
+    auto watchdogTimer = std::make_shared<boost::asio::steady_timer>(watchdogStrand);
     struct WatchdogGuard {
+        boost::asio::strand<boost::asio::any_io_executor> strand;
         std::shared_ptr<std::atomic<bool>> flag;
         std::shared_ptr<boost::asio::steady_timer> timer;
         ~WatchdogGuard() {
@@ -3580,17 +3582,17 @@ ServiceManager::co_openDatabase(const std::filesystem::path& dbPath, int /*timeo
                 flag->store(true, std::memory_order_release);
             }
             if (timer) {
-                timer->cancel();
+                boost::asio::post(strand, [t = std::move(timer)]() { t->cancel(); });
             }
         }
-    } watchdogGuard{completed, watchdogTimer};
+    } watchdogGuard{watchdogStrand, completed, watchdogTimer};
 
     // Liveness watchdog: emits periodic progress logs so a slow cold-open on external
     // volumes doesn't look like a hang. Holds a weak_ptr to ServiceManager so it can never
     // dereference `this` after destruction even across cancellation/TOCTOU boundaries.
     std::weak_ptr<ServiceManager> weakSelf = weak_from_this();
     boost::asio::co_spawn(
-        ex,
+        watchdogStrand,
         [weakSelf, completed, watchdogTimer, token, dbPath,
          startedAt]() -> boost::asio::awaitable<void> {
             using namespace std::chrono_literals;
