@@ -2,6 +2,7 @@
 
 #include <yams/core/cpp23_features.hpp>
 #include <yams/core/fsm_helpers.h>
+#include <yams/core/thread_annotations.h>
 
 #include <atomic>
 #include <chrono>
@@ -240,16 +241,18 @@ private:
         float invNorm{0.0f};
     };
     mutable std::mutex semanticCorpusMutex_;
-    std::unordered_map<std::string, SemanticCorpusEntry> semanticCorpusCache_;
+    std::unordered_map<std::string, SemanticCorpusEntry>
+        semanticCorpusCache_ YAMS_GUARDED_BY(semanticCorpusMutex_);
     mutable std::mutex semanticNodeIdCacheMutex_;
-    std::unordered_map<std::string, std::optional<std::int64_t>> semanticNodeIdCache_;
+    std::unordered_map<std::string, std::optional<std::int64_t>>
+        semanticNodeIdCache_ YAMS_GUARDED_BY(semanticNodeIdCacheMutex_);
     // Serializes semantic relation writers. Corpus rebuild holds this across
     // clear + reconstruction; backfill holds it across missing-node discovery
     // + write so a stale discovery cannot mutate the rebuilt relation.
     std::mutex semanticGraphMutationMutex_;
     mutable std::mutex semanticGraphPendingMutex_;
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>
-        semanticGraphPendingByModel_;
+        semanticGraphPendingByModel_ YAMS_GUARDED_BY(semanticGraphPendingMutex_);
     yams::features::AtomicSharedPtr<SpscQueue<InternalEventBus::EmbedJob>> embedChannel_;
     std::vector<InternalEventBus::EmbedJob> pendingJobs_;
 };
