@@ -7,6 +7,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
 #include <boost/asio/strand.hpp>
+#include <yams/core/thread_annotations.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/AdmissionPolicy.h>
 #include <yams/daemon/components/test_hooks.h>
@@ -164,14 +165,13 @@ private:
     std::unique_ptr<boost::asio::local::stream_protocol::acceptor> proxyAcceptor_;
     std::shared_ptr<AcceptLoopState> proxyAcceptLoopState_;
     std::atomic<size_t> proxyActiveConnections_{0};
-    std::filesystem::path proxySocketPath_;
-
-    // Socket tracking
-    std::filesystem::path actualSocketPath_;
-
     // actualSocketPath_ and proxySocketPath_ are read from other threads (e.g. DaemonMetrics)
     // while being mutated during start/stop/rebuild.
     mutable std::mutex socketPathsMutex_;
+    std::filesystem::path proxySocketPath_ YAMS_GUARDED_BY(socketPathsMutex_);
+
+    // Socket tracking
+    std::filesystem::path actualSocketPath_ YAMS_GUARDED_BY(socketPathsMutex_);
 
     // Connection metrics
     std::atomic<size_t> activeConnections_{0};
@@ -195,7 +195,7 @@ private:
 
     // Track active connections for deterministic shutdown
     mutable std::mutex activeSocketsMutex_;
-    std::vector<std::weak_ptr<TrackedSocket>> activeSockets_;
+    std::vector<std::weak_ptr<TrackedSocket>> activeSockets_ YAMS_GUARDED_BY(activeSocketsMutex_);
 
     // Shared with in-flight connection handlers, which may outlive stop().
     std::shared_ptr<std::counting_semaphore<>> connectionSlots_;
