@@ -1151,6 +1151,14 @@ if catch2_dep.found()
     plugin_test_cpp_args += ['-Dyams_onnx_plugin_BUILT="' + onnx_plugin_path + '"']
   endif
 
+  yams_ort_runtime_resolution_test_lib = static_library('yams_ort_runtime_resolution_test',
+    files('../plugins/ort_runtime/ort_runtime_resolution.cpp'),
+    include_directories: incs,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_by_default: false,
+    install: false,
+  )
+
   # ONNX Runtime resolution policy (pure; no runtime needed): override >
   # configured > system > bundled > legacy, skipping incompatible API versions.
   # Fixtures use ELF/Mach-O library names; Windows resolution is the DLL search.
@@ -1158,10 +1166,10 @@ if catch2_dep.found()
     catch2_ort_runtime_resolution_exe = executable('catch2_ort_runtime_resolution',
       files(
         'unit/plugins/ort_runtime_resolution_catch2_test.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
       ),
       include_directories: incs,
       dependencies: [catch2_dep, catch2_main_dep],
+      link_with: [yams_ort_runtime_resolution_test_lib],
       install: false,
     )
     test('ort_runtime_resolution', catch2_ort_runtime_resolution_exe,
@@ -1180,20 +1188,39 @@ if catch2_dep.found()
   )
 
   if onnx_dep.found()
-    onnx_provider_test_deps = [catch2_dep, catch2_main_dep] + test_deps + onnx_dep
-    catch2_daemon_onnx_provider_exe = executable('catch2_daemon_onnx_provider',
+    onnx_provider_test_deps = [catch2_dep, catch2_main_dep] + test_deps + [onnx_dep]
+    yams_ort_runtime_loader_test_lib = static_library('yams_ort_runtime_loader_test',
+      files('../plugins/ort_runtime/ort_runtime_loader.cpp'),
+      include_directories: incs,
+      dependencies: test_deps + [onnx_dep],
+      link_with: [yams_ort_runtime_resolution_test_lib],
+      cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+      build_by_default: false,
+      install: false,
+    )
+    yams_onnx_provider_test_lib = static_library('yams_onnx_provider_test',
       files(
-        'unit/daemon/onnx_model_provider_config_test.cpp',
         '../plugins/onnx/model_provider.cpp',
         '../plugins/onnx/onnx_text_processing.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
         '../plugins/onnx/onnx_model_pool.cpp',
         '../plugins/onnx/onnx_colbert_session.cpp',
         '../src/vector/tokenizer.cpp',
       ),
       include_directories: incs,
+      dependencies: test_deps + [onnx_dep],
+      link_with: [yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
+      cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+      build_by_default: false,
+      install: false,
+    )
+
+    catch2_daemon_onnx_provider_exe = executable('catch2_daemon_onnx_provider',
+      files(
+        'unit/daemon/onnx_model_provider_config_test.cpp',
+      ),
+      include_directories: incs,
       dependencies: onnx_provider_test_deps,
+      link_with: [yams_onnx_provider_test_lib, yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       install: false,
@@ -1202,11 +1229,10 @@ if catch2_dep.found()
     catch2_gpu_provider_exe = executable('catch2_gpu_provider',
       files(
         'unit/daemon/onnx_gpu_provider_catch2_test.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
       ),
       include_directories: incs,
       dependencies: [catch2_dep, catch2_main_dep] + test_deps + [onnx_dep],
+      link_with: [yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       install: false,
@@ -1215,16 +1241,10 @@ if catch2_dep.found()
     catch2_onnx_embedding_diag_exe = executable('catch2_onnx_embedding_diag',
       files(
         'unit/daemon/onnx_embedding_diagnostic_test.cpp',
-        '../plugins/onnx/model_provider.cpp',
-        '../plugins/onnx/onnx_text_processing.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
-        '../plugins/onnx/onnx_model_pool.cpp',
-        '../plugins/onnx/onnx_colbert_session.cpp',
-        '../src/vector/tokenizer.cpp',
       ),
       include_directories: incs,
       dependencies: onnx_provider_test_deps,
+      link_with: [yams_onnx_provider_test_lib, yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       build_by_default: false,
@@ -1824,16 +1844,10 @@ if catch2_dep.found()
     catch2_onnx_model_pool_exe = executable('catch2_onnx_model_pool',
       files(
         'unit/daemon/onnx_model_pool_catch2_test.cpp',
-        '../plugins/onnx/model_provider.cpp',
-        '../plugins/onnx/onnx_text_processing.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
-        '../plugins/onnx/onnx_model_pool.cpp',
-        '../plugins/onnx/onnx_colbert_session.cpp',
-        '../src/vector/tokenizer.cpp',
       ),
       include_directories: incs,
       dependencies: onnx_provider_test_deps,
+      link_with: [yams_onnx_provider_test_lib, yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       install: false,
@@ -2281,6 +2295,19 @@ if catch2_dep.found()
     cli_test_cpp_args += ['-DYAMS_BUILD_MCP_SERVER=1']
   endif
 
+  # Compile the Catch2 cleanup listener once and link its object directly via
+  # `objects:` so static listener registration (CATCH_REGISTER_LISTENER) is
+  # never dropped by archive linkers on Linux, macOS, or Windows.
+  cli_test_cleanup_listener_lib = static_library('yams_cli_test_cleanup_listener',
+    files('unit/cli/cli_test_cleanup_listener.cpp'),
+    include_directories: incs,
+    dependencies: [catch2_dep] + test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_by_default: false,
+    install: false,
+  )
+  cli_test_cleanup_listener_objs = cli_test_cleanup_listener_lib.extract_all_objects(recursive: false)
+
   catch2_cli_common_exe = executable('catch2_cli_common',
     version_header,
     files(
@@ -2296,7 +2323,6 @@ if catch2_dep.found()
       'unit/common/test_utils_catch2_test.cpp',
       'unit/common/time_utils_catch2_test.cpp',
       'unit/common/utf8_utils_catch2_test.cpp',
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/cli_perf_trace_catch2_test.cpp',
       'unit/cli/error_hints_catch2_test.cpp',
       'unit/cli/homebrew_service_formula_catch2_test.cpp',
@@ -2311,6 +2337,7 @@ if catch2_dep.found()
       'unit/cli/time_parser_catch2_test.cpp',
       'unit/cli/version_generated_header_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2321,13 +2348,13 @@ if catch2_dep.found()
   catch2_cli_config_exe = executable('catch2_cli_config',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/cli_option_isolation_catch2_test.cpp',
     'unit/cli/retrieval_flags_catch2_test.cpp',
       'unit/cli/cli_utility_coverage_catch2_test.cpp',
       'unit/cli/config_command_catch2_test.cpp',
       'unit/cli/data_dir_resolution_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2338,9 +2365,9 @@ if catch2_dep.found()
   catch2_unified_diff_exe = executable('catch2_unified_diff',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/diff/unified_diff_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps + [dependency('yams_diff')],
     cpp_args: cli_test_cpp_args,
@@ -2351,13 +2378,13 @@ if catch2_dep.found()
   catch2_cli_commands_exe = executable('catch2_cli_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/command_registry_catch2_test.cpp',
       'unit/cli/completion_command_catch2_test.cpp',
       'unit/cli/error_format_contract_catch2_test.cpp',
       'unit/cli/exit_code_contract_catch2_test.cpp',
       'unit/cli/watch_command_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2368,7 +2395,6 @@ if catch2_dep.found()
   catch2_cli_content_commands_exe = executable('catch2_cli_content_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/add_command_stdin_catch2_test.cpp',
       'unit/cli/content_roundtrip_catch2_test.cpp',
       'unit/cli/delete_command_catch2_test.cpp',
@@ -2376,6 +2402,7 @@ if catch2_dep.found()
       'unit/cli/name_resolution_contract_catch2_test.cpp',
       'unit/cli/update_command_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2386,9 +2413,9 @@ if catch2_dep.found()
   catch2_cli_query_commands_exe = executable('catch2_cli_query_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2399,10 +2426,10 @@ if catch2_dep.found()
   catch2_cli_grep_commands_exe = executable('catch2_cli_grep_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/grep_output_contract_catch2_test.cpp',
       'unit/cli/list_time_filters_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2413,10 +2440,10 @@ if catch2_dep.found()
   catch2_cli_status_commands_exe = executable('catch2_cli_status_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/search_no_match_contract_catch2_test.cpp',
       'unit/cli/status_data_dir_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2427,9 +2454,9 @@ if catch2_dep.found()
   catch2_cli_graph_commands_exe = executable('catch2_cli_graph_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/graph_ingest_cli_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2440,12 +2467,12 @@ if catch2_dep.found()
   catch2_cli_model_plugin_exe = executable('catch2_cli_model_plugin',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/model_command_catch2_test.cpp',
       'unit/cli/plugin_command_catch2_test.cpp',
       'unit/cli/repair_command_catch2_test.cpp',
       'unit/cli/session_command_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2456,7 +2483,6 @@ if catch2_dep.found()
   catch2_cli_doctor_exe = executable('catch2_cli_doctor',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/doctor_command_catch2_test.cpp',
       'unit/cli/doctor/db_integrity_catch2_test.cpp',
       'unit/cli/doctor/dim_consistency_catch2_test.cpp',
@@ -2464,6 +2490,7 @@ if catch2_dep.found()
       'unit/cli/doctor/storage_blob_check_catch2_test.cpp',
       'unit/cli/doctor/ref_count_check_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2474,7 +2501,6 @@ if catch2_dep.found()
   catch2_cli_graph_exe = executable('catch2_cli_graph',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/graph_explore_presenter_catch2_test.cpp',
       'unit/cli/graph_helpers_catch2_test.cpp',
       'unit/cli/graph_ingest_support_catch2_test.cpp',
@@ -2482,6 +2508,7 @@ if catch2_dep.found()
       'unit/cli/graph_topology_support_catch2_test.cpp',
       'unit/cli/vector_db_util_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2492,12 +2519,12 @@ if catch2_dep.found()
   catch2_cli_daemon_exe = executable('catch2_cli_daemon',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/daemon_helpers_pool_catch2_test.cpp',
       'unit/cli/daemon_command_catch2_test.cpp',
       'unit/cli/daemon_status_render_catch2_test.cpp',
       'unit/cli/p2p_status_format_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
