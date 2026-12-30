@@ -52,15 +52,47 @@ namespace yams::daemon {
 
 namespace {
 
-std::chrono::milliseconds responsePollDelay(std::chrono::steady_clock::duration elapsed) {
-    // Most daemon request/stream responses are ready in the low-millisecond range. A fixed
-    // 10ms poll interval adds a full scheduler tick to every sequential request and dominates
-    // tight ingest loops, so poll quickly at first and back off for genuinely long operations.
-    if (elapsed < std::chrono::milliseconds(50)) {
-        return std::chrono::milliseconds(1);
+// Event-driven wakeup for one-shot IPC response promises.
+// All timer operations run strictly on `wait_strand`, so `notify()` (posted from
+// `conn->strand`) can never race with `steady_timer::async_wait` or miss a wakeup.
+struct ResponseReadySignal : std::enable_shared_from_this<ResponseReadySignal> {
+    using strand_t = boost::asio::strand<boost::asio::any_io_executor>;
+
+    explicit ResponseReadySignal(boost::asio::any_io_executor exec)
+        : wait_strand(boost::asio::make_strand(std::move(exec))) {}
+
+    strand_t wait_strand;
+    std::atomic<bool> ready{false};
+    std::optional<boost::asio::steady_timer> timer;
+
+    void notify() {
+        ready.store(true, std::memory_order_release);
+        boost::asio::post(wait_strand, [self = shared_from_this()]() {
+            if (self->timer) {
+                self->timer->cancel();
+            }
+        });
     }
-    return std::chrono::milliseconds(10);
-}
+
+    boost::asio::awaitable<void> wait_until(std::chrono::steady_clock::time_point deadline) {
+        if (ready.load(std::memory_order_acquire)) {
+            co_return;
+        }
+        co_await boost::asio::co_spawn(
+            wait_strand,
+            [self = shared_from_this(), deadline]() -> boost::asio::awaitable<void> {
+                co_await boost::asio::this_coro::throw_if_cancelled(false);
+                if (self->ready.load(std::memory_order_acquire)) {
+                    co_return;
+                }
+                self->timer.emplace(self->wait_strand, deadline);
+                [[maybe_unused]] auto [ec] = co_await self->timer->async_wait(
+                    boost::asio::as_tuple(boost::asio::use_awaitable));
+                self->timer.reset();
+            },
+            boost::asio::use_awaitable);
+    }
+};
 
 } // namespace
 
@@ -213,9 +245,11 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
         co_return Error{ErrorCode::InvalidData, "Frame build failed"};
     }
 
-    // Use promise/future for thread-safe one-shot response delivery
+    // Use promise/future for thread-safe one-shot response delivery with event-driven wakeup.
     auto response_promise = std::make_shared<AsioConnection::response_promise_t>();
     auto response_future = response_promise->get_future();
+    auto waiter_exec = co_await this_coro::executor;
+    auto ready_signal = std::make_shared<ResponseReadySignal>(waiter_exec);
 
     {
         std::lock_guard<std::mutex> lk(conn->handlers_mutex);
@@ -223,7 +257,8 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
             co_return Error{ErrorCode::ResourceExhausted, "Too many in-flight requests"};
         }
         AsioConnection::Handler h{};
-        h.unary = std::make_optional<AsioConnection::UnaryHandler>(response_promise);
+        h.unary = AsioConnection::UnaryHandler{response_promise,
+                                               [ready_signal]() { ready_signal->notify(); }};
         conn->handlers.emplace(msg.requestId, std::move(h));
     }
 
@@ -264,38 +299,43 @@ boost::asio::awaitable<Result<Response>> AsioTransportAdapter::send_request(Requ
     // Release connection after write so it can be reused while waiting for response
     inflight.releaseConnection();
 
-    // Poll future with timeout (similar to ServiceManager pattern)
+    // Event-driven wait with deadline (wakes immediately on response or cancellation).
     using namespace std::chrono_literals;
     const auto wait_start = std::chrono::steady_clock::now();
-    auto deadline = std::chrono::steady_clock::now() + opts_.requestTimeout;
-    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+    const auto deadline = wait_start + opts_.requestTimeout;
+
+    auto finish_ready = [&]() -> Result<Response> {
+        auto result = response_future.get();
+        if (!opts_.poolEnabled) {
+            pool->retire_connection(conn, "single-use request complete");
+        }
+        if (ipc_wait_trace_enabled()) {
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - wait_start)
+                                        .count();
+            if (elapsed_ms >= ipc_wait_warn_ms()) {
+                spdlog::info("[IPCWait] stage=transport.response_wait slow elapsed_ms={} "
+                             "req_id={} type={}",
+                             elapsed_ms, msg.requestId, static_cast<int>(req_type));
+            }
+        }
+        return result;
+    };
 
     while (std::chrono::steady_clock::now() < deadline) {
-        // Check cancellation at each iteration
         cs = co_await this_coro::cancellation_state;
         if (cs.cancelled() != boost::asio::cancellation_type::none) {
             co_return Error{ErrorCode::OperationCancelled, "Operation cancelled"};
         }
 
         if (response_future.wait_for(0ms) == std::future_status::ready) {
-            auto result = response_future.get();
-            if (!opts_.poolEnabled) {
-                pool->retire_connection(conn, "single-use request complete");
-            }
-            if (ipc_wait_trace_enabled()) {
-                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                            std::chrono::steady_clock::now() - wait_start)
-                                            .count();
-                if (elapsed_ms >= ipc_wait_warn_ms()) {
-                    spdlog::info("[IPCWait] stage=transport.response_wait slow elapsed_ms={} "
-                                 "req_id={} type={}",
-                                 elapsed_ms, msg.requestId, static_cast<int>(req_type));
-                }
-            }
-            co_return result;
+            co_return finish_ready();
         }
-        timer.expires_after(responsePollDelay(std::chrono::steady_clock::now() - wait_start));
-        co_await timer.async_wait(use_awaitable);
+        co_await ready_signal->wait_until(deadline);
+    }
+
+    if (response_future.wait_for(0ms) == std::future_status::ready) {
+        co_return finish_ready();
     }
 
     if (!opts_.poolEnabled) {
@@ -389,6 +429,8 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
 
         auto done_promise = std::make_shared<AsioConnection::void_promise_t>();
         auto done_future = done_promise->get_future();
+        auto waiter_exec = co_await this_coro::executor;
+        auto ready_signal = std::make_shared<ResponseReadySignal>(waiter_exec);
 
         // Track last activity so the deadline can extend when the server sends
         // keepalives or progress events (prevents premature timeout on
@@ -427,6 +469,7 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
                                 inflight.guard(onChunkWithActivity), onAttemptError,
                                 inflight.guard(onComplete));
             h.streaming->done_promise = std::move(done_promise);
+            h.streaming->on_ready = [ready_signal]() { ready_signal->notify(); };
             conn->handlers.emplace(msg.requestId, std::move(h));
         }
 
@@ -459,16 +502,18 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
         // operations from timing out while the server is still actively working.
         const auto request_timeout = opts_.requestTimeout;
         const auto stream_wait_start = std::chrono::steady_clock::now();
-        boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
 
-        auto is_timed_out = [&]() {
+        auto current_deadline = [&]() {
             auto last = std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(
                 last_activity_ns->load(std::memory_order_relaxed)));
-            return (std::chrono::steady_clock::now() - last) >= request_timeout;
+            return last + request_timeout;
+        };
+        auto is_timed_out = [&]() {
+            return std::chrono::steady_clock::now() >= current_deadline();
         };
 
+        bool should_retry = false;
         while (!is_timed_out()) {
-            // Check cancellation at each iteration
             cs = co_await this_coro::cancellation_state;
             if (cs.cancelled() != boost::asio::cancellation_type::none) {
                 forwardAttemptError();
@@ -476,42 +521,45 @@ boost::asio::awaitable<Result<void>> AsioTransportAdapter::send_request_streamin
             }
 
             if (done_future.wait_for(0ms) == std::future_status::ready) {
-                auto result = done_future.get();
-                if (!opts_.poolEnabled) {
-                    pool->retire_connection(conn, "single-use streaming request complete");
-                }
-                if (ipc_wait_trace_enabled()) {
-                    const auto elapsed_ms =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - stream_wait_start)
-                            .count();
-                    if (elapsed_ms >= ipc_wait_warn_ms()) {
-                        spdlog::info("[IPCWait] stage=transport.streaming.response_wait slow "
-                                     "elapsed_ms={} req_id={} attempt={} ok={}",
-                                     elapsed_ms, msg.requestId, attempt + 1,
-                                     static_cast<bool>(result));
-                    }
-                }
+                break;
+            }
+            co_await ready_signal->wait_until(current_deadline());
+        }
 
-                if (!result && attempt < kMaxRetries) {
-                    lastErr = result.error();
-                    const auto& err_msg = result.error().message;
-                    bool is_eof_error = err_msg.find("End of file") != std::string::npos ||
-                                        err_msg.find("Connection closed") != std::string::npos;
-
-                    if (is_eof_error) {
-                        pool->retire_connection(conn, err_msg.c_str());
-                        spdlog::debug("Connection error detected, retrying with fresh connection");
-                        break;
-                    }
+        if (done_future.wait_for(0ms) == std::future_status::ready) {
+            auto result = done_future.get();
+            if (!opts_.poolEnabled) {
+                pool->retire_connection(conn, "single-use streaming request complete");
+            }
+            if (ipc_wait_trace_enabled()) {
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - stream_wait_start)
+                                            .count();
+                if (elapsed_ms >= ipc_wait_warn_ms()) {
+                    spdlog::info("[IPCWait] stage=transport.streaming.response_wait slow "
+                                 "elapsed_ms={} req_id={} attempt={} ok={}",
+                                 elapsed_ms, msg.requestId, attempt + 1, static_cast<bool>(result));
                 }
+            }
 
+            if (!result && attempt < kMaxRetries) {
+                lastErr = result.error();
+                const auto& err_msg = result.error().message;
+                bool is_eof_error = err_msg.find("End of file") != std::string::npos ||
+                                    err_msg.find("Connection closed") != std::string::npos;
+
+                if (is_eof_error) {
+                    pool->retire_connection(conn, err_msg.c_str());
+                    spdlog::debug("Connection error detected, retrying with fresh connection");
+                    should_retry = true;
+                }
+            }
+
+            if (!should_retry) {
                 forwardAttemptError();
                 co_return result;
             }
-            timer.expires_after(
-                responsePollDelay(std::chrono::steady_clock::now() - stream_wait_start));
-            co_await timer.async_wait(use_awaitable);
+            continue;
         }
 
         if (is_timed_out()) {
