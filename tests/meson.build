@@ -3664,7 +3664,7 @@ if catch2_dep.found()
   )
 
   test('config_parse_utils', config_parse_utils_exe,
-    suite: ['catch2', 'unit', 'config', 'parse'],
+    suite: ['catch2', 'unit', 'config', 'parse', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
   )
@@ -3738,7 +3738,7 @@ if catch2_dep.found()
   daemon_metrics_timeout = (yams_sanitize_thread or yams_sanitize_address) ? 240 : 180
 
   test('daemon_metrics_status', catch2_daemon_metrics_status_exe,
-    suite: ['catch2', 'unit', 'daemon', 'metrics', 'status', 'concurrency'],
+    suite: ['catch2', 'unit', 'daemon', 'metrics', 'status', 'concurrency', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: daemon_metrics_timeout,
     is_parallel: false
@@ -3815,7 +3815,7 @@ if catch2_dep.found()
   )
 
   test('work_coordinator', catch2_work_coordinator_exe,
-    suite: ['catch2', 'unit', 'daemon', 'work-coordinator', 'concurrency'],
+    suite: ['catch2', 'unit', 'daemon', 'work-coordinator', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
@@ -3927,7 +3927,7 @@ if catch2_dep.found()
   endif
 
   test('asio_transport_exhaustion', catch2_asio_transport_exhaustion_exe,
-    suite: ['catch2', 'unit', 'daemon', 'transport', 'max-inflight', 'concurrency'],
+    suite: ['catch2', 'unit', 'daemon', 'transport', 'max-inflight', 'concurrency', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 120,
     is_parallel: false,
@@ -4071,7 +4071,7 @@ if catch2_dep.found()
   )
 
   test('storage_submodule', catch2_storage_submodule_exe,
-    suite: ['catch2', 'unit', 'storage', 'concurrency'],
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 300
@@ -4100,13 +4100,13 @@ if catch2_dep.found()
   heavy_submodule_timeout = (yams_sanitize_thread or yams_sanitize_address) ? 600 : 300
 
   test('compression_submodule', catch2_compression_submodule_exe,
-    suite: ['catch2', 'unit', 'compression', 'concurrency'],
+    suite: ['catch2', 'unit', 'compression', 'concurrency', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: heavy_submodule_timeout
   )
 
   test('mcp_submodule', catch2_mcp_submodule_exe,
-    suite: ['catch2', 'unit', 'mcp', 'concurrency'],
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 180
@@ -4249,6 +4249,30 @@ endif
 #   'posix_only': true  every selected case SKIPs on Windows; Catch2 exits 4 when all selected
 #                       cases skip, so the test is not declared there. Prefer this over
 #                       --allow-running-no-tests, which also passes a run that selected nothing.
+# Risk-weighted unit suites run by CI ASan/UBSan lanes via `--suite sanitizer-core`
+# (discovered dynamically by scripts/ci/resolve_suite_targets.py; no hardcoded targets in YAML).
+sanitizer_core_table_names = [
+  'post_ingest_queue_unit',
+  'asio_connection_pool',
+  'daemon_client_rpc_transport',
+  'search_query_config_unit',
+  'search_scoring_rerank_unit',
+  'search_pipeline_backends_unit',
+  'vector_vec0_cosine_order',
+  'vector_schema_repair',
+  'vector_database_edge',
+  'vector_sqlite_hardening',
+  'connection_pool',
+  'kg_store',
+  'path_tree_delete',
+  'grep_trigram_index',
+  'topology_manager',
+  'topology_baseline',
+  'version_vector',
+  'ed25519',
+  'pq_noise',
+]
+
 foreach t : catch2_test_table
   t_exe = executable(t.get('target', 'catch2_' + t['name']), t['sources'],
     include_directories: incs,
@@ -4257,9 +4281,13 @@ foreach t : catch2_test_table
     build_rpath: ':'.join(_test_rpaths),
     install: false,
   )
+  t_suite = t['suite']
+  if t['name'] in sanitizer_core_table_names
+    t_suite = t_suite + ['sanitizer-core']
+  endif
   if not t.get('posix_only', false) or daemon_ipc_supported
     test(t['name'], t_exe,
-      suite: t['suite'],
+      suite: t_suite,
       args: t.get('args', []),
       env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path } + t.get('env', {}),
       timeout: t['timeout'],
