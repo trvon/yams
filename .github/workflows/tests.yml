@@ -857,9 +857,6 @@ jobs:
           YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
           YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
           YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
-          YAMS_VDB_IN_MEMORY: "1"
-          YAMS_SQLITE_VEC_SKIP_INIT: "1"
-          YAMS_DISABLE_VECTORS: "1"
           YAMS_TESTING: "1"
         run: |
           set -euo pipefail
@@ -890,9 +887,8 @@ jobs:
             meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
               --suite sanitizer-core
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
-            env -u YAMS_DISABLE_VECTORS -u YAMS_SQLITE_VEC_SKIP_INIT -u YAMS_VDB_IN_MEMORY \
-              meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
-                --suite mobile
+            meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
+              --suite mobile
           else
             # A failed test is rerun alone; one that then passes is reported as flaky, not fatal.
             meson test -C ${{ env.BUILD_DIR }} --suite unit --suite integration --print-errorlogs --timeout-multiplier 2 || \
@@ -910,9 +906,6 @@ jobs:
           YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
           YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
           YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
-          YAMS_VDB_IN_MEMORY: "1"
-          YAMS_SQLITE_VEC_SKIP_INIT: "1"
-          YAMS_DISABLE_VECTORS: "1"
           YAMS_TESTING: "1"
         run: |
           $ErrorActionPreference = "Stop"
@@ -949,9 +942,6 @@ jobs:
           YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
           YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
           YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
-          YAMS_VDB_IN_MEMORY: "1"
-          YAMS_SQLITE_VEC_SKIP_INIT: "1"
-          YAMS_DISABLE_VECTORS: "1"
           YAMS_TESTING: "1"
         run: |
           set -euo pipefail
