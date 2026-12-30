@@ -23,14 +23,6 @@ namespace yams::storage {
 
 namespace {
 
-std::string toLower(std::string s) {
-    return yams::common::asciiToLowerCopy(std::move(s));
-}
-
-std::string trimWhitespace(std::string_view s) {
-    return yams::common::trimCopy(s);
-}
-
 struct ParsedUrl {
     std::string scheme;
     std::string host;
@@ -66,7 +58,7 @@ ParsedUrl parseUrl(const std::string& url) {
 std::string formatAmzDate(std::string* outShortDate) {
     // NOLINTNEXTLINE(concurrency-mt-unsafe): read-only test date override, allowlisted.
     if (const char* fixed = std::getenv("YAMS_S3_SIGNER_FIXED_AMZ_DATE")) {
-        std::string ts = trimWhitespace(fixed);
+        std::string ts = yams::common::trimCopy(fixed);
         if (ts.size() >= 8) {
             if (outShortDate) {
                 *outShortDate = ts.substr(0, 8);
@@ -155,9 +147,9 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
             sessionToken = st;
     }
 
-    accessKey = trimWhitespace(std::move(accessKey));
-    secretKey = trimWhitespace(std::move(secretKey));
-    sessionToken = trimWhitespace(std::move(sessionToken));
+    accessKey = yams::common::trimCopy(accessKey);
+    secretKey = yams::common::trimCopy(secretKey);
+    sessionToken = yams::common::trimCopy(sessionToken);
 
     ParsedUrl pu = parseUrl(url);
 
@@ -174,7 +166,7 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
     }
 
     // Determine region and service
-    std::string region = trimWhitespace(config.region);
+    std::string region = yams::common::trimCopy(config.region);
     if (region.empty()) {
         region = "us-east-1";
     }
@@ -220,14 +212,14 @@ S3Signer::signRequest(CURL* curl, const BackendConfig& config, const std::string
 
     // Headers (canonical set)
     std::vector<std::pair<std::string, std::string>> hdrs;
-    hdrs.emplace_back("host", toLower(pu.host));
+    hdrs.emplace_back("host", yams::common::asciiToLowerCopy(pu.host));
     hdrs.emplace_back("x-amz-content-sha256", payloadHex);
     hdrs.emplace_back("x-amz-date", amzDate);
     if (!sessionToken.empty())
         hdrs.emplace_back("x-amz-security-token", sessionToken);
     // Add caller-provided headers to be signed (lowercased names, trimmed values)
     for (auto [name, value] : extraHeaders) {
-        std::string lname = toLower(std::move(name));
+        std::string lname = yams::common::asciiToLowerCopy(std::move(name));
         // Trim value
         auto start = value.find_first_not_of(" \t\r\n");
         auto end = value.find_last_not_of(" \t\r\n");
