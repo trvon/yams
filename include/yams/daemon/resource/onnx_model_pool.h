@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -16,7 +15,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include <boost/asio/thread_pool.hpp>
+
+namespace boost::asio {
+class thread_pool;
+} // namespace boost::asio
 
 // Forward declaration for ONNX Runtime
 namespace Ort {
