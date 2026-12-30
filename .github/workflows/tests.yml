@@ -57,6 +57,7 @@ jobs:
           set -euo pipefail
           python3 tests/scripts/test_package_upgrade_validation.py -v
           python3 tests/scripts/test_rerun_failed_tests.py -v
+          python3 tests/scripts/test_resolve_suite_targets.py -v
           bash -n scripts/build-deb.sh \
             scripts/build-arch-pkg.sh \
             scripts/local-ci/package-validate-checks.sh \
@@ -714,23 +715,26 @@ jobs:
           if [ -f "${CONAN_BUILD_ENV}" ]; then set +u; . "${CONAN_BUILD_ENV}"; set -u; fi
           if [ "${{ matrix.suffix }}" = "linux-x86_64-asan" ] || \
              [ "${{ matrix.suffix }}" = "linux-x86_64-ubsan" ]; then
-            $ARCH_PREFIX meson compile -C build/debug \
-              catch2_daemon_metrics_status \
-              catch2_post_ingest_queue_unit \
-              catch2_storage_submodule \
-              catch2_work_coordinator \
-              catch2_compression_submodule \
-              catch2_mcp_submodule \
-              catch2_search_query_config_unit \
-              config_parse_utils \
-              ed25519_catch2_test \
-              pq_noise_catch2_test
+            SUITE_TARGETS_RAW="$(
+              python3 scripts/ci/resolve_suite_targets.py \
+                --build-dir build/debug \
+                --suite sanitizer-core
+            )"
+            mapfile -t SUITE_TARGETS <<< "$SUITE_TARGETS_RAW"
+            [ "${#SUITE_TARGETS[@]}" -gt 0 ]
+            echo "Building ${#SUITE_TARGETS[@]} sanitizer-core target(s) dynamically"
+            $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" "${SUITE_TARGETS[@]}"
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
-            $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" \
-              yams_mobile \
-              catch2_mobile_abi \
-              catch2_mobile_export_document \
-              catch2_mobile_sync_e2e
+            SUITE_TARGETS_RAW="$(
+              python3 scripts/ci/resolve_suite_targets.py \
+                --build-dir build/debug \
+                --suite mobile \
+                --extra yams_mobile
+            )"
+            mapfile -t SUITE_TARGETS <<< "$SUITE_TARGETS_RAW"
+            [ "${#SUITE_TARGETS[@]}" -gt 0 ]
+            echo "Building ${#SUITE_TARGETS[@]} mobile target(s) dynamically"
+            $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" "${SUITE_TARGETS[@]}"
           else
             if [ -n "$MESON_COMPILE_JOBS" ]; then
               $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS"
@@ -879,21 +883,12 @@ jobs:
             . "$CONAN_BUILD_ENV"
             set -u
           fi
-          # Run unit and integration tests (TSAN disabled in CI). ASAN is a sanitizer smoke lane;
-          # build/test selected targets only so hosted runners do not get recycled.
+          # Run unit and integration tests (TSAN disabled in CI). ASAN/UBSAN lanes dynamically
+          # build and run the Meson `sanitizer-core` suite (tagged in tests/meson.build).
           if [ "${{ matrix.suffix }}" = "linux-x86_64-asan" ] || \
              [ "${{ matrix.suffix }}" = "linux-x86_64-ubsan" ]; then
             meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
-              daemon_metrics_status \
-              post_ingest_queue_unit \
-              storage_submodule \
-              work_coordinator \
-              compression_submodule \
-              mcp_submodule \
-              search_query_config_unit \
-              config_parse_utils \
-              ed25519 \
-              pq_noise
+              --suite sanitizer-core
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
             env -u YAMS_DISABLE_VECTORS -u YAMS_SQLITE_VEC_SKIP_INIT -u YAMS_VDB_IN_MEMORY \
               meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
