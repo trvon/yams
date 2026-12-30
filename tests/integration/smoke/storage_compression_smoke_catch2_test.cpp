@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <random>
 #include <vector>
+#include "../../common/test_helpers_catch2.h"
 #include <catch2/catch_test_macros.hpp>
 
 #include <yams/compression/compression_header.h>
@@ -34,8 +35,8 @@ std::string hash_of(std::span<const std::byte> data) {
 TEST_CASE("StorageCompressionSmoke.CompressionEnabledStoresCompressed",
           "[smoke][storagecompressionsmoke]") {
     // Temp directory for on-disk object storage
-    auto temp_root = std::filesystem::temp_directory_path() / "yams_compression_smoke";
-    std::filesystem::create_directories(temp_root);
+    yams::test::TempDirGuard temp_dir("yams_compression_smoke_");
+    const auto& temp_root = temp_dir.path();
 
     StorageConfig base_cfg{.basePath = temp_root, .enableCompression = false};
     auto base = std::make_shared<StorageEngine>(base_cfg);
@@ -76,8 +77,8 @@ TEST_CASE("StorageCompressionSmoke.CompressionEnabledStoresCompressed",
 // Verifies that when compression is disabled, data is stored verbatim.
 TEST_CASE("StorageCompressionSmoke.CompressionDisabledStoresPlain",
           "[smoke][storagecompressionsmoke]") {
-    auto temp_root = std::filesystem::temp_directory_path() / "yams_compression_smoke_off";
-    std::filesystem::create_directories(temp_root);
+    yams::test::TempDirGuard temp_dir("yams_compression_smoke_off_");
+    const auto& temp_root = temp_dir.path();
 
     StorageConfig base_cfg{.basePath = temp_root, .enableCompression = false};
     auto base = std::make_shared<StorageEngine>(base_cfg);
