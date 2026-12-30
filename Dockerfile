@@ -94,6 +94,8 @@ RUN --mount=type=cache,target=/root/.conan2 \
   export CCACHE_DIR=/root/.cache/ccache && \
   export CCACHE_BASEDIR=/src && \
   export CCACHE_NOHASHDIR=1 && \
+  export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime && \
+  export SOURCE_DATE_EPOCH=315532800 && \
   mkdir -p /root/.conan2 && \
   printf 'core.net.http:timeout=120\ncore.net.http:max_retries=10\ncore.download:retry=10\ncore.download:retry_wait=5\n' > /root/.conan2/global.conf && \
   conan --version && \
