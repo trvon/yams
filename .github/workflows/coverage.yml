@@ -1,0 +1,213 @@
+name: Coverage
+
+on:
+  schedule:
+    # Nightly at 06:00 UTC so PR wall-clock latency is unaffected.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      include_integration:
+        description: 'Also run non-isolated integration tests in coverage'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CONAN_VERSION: "2.34.0"
+  BUILD_DIR: build/coverage
+
+jobs:
+  coverage-linux:
+    name: Coverage (linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Initialize required submodules
+        shell: bash
+        run: |
+          git submodule update --init --depth 1 third_party/sqlite-vec-cpp || true
+          git submodule update --init --depth 1 third_party/simeon || true
+          git submodule update --init --depth 1 third_party/symspell || true
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/apt-get-with-retry.sh update
+          bash .github/scripts/apt-get-with-retry.sh install -y --no-install-recommends \
+            pkg-config cmake build-essential clang lld llvm ccache \
+            libssl-dev libsqlite3-dev libprotobuf-dev protobuf-compiler \
+            libboost-all-dev libcurl4-openssl-dev liburing-dev libarchive-dev libtag1-dev \
+            python3 python3-venv python3-pip
+
+      - name: Restore Conan packages (read-only)
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.conan2/p
+            ~/.conan2/r
+            ~/.conan2/recipes
+            ~/.conan2/metadata
+            ~/.conan2/s
+          key: conan2-v2-${{ env.CONAN_VERSION }}-Linux-linux-x86_64-Debug-tests-${{ hashFiles('conanfile.py', 'conan/**', 'scripts/cppstd.sh') }}
+          restore-keys: |
+            conan2-v2-${{ env.CONAN_VERSION }}-Linux-linux-x86_64-Debug-tests-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2|linux-x86_64-coverage|debug|${{ github.sha }}
+          restore-keys: |
+            ccache-v2|linux-x86_64-coverage|debug|
+
+      - name: Install Python build and coverage tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTOOLS_DIR="${RUNNER_TEMP}/yams-python-tools"
+          python3 -m venv "$PYTOOLS_DIR"
+          "$PYTOOLS_DIR/bin/python" -m pip install --upgrade pip
+          "$PYTOOLS_DIR/bin/python" -m pip install --upgrade \
+            "conan==${CONAN_VERSION}" 'meson==1.4.*' 'ninja==1.11.*' 'gcovr>=7.0'
+          echo "$PYTOOLS_DIR/bin" >> "$GITHUB_PATH"
+          mkdir -p ~/.conan2
+          cp .conan/global.conf ~/.conan2/global.conf 2>/dev/null || true
+
+      - name: Setup ccache environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          NATIVE_FILE="$RUNNER_TEMP/ccache-native.ini"
+          printf "[binaries]\nc = ['ccache', 'clang']\ncpp = ['ccache', 'clang++']\n" > "$NATIVE_FILE"
+          {
+            echo "YAMS_EXTRA_MESON_NATIVE_FILES=$NATIVE_FILE"
+            echo "YAMS_SKIP_CCACHE=1"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_NOHASHDIR=1"
+            echo "CCACHE_COMPRESS=1"
+            echo "CCACHE_MAXSIZE=600M"
+            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines"
+          } >> "$GITHUB_ENV"
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -M 600M 2>/dev/null || true
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -z 2>/dev/null || true
+
+      - name: Setup Conan profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          conan profile detect --force
+
+      - name: Configure and build with coverage
+        env:
+          YAMS_BUILD_DIR: build/coverage
+          YAMS_CONAN_HOST_PROFILE: ./conan/profiles/host-linux-clang
+          ENABLE_TSAN: "false"
+          ENABLE_ASAN: "false"
+          SOURCE_DATE_EPOCH: "315532800"
+          YAMS_EXTRA_MESON_FLAGS: "--buildtype=debug -Dminimal-debug-info=true -Dbuild-tests=true -Denable-onnx=disabled -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./setup.sh Debug --coverage
+          meson compile -C build/coverage -j4
+
+      - name: Run unit tests for coverage
+        env:
+          YAMS_TEST_SAFE_SINGLE_INSTANCE: "1"
+          YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
+          YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
+          YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
+          YAMS_TESTING: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" || true
+          set +u
+          if [ -f build/coverage/build-debug/conan/conanbuild.sh ]; then
+            source build/coverage/build-debug/conan/conanbuild.sh
+          elif [ -f build/coverage/conan/conanbuild.sh ]; then
+            source build/coverage/conan/conanbuild.sh
+          fi
+          set -u
+          find build/coverage -name '*.gcda' -delete
+          meson test -C build/coverage --no-rebuild --suite unit --print-errorlogs --timeout-multiplier 2
+
+      - name: Run non-isolated integration tests for coverage (optional)
+        if: inputs.include_integration == true
+        env:
+          YAMS_TEST_SAFE_SINGLE_INSTANCE: "1"
+          YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
+          YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
+          YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
+          YAMS_TESTING: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" || true
+          set +u
+          if [ -f build/coverage/build-debug/conan/conanbuild.sh ]; then
+            source build/coverage/build-debug/conan/conanbuild.sh
+          elif [ -f build/coverage/conan/conanbuild.sh ]; then
+            source build/coverage/conan/conanbuild.sh
+          fi
+          set -u
+          meson test -C build/coverage --no-rebuild --suite integration --no-suite isolated --print-errorlogs --timeout-multiplier 2
+
+      - name: Generate coverage summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcovr \
+            --root . \
+            --object-directory build/coverage \
+            --gcov-executable "llvm-cov gcov" \
+            --gcov-ignore-errors=no_working_dir_found \
+            --exclude 'tests/.*' \
+            --exclude 'third_party/.*' \
+            --exclude 'subprojects/.*' \
+            --exclude 'src/benchmarks/.*' \
+            --exclude-throw-branches \
+            --exclude-unreachable-branches \
+            --merge-mode-functions merge-use-line-min \
+            --json-summary build/coverage/coverage-summary.json \
+            --txt-summary build/coverage/coverage-summary.txt
+          cat build/coverage/coverage-summary.txt
+          python3 scripts/ci/render_coverage_summary.py \
+            build/coverage/coverage-summary.json \
+            --title "Nightly Coverage Summary (linux-x86_64)" \
+            --output "$GITHUB_STEP_SUMMARY"
+
+      - name: Save ccache
+        if: always() && github.event_name == 'schedule'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2|linux-x86_64-coverage|debug|${{ github.sha }}
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-summary-linux-x86_64-${{ github.run_number }}
+          path: |
+            build/coverage/coverage-summary.json
+            build/coverage/coverage-summary.txt
+          if-no-files-found: ignore
+          retention-days: 14
