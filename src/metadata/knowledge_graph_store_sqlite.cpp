@@ -411,11 +411,11 @@ public:
         // Perform an INSERT ... ON CONFLICT(node_key) DO UPDATE to ensure presence
         return withWriteConnection([&](Database& db) -> Result<std::int64_t> {
             auto trx = db.transaction([&]() -> Result<void> {
-                auto stmtResult = db.prepare(kKgNodeUpsertSql);
+                auto stmtResult = db.prepareCached(kKgNodeUpsertSql);
                 if (!stmtResult) {
                     return stmtResult.error();
                 }
-                auto stmt = std::move(stmtResult).value();
+                auto& stmt = *stmtResult.value();
                 auto bindResult = bindKgNodeUpsertParameters(stmt, node);
                 if (!bindResult) {
                     return bindResult.error();
@@ -470,12 +470,12 @@ public:
 
     Result<std::optional<KGNode>> getNodeByKey(std::string_view nodeKey) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::optional<KGNode>> {
-            auto stmtResult = db.prepare(std::string("SELECT ") + kKgNodeSelectProjection +
-                                         " FROM kg_nodes WHERE node_key = ? LIMIT 1");
+            auto stmtResult = db.prepareCached(std::string("SELECT ") + kKgNodeSelectProjection +
+                                               " FROM kg_nodes WHERE node_key = ? LIMIT 1");
             if (!stmtResult) {
                 return stmtResult.error();
             }
-            auto stmt = std::move(stmtResult).value();
+            auto& stmt = *stmtResult.value();
             auto bindResult = stmt.bind(1, nodeKey);
             if (!bindResult) {
                 return bindResult.error();
@@ -491,15 +491,15 @@ public:
         });
     }
 
-    // Scoped statements finalize before returning the read connection, including a
-    // successful first row; presence probes must not pin a pooled read snapshot.
+    // CachedStatement resets and clears bindings on destruction before returning the read
+    // connection, releasing SQLite's read snapshot even after a matching first row.
     Result<bool> hasNodeByKey(std::string_view nodeKey) override {
         return readPool()->withConnection([&](Database& db) -> Result<bool> {
-            auto prepared = db.prepare("SELECT 1 FROM kg_nodes WHERE node_key = ? LIMIT 1");
+            auto prepared = db.prepareCached("SELECT 1 FROM kg_nodes WHERE node_key = ? LIMIT 1");
             if (!prepared) {
                 return prepared.error();
             }
-            auto stmt = std::move(prepared).value();
+            auto& stmt = *prepared.value();
             if (auto bound = stmt.bind(1, nodeKey); !bound) {
                 return bound.error();
             }
@@ -510,7 +510,7 @@ public:
     Result<bool> hasEdgeByKeys(std::string_view srcNodeKey, std::string_view dstNodeKey,
                                std::string_view relation) override {
         return readPool()->withConnection([&](Database& db) -> Result<bool> {
-            auto prepared = db.prepare(
+            auto prepared = db.prepareCached(
                 "SELECT 1 FROM kg_edges AS e "
                 "JOIN kg_nodes AS src ON src.id = e.src_node_id "
                 "JOIN kg_nodes AS dst ON dst.id = e.dst_node_id "
@@ -518,7 +518,7 @@ public:
             if (!prepared) {
                 return prepared.error();
             }
-            auto stmt = std::move(prepared).value();
+            auto& stmt = *prepared.value();
             if (auto bound = stmt.bind(1, srcNodeKey); !bound) {
                 return bound.error();
             }
@@ -898,11 +898,11 @@ public:
     // Aliases
     Result<std::int64_t> addAlias(const KGAlias& alias) override {
         return withWriteConnection([&](Database& db) -> Result<std::int64_t> {
-            auto stmtResult = db.prepare(kKgAliasUpsertSql);
+            auto stmtResult = db.prepareCached(kKgAliasUpsertSql);
             if (!stmtResult) {
                 return stmtResult.error();
             }
-            auto stmt = std::move(stmtResult).value();
+            auto& stmt = *stmtResult.value();
 
             auto bindResult = bindKGAliasUpsertParameters(stmt, alias);
             if (!bindResult) {
@@ -923,11 +923,11 @@ public:
             return Result<void>();
         return withWriteConnection([&](Database& db) -> Result<void> {
             return db.transaction([&]() -> Result<void> {
-                auto stmtResult = db.prepare(kKgAliasUpsertSql);
+                auto stmtResult = db.prepareCached(kKgAliasUpsertSql);
                 if (!stmtResult) {
                     return stmtResult.error();
                 }
-                auto stmt = std::move(stmtResult).value();
+                auto& stmt = *stmtResult.value();
 
                 for (const auto& alias : aliases) {
                     auto clearResult = stmt.clearBindings();
@@ -1115,12 +1115,13 @@ public:
     // Edges (minimal neighbor support)
     Result<std::int64_t> addEdge(const KGEdge& edge) override {
         return withWriteConnection([&](Database& db) -> Result<std::int64_t> {
-            auto stmtR = db.prepare("INSERT INTO kg_edges (src_node_id, dst_node_id, relation, "
-                                    "weight, created_time, properties) "
-                                    "VALUES (?, ?, ?, ?, ?, ?)");
+            auto stmtR =
+                db.prepareCached("INSERT INTO kg_edges (src_node_id, dst_node_id, relation, "
+                                 "weight, created_time, properties) "
+                                 "VALUES (?, ?, ?, ?, ?, ?)");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
 
             auto br = stmt.bind(1, edge.srcNodeId);
             if (!br)
@@ -1161,12 +1162,13 @@ public:
             return Result<void>();
         return withWriteConnection([&](Database& db) -> Result<void> {
             return db.transaction([&]() -> Result<void> {
-                auto stmtR = db.prepare("INSERT INTO kg_edges (src_node_id, dst_node_id, relation, "
-                                        "weight, created_time, properties) "
-                                        "VALUES (?, ?, ?, ?, ?, ?)");
+                auto stmtR =
+                    db.prepareCached("INSERT INTO kg_edges (src_node_id, dst_node_id, relation, "
+                                     "weight, created_time, properties) "
+                                     "VALUES (?, ?, ?, ?, ?, ?)");
                 if (!stmtR)
                     return stmtR.error();
-                auto stmt = std::move(stmtR).value();
+                auto& stmt = *stmtR.value();
 
                 for (const auto& e : edges) {
                     auto br = stmt.clearBindings();
@@ -1219,7 +1221,7 @@ public:
                 // Rely on the unique index `idx_kg_edges_uq` over
                 // (src_node_id, dst_node_id, relation) for dedup, but refresh
                 // existing semantic/derived edges instead of freezing stale scores.
-                auto stmtR = db.prepare(
+                auto stmtR = db.prepareCached(
                     "INSERT INTO kg_edges "
                     "(src_node_id, dst_node_id, relation, weight, created_time, "
                     "properties) VALUES (?, ?, ?, ?, ?, ?) "
@@ -1233,7 +1235,7 @@ public:
                     "END");
                 if (!stmtR)
                     return stmtR.error();
-                auto stmt = std::move(stmtR).value();
+                auto& stmt = *stmtR.value();
 
                 for (const auto& e : edges) {
                     auto br = stmt.clearBindings();
@@ -1889,12 +1891,13 @@ public:
             return Result<void>();
         return withWriteConnection([&](Database& db) -> Result<void> {
             return db.transaction([&]() -> Result<void> {
-                auto stmtR = db.prepare("INSERT INTO kg_doc_entities (document_id, entity_text, "
-                                        "node_id, start_offset, end_offset, confidence, extractor) "
-                                        "VALUES (?, ?, ?, ?, ?, ?, ?)");
+                auto stmtR =
+                    db.prepareCached("INSERT INTO kg_doc_entities (document_id, entity_text, "
+                                     "node_id, start_offset, end_offset, confidence, extractor) "
+                                     "VALUES (?, ?, ?, ?, ?, ?, ?)");
                 if (!stmtR)
                     return stmtR.error();
-                auto stmt = std::move(stmtR).value();
+                auto& stmt = *stmtR.value();
 
                 for (const auto& de : entities) {
                     auto br = stmt.clearBindings();
@@ -2700,12 +2703,12 @@ public:
 
             // Node doesn't exist, create it
             auto insertStmt =
-                db.prepare("INSERT INTO kg_nodes (node_key, label, type, created_time) "
-                           "VALUES (?, ?, 'blob', unixepoch())");
+                db.prepareCached("INSERT INTO kg_nodes (node_key, label, type, created_time) "
+                                 "VALUES (?, ?, 'blob', unixepoch())");
             if (!insertStmt)
                 return insertStmt.error();
 
-            auto& insert = insertStmt.value();
+            auto& insert = *insertStmt.value();
             std::string label = std::string(sha256).substr(0, 16) + "..."; // Short label
             auto insertBind = insert.bindAll(nodeKey, label);
             if (!insertBind)
@@ -2741,11 +2744,11 @@ public:
                 const auto nodeId = stmt.getInt64(0);
                 const auto existingLabel = stmt.isNull(1) ? std::string{} : stmt.getString(1);
                 if (!label.empty() && existingLabel != label) {
-                    auto updateStmt = db.prepare(
+                    auto updateStmt = db.prepareCached(
                         "UPDATE kg_nodes SET label = ?, updated_time = unixepoch() WHERE id = ?");
                     if (!updateStmt)
                         return updateStmt.error();
-                    auto& update = updateStmt.value();
+                    auto& update = *updateStmt.value();
                     auto updateBind = update.bindAll(std::string(label), nodeId);
                     if (!updateBind)
                         return updateBind.error();
@@ -2757,12 +2760,12 @@ public:
             }
 
             auto insertStmt =
-                db.prepare("INSERT INTO kg_nodes (node_key, label, type, created_time) "
-                           "VALUES (?, ?, 'document', unixepoch())");
+                db.prepareCached("INSERT INTO kg_nodes (node_key, label, type, created_time) "
+                                 "VALUES (?, ?, 'document', unixepoch())");
             if (!insertStmt)
                 return insertStmt.error();
 
-            auto& insert = insertStmt.value();
+            auto& insert = *insertStmt.value();
             const std::string resolvedLabel =
                 label.empty() ? std::string(sha256).substr(0, 16) + "..." : std::string(label);
             auto insertBind = insert.bindAll(nodeKey, resolvedLabel);

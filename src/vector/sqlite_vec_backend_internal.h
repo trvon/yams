@@ -651,6 +651,7 @@ private:
     Result<void> checkpointWalUnlocked();
     void prepareStatements();
     void finalizeStatements();
+    void finalizeVec0StatementsForDim(size_t dim);
     Result<void> beginBulkLoadUnlocked();
     Result<void> finalizeBulkLoadUnlocked();
 
@@ -759,6 +760,9 @@ private:
     sqlite3_stmt* stmt_has_embedding_ = nullptr;
     mutable sqlite3_stmt* stmt_select_generation_ = nullptr;
     mutable sqlite3_stmt* stmt_has_legacy_dim_ = nullptr;
+    mutable sqlite3_stmt* stmt_lookup_candidate_rowids_fast_ = nullptr;
+    mutable sqlite3_stmt* stmt_lookup_candidate_rowids_legacy_ = nullptr;
+    mutable std::unordered_map<std::uint64_t, sqlite3_stmt*> vec0_search_stmts_;
 
     // Thread safety: acquire `mutex_` before `stmt_mutex_`.
     mutable std::shared_mutex mutex_;
