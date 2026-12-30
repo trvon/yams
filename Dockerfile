@@ -249,7 +249,7 @@ RUN set -eux; \
   fi; \
   # Conan runtime_deploy copies shared libs into build dir; add it to loader path.
   export LD_LIBRARY_PATH="/opt/yams/usr/local/lib:/src/build/release:${LD_LIBRARY_PATH:-}"; \
-  meson test -C build/release -j${BUILD_JOBS} --no-rebuild --print-errorlogs mcp_submodule cli_submodule
+  meson test -C build/release -j${BUILD_JOBS} --no-rebuild --print-errorlogs mcp_protocol_transport mcp_server_lifecycle mcp_dto_registry mcp_dispatch_routing cli_submodule
 
 # Stage 1.3: full test suite (optional)
 FROM builder AS tests

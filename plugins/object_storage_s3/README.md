@@ -35,7 +35,7 @@ Build Notes
 - Target name: yams_object_storage_s3
 
 Testing
-- Unit coverage: `meson test -C build/debug storage_submodule --print-errorlogs` (includes signer and storage submodule tests).
+- Unit coverage: `meson test -C build/debug storage_backends --print-errorlogs` (includes S3 signer and storage backend tests).
 - Optional network smoke test: `meson test -C build/debug s3_plugin_smoke --print-errorlogs`.
 - The smoke test requires the environment variables above and performs a PUT/GET/HEAD/LIST/DELETE round-trip.
 - Helper script: `scripts/dev/run_s3_plugin_smoke.sh [build/debug]`.

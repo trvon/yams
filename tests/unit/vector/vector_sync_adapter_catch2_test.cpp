@@ -30,23 +30,13 @@ std::vector<std::byte> bytes(std::string_view text) {
     return result;
 }
 
-std::string skipReasonIfAny() {
-    if (const char* skipEnv = std::getenv("YAMS_SQLITE_VEC_SKIP_INIT")) {
-        std::string v(skipEnv);
-        if (v == "1" || v == "true") {
-            return "Skipping (YAMS_SQLITE_VEC_SKIP_INIT=1)";
-        }
-    }
-    if (const char* disableEnv = std::getenv("YAMS_DISABLE_VECTORS")) {
-        std::string v(disableEnv);
-        if (v == "1" || v == "true") {
-            return "Skipping (YAMS_DISABLE_VECTORS=1)";
-        }
-    }
-    return {};
-}
-
 std::unique_ptr<VectorDatabase> makeVectorDb(std::size_t dim) {
+    // Pin a vector-enabled environment for in-memory ExactScan DB init even if a caller
+    // exports disable vars (e.g. local smolvm/diagnostic lanes).
+    yams::test::ScopedEnvVar disableVectors{"YAMS_DISABLE_VECTORS", std::nullopt};
+    yams::test::ScopedEnvVar disableVector{"YAMS_DISABLE_VECTOR", std::nullopt};
+    yams::test::ScopedEnvVar disableVectorDb{"YAMS_DISABLE_VECTOR_DB", std::nullopt};
+    yams::test::ScopedEnvVar skipVecInit{"YAMS_SQLITE_VEC_SKIP_INIT", std::nullopt};
     VectorDatabaseConfig config;
     config.database_path = ":memory:";
     config.embedding_dim = dim;
@@ -73,9 +63,6 @@ using TempDirGuard = yams::test::TempDirGuard;
 
 TEST_CASE("vector sync classifies only eligible models across the complete pinned pass",
           "[vector][memory-sync][adapter-eligibility]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty())
-        SKIP(skip);
     enum class Ineligible { Dimension, MissingContent, ContentProbe };
     Ineligible reason = Ineligible::Dimension;
     SECTION("a different target dimension must not suppress the representable model") {
@@ -165,18 +152,8 @@ TEST_CASE("vector sync classifies only eligible models across the complete pinne
     CHECK(target->getVectorCount() == 5);
 }
 
-TEST_CASE("vector sync adapter suite supports disabled-vector CI lanes",
-          "[vector][memory-sync][registration]") {
-    SUCCEED("The binary remains valid when behavior cases are intentionally skipped");
-}
-
 TEST_CASE("vector sync adapter converges an embedding from A to B",
           "[vector][memory-sync][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
-
     TempDirGuard temp;
     auto dbA = makeVectorDb(4);
     auto dbB = makeVectorDb(4);
@@ -233,10 +210,6 @@ TEST_CASE("vector sync adapter converges an embedding from A to B",
 
 TEST_CASE("vector adapter applies every exclusive winner beyond resident budgets",
           "[vector][memory-sync][paged-adapter][disk-backed-serving]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
@@ -299,10 +272,6 @@ TEST_CASE("vector adapter applies every exclusive winner beyond resident budgets
 
 TEST_CASE("vector model conflicts are classified before mutation across page boundaries",
           "[vector][memory-sync][paged-characterization]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto sourceA = makeVectorDb(4);
     auto sourceB = makeVectorDb(4);
@@ -356,10 +325,6 @@ TEST_CASE("vector model conflicts are classified before mutation across page bou
 
 TEST_CASE("vector sync adapter skips and reports payload identity mismatches",
           "[vector][memory-sync][identity][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
     MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
@@ -426,10 +391,6 @@ TEST_CASE("vector sync adapter skips and reports payload identity mismatches",
 
 TEST_CASE("vector sync adapter defers a record whose content has not replicated yet",
           "[vector][memory-sync][prerequisite][defer]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
     MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
@@ -479,10 +440,6 @@ TEST_CASE("vector sync adapter defers a record whose content has not replicated 
 
 TEST_CASE("vector sync adapter reports a content probe error as a record failure",
           "[vector][memory-sync][prerequisite]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
     MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
@@ -514,10 +471,6 @@ TEST_CASE("vector sync adapter reports a content probe error as a record failure
 
 TEST_CASE("vector sync adapter preserves rebuild dirty state after partial mutation",
           "[vector][memory-sync][rebuild][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
     MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
@@ -571,10 +524,6 @@ TEST_CASE("vector sync adapter preserves rebuild dirty state after partial mutat
 
 TEST_CASE("vector sync adapter skips every winner of a chunk claimed by two models",
           "[vector][memory-sync][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
@@ -605,10 +554,6 @@ TEST_CASE("vector sync adapter skips every winner of a chunk claimed by two mode
 
 TEST_CASE("vector sync adapter applies the valid winner of a batch with a malformed one",
           "[vector][memory-sync][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
@@ -640,10 +585,6 @@ TEST_CASE("vector sync adapter applies the valid winner of a batch with a malfor
 
 TEST_CASE("vector sync adapter propagates index rebuild failure and retries winner",
           "[vector][memory-sync][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto source = makeVectorDb(4);
     auto target = makeVectorDb(4);
@@ -675,11 +616,6 @@ TEST_CASE("vector sync adapter propagates index rebuild failure and retries winn
 
 TEST_CASE("vector sync adapter rejects publishing without identity",
           "[vector][memory-sync][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
-
     TempDirGuard temp;
     auto db = makeVectorDb(4);
     MemorySyncService sync{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
@@ -696,10 +632,6 @@ TEST_CASE("vector sync adapter rejects publishing without identity",
 
 TEST_CASE("vector sync adapter applies good records past a bad one",
           "[vector][memory-sync][bad-record][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
     MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
@@ -783,10 +715,6 @@ TEST_CASE("vector sync adapter applies good records past a bad one",
 
 TEST_CASE("vector sync adapter replaces a chunk's model when its old model is tombstoned",
           "[vector][memory-sync][exact-scan]") {
-    const auto skip = skipReasonIfAny();
-    if (!skip.empty()) {
-        SKIP(skip);
-    }
     TempDirGuard temp;
     auto target = makeVectorDb(4);
     MemorySyncService writer{makeBackend(temp.path() / "sync"), MemorySyncConfig{"A", 50}};
