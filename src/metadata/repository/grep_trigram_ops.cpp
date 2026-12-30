@@ -126,35 +126,56 @@ bool MetadataRepository::grepTrigramHasCoverage() {
 
 Result<void> MetadataRepository::indexGrepTrigrams(int64_t documentId, std::string_view sha256Hash,
                                                    std::string_view bytes) {
+    const GrepTrigramBatchEntry entry{documentId, sha256Hash, bytes};
+    auto res = indexGrepTrigramsBatch(std::span<const GrepTrigramBatchEntry>(&entry, 1));
+    if (!res)
+        return res.error();
+    return Result<void>();
+}
+
+Result<std::size_t>
+MetadataRepository::indexGrepTrigramsBatch(std::span<const GrepTrigramBatchEntry> entries) {
     if (!grepTrigramIndexAvailable())
         return Error{ErrorCode::NotSupported, "grep trigram index unavailable"};
-    std::string storage;
-    const auto text = trigramText(bytes, storage);
+    if (entries.empty())
+        return std::size_t{0};
+
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch())
                          .count();
-    return executeQuery<void>([&](Database& db) -> Result<void> {
+    return executeQuery<std::size_t>([&](Database& db) -> Result<std::size_t> {
         YAMS_TRY(beginTransactionWithRetry(db));
         auto rollback = scope_exit([&] { rollbackIgnoringErrors(db); });
-        YAMS_TRY_UNWRAP(del, db.prepare("DELETE FROM grep_trigram_fts WHERE rowid = ?"));
-        YAMS_TRY(del.bind(1, documentId));
-        YAMS_TRY(del.execute());
-        YAMS_TRY_UNWRAP(ins, db.prepare("INSERT INTO grep_trigram_fts(rowid, body) VALUES (?, ?)"));
-        YAMS_TRY(ins.bind(1, documentId));
-        YAMS_TRY(ins.bind(2, text));
-        YAMS_TRY(ins.execute());
-        YAMS_TRY_UNWRAP(cov,
-                        db.prepare("INSERT OR REPLACE INTO grep_trigram_coverage "
-                                   "(document_id, sha256_hash, indexed_time) VALUES (?, ?, ?)"));
-        YAMS_TRY(cov.bind(1, documentId));
-        YAMS_TRY(cov.bind(2, sha256Hash));
-        YAMS_TRY(cov.bind(3, static_cast<int64_t>(now)));
-        YAMS_TRY(cov.execute());
+        YAMS_TRY_UNWRAP(del, db.prepareCached("DELETE FROM grep_trigram_fts WHERE rowid = ?"));
+        YAMS_TRY_UNWRAP(
+            ins, db.prepareCached("INSERT INTO grep_trigram_fts(rowid, body) VALUES (?, ?)"));
+        YAMS_TRY_UNWRAP(
+            cov, db.prepareCached("INSERT OR REPLACE INTO grep_trigram_coverage "
+                                  "(document_id, sha256_hash, indexed_time) VALUES (?, ?, ?)"));
+        std::string storage;
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const auto& entry = entries[i];
+            if (i > 0) {
+                YAMS_TRY(del->reset());
+                YAMS_TRY(ins->reset());
+                YAMS_TRY(cov->reset());
+            }
+            const auto text = trigramText(entry.bytes, storage);
+            YAMS_TRY(del->bind(1, entry.documentId));
+            YAMS_TRY(del->execute());
+            YAMS_TRY(ins->bind(1, entry.documentId));
+            YAMS_TRY(ins->bind(2, text));
+            YAMS_TRY(ins->execute());
+            YAMS_TRY(cov->bind(1, entry.documentId));
+            YAMS_TRY(cov->bind(2, entry.sha256Hash));
+            YAMS_TRY(cov->bind(3, static_cast<int64_t>(now)));
+            YAMS_TRY(cov->execute());
+        }
         YAMS_TRY(commitOrRollback(db));
         rollback.dismiss();
         grepTrigramHasCoverage_.store(1, std::memory_order_release);
         grepTrigramVersion_.fetch_add(1, std::memory_order_acq_rel);
-        return Result<void>();
+        return entries.size();
     });
 }
 
@@ -164,12 +185,13 @@ Result<void> MetadataRepository::removeGrepTrigrams(int64_t documentId) {
     return executeQuery<void>([&](Database& db) -> Result<void> {
         YAMS_TRY(beginTransactionWithRetry(db));
         auto rollback = scope_exit([&] { rollbackIgnoringErrors(db); });
-        YAMS_TRY_UNWRAP(del, db.prepare("DELETE FROM grep_trigram_fts WHERE rowid = ?"));
-        YAMS_TRY(del.bind(1, documentId));
-        YAMS_TRY(del.execute());
-        YAMS_TRY_UNWRAP(cov, db.prepare("DELETE FROM grep_trigram_coverage WHERE document_id = ?"));
-        YAMS_TRY(cov.bind(1, documentId));
-        YAMS_TRY(cov.execute());
+        YAMS_TRY_UNWRAP(del, db.prepareCached("DELETE FROM grep_trigram_fts WHERE rowid = ?"));
+        YAMS_TRY(del->bind(1, documentId));
+        YAMS_TRY(del->execute());
+        YAMS_TRY_UNWRAP(
+            cov, db.prepareCached("DELETE FROM grep_trigram_coverage WHERE document_id = ?"));
+        YAMS_TRY(cov->bind(1, documentId));
+        YAMS_TRY(cov->execute());
         YAMS_TRY(commitOrRollback(db));
         rollback.dismiss();
         grepTrigramHasCoverage_.store(-1, std::memory_order_release);
@@ -187,7 +209,7 @@ MetadataRepository::grepTrigramPending(std::size_t limit, int64_t maxBytes) {
     // means that document keeps being scanned.
     return executeReadQuery<std::vector<GrepTrigramPending>>(
         [&](Database& db) -> Result<std::vector<GrepTrigramPending>> {
-            YAMS_TRY_UNWRAP(stmt, db.prepare(R"(
+            YAMS_TRY_UNWRAP(stmt, db.prepareCached(R"(
                 SELECT d.id, d.sha256_hash, d.file_size FROM documents d
                 LEFT JOIN grep_trigram_coverage c ON c.document_id = d.id
                 WHERE (c.document_id IS NULL OR c.sha256_hash != d.sha256_hash)
@@ -200,14 +222,14 @@ MetadataRepository::grepTrigramPending(std::size_t limit, int64_t maxBytes) {
                 ORDER BY d.file_size ASC, d.id ASC
                 LIMIT ?
             )"));
-            YAMS_TRY(stmt.bind(1, maxBytes));
-            YAMS_TRY(stmt.bind(2, static_cast<int64_t>(limit)));
+            YAMS_TRY(stmt->bind(1, maxBytes));
+            YAMS_TRY(stmt->bind(2, static_cast<int64_t>(limit)));
             std::vector<GrepTrigramPending> pending;
             while (true) {
-                YAMS_TRY_UNWRAP(row, stmt.step());
+                YAMS_TRY_UNWRAP(row, stmt->step());
                 if (!row)
                     break;
-                pending.push_back({stmt.getInt64(0), stmt.getString(1), stmt.getInt64(2)});
+                pending.push_back({stmt->getInt64(0), stmt->getString(1), stmt->getInt64(2)});
             }
             return pending;
         });

@@ -172,35 +172,43 @@ batchLoadDocumentPaths(const std::shared_ptr<yams::metadata::MetadataRepository>
 }
 
 std::vector<vector::VectorRecord>
-aggregateChunkVectorScores(const std::vector<vector::VectorRecord>& vectorRecords,
+aggregateChunkVectorScores(std::vector<vector::VectorRecord> vectorRecords,
                            const SearchEngineConfig& config, size_t limit) {
     using Agg = SearchEngineConfig::ChunkAggregation;
     const auto aggStrategy = config.chunkAggregation;
 
-    std::unordered_map<std::string, std::vector<float>> scoresByHash;
-    std::unordered_map<std::string, vector::VectorRecord> bestByHash;
+    struct DocAgg {
+        size_t bestIdx{0};
+        std::vector<float> scores;
+    };
+    std::unordered_map<std::string_view, DocAgg> aggByHash;
+    aggByHash.reserve(vectorRecords.size());
 
-    for (const auto& vr : vectorRecords) {
+    for (size_t i = 0; i < vectorRecords.size(); ++i) {
+        const auto& vr = vectorRecords[i];
         if (vr.document_hash.empty() || !std::isfinite(vr.relevance_score)) {
             continue;
         }
-        if (aggStrategy != Agg::MAX) {
-            scoresByHash[vr.document_hash].push_back(vr.relevance_score);
+        const std::string_view docHash{vr.document_hash};
+        auto [it, inserted] = aggByHash.try_emplace(docHash, DocAgg{i, {}});
+        if (!inserted && vr.relevance_score > vectorRecords[it->second.bestIdx].relevance_score) {
+            it->second.bestIdx = i;
         }
-        auto it = bestByHash.find(vr.document_hash);
-        if (it == bestByHash.end()) {
-            bestByHash[vr.document_hash] = vr;
-        } else if (vr.relevance_score > it->second.relevance_score) {
-            it->second = vr;
+        if (aggStrategy != Agg::MAX) {
+            it->second.scores.push_back(vr.relevance_score);
         }
     }
 
     std::vector<vector::VectorRecord> deduped;
-    deduped.reserve(bestByHash.size());
+    deduped.reserve(aggByHash.size());
 
-    for (auto& [hash, record] : bestByHash) {
+    // Single pass without further map lookups: moving vectorRecords[bestIdx] invalidates
+    // string_view keys, so only map values are accessed here.
+    for (auto& [hash, agg] : aggByHash) {
+        (void)hash;
+        auto& record = vectorRecords[agg.bestIdx];
         if (aggStrategy != Agg::MAX) {
-            auto& scores = scoresByHash[hash];
+            auto& scores = agg.scores;
             if (aggStrategy == Agg::SUM) {
                 double sum = 0.0;
                 for (float s : scores) {
@@ -343,7 +351,7 @@ queryVectorIndexImpl(const std::shared_ptr<yams::metadata::MetadataRepository>& 
         auto vectorRecords = search();
         const auto rawCount = vectorRecords.size();
         if (!vectorRecords.empty()) {
-            vectorRecords = aggregateChunkVectorScores(vectorRecords, config, limit);
+            vectorRecords = aggregateChunkVectorScores(std::move(vectorRecords), config, limit);
         }
         // One bounded refill, only when chunk crowding filled the raw request. Keep
         // exact controls and explicit document-complete modes unchanged. This improves
