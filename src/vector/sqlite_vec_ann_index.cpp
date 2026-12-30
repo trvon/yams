@@ -1087,6 +1087,8 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0DimUnlocked(size_t dim) {
     // a cleared or partial table marked ready, and so updated vec0_quantization /
     // vec0_rerank_factor DDL options take effect on pre-existing vectors.db files.
     vec0_dims_.markDirty(dim);
+    // Finalize any cached vec0 search statements for this dim before dropping the virtual table.
+    finalizeVec0StatementsForDim(dim);
 
     const std::string drop_sql = "DROP TABLE IF EXISTS \"" + vec0TableName(dim) + "\"";
     char* err_msg = nullptr;
@@ -1193,6 +1195,7 @@ Result<void> SqliteVecBackend::Impl::rebuildVec0IndicesUnlocked(std::optional<si
 
     if (focus_dim) {
         if (!available_dims.contains(*focus_dim)) {
+            finalizeVec0StatementsForDim(*focus_dim);
             const std::string drop_sql =
                 "DROP TABLE IF EXISTS \"" + vec0TableName(*focus_dim) + "\"";
             char* err_msg = nullptr;
@@ -2724,23 +2727,31 @@ WHERE (embedding_dim = ?1
   AND document_hash IN (SELECT value FROM json_each(?2))
 ORDER BY rowid
 )sql";
-    const std::string_view sql = hasLegacyEmbeddingDimRowsUnlocked() ? kLegacySql : kFastSql;
-
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &stmt, nullptr) !=
-        SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError, "Failed to prepare candidate rowid lookup"};
-    }
-    sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(queryDim));
+    const bool useLegacy = hasLegacyEmbeddingDimRowsUnlocked();
+    const std::string_view sql = useLegacy ? kLegacySql : kFastSql;
     const std::string candidateHashesJson = nlohmann::json(orderedHashes).dump();
-    sqlite3_bind_text(stmt, 2, candidateHashesJson.c_str(), -1, SQLITE_TRANSIENT);
 
     std::vector<int64_t> rowids;
     int rc = SQLITE_OK;
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        rowids.push_back(sqlite3_column_int64(stmt, 0));
+    {
+        std::lock_guard stmt_lock(stmt_mutex_);
+        sqlite3_stmt*& slot =
+            useLegacy ? stmt_lookup_candidate_rowids_legacy_ : stmt_lookup_candidate_rowids_fast_;
+        if (!slot) {
+            if (sqlite3_prepare_v2(db_, sql.data(), static_cast<int>(sql.size()), &slot, nullptr) !=
+                SQLITE_OK) {
+                slot = nullptr;
+                return Error{ErrorCode::DatabaseError, "Failed to prepare candidate rowid lookup"};
+            }
+        }
+        detail::StmtResetGuard guard(slot);
+        sqlite3_bind_int64(slot, 1, static_cast<sqlite3_int64>(queryDim));
+        sqlite3_bind_text(slot, 2, candidateHashesJson.c_str(), -1, SQLITE_TRANSIENT);
+
+        while ((rc = sqlite3_step(slot)) == SQLITE_ROW) {
+            rowids.push_back(sqlite3_column_int64(slot, 0));
+        }
     }
-    sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
         return Error{ErrorCode::DatabaseError, "Failed to query candidate vector rowids"};
     }
@@ -2769,10 +2780,10 @@ SqliteVecBackend::Impl::vec0SearchUnlocked(const std::vector<float>& query_embed
     YAMS_DCHECK(detail::isUnitNormEmbedding(unit_query), "vec0 query must be unit length");
 
     const size_t query_dim = query_embedding.size();
+    const bool hasCandidates = candidateRowids != nullptr;
+    const std::string candidateRowidsJson =
+        hasCandidates ? nlohmann::json(*candidateRowids).dump() : std::string{};
 
-    sqlite3_stmt* stmt = nullptr;
-    std::string sql = "SELECT rowid, distance FROM \"" + vec0TableName(query_dim) +
-                      "\" WHERE embedding MATCH ?1 AND k = ?2";
     int nextBindIdx = 3;
     int phssBindIdx = 0;
     int phssCandidatesBindIdx = 0;
@@ -2781,58 +2792,84 @@ SqliteVecBackend::Impl::vec0SearchUnlocked(const std::vector<float>& query_embed
     if (config_.vec0_phss_enabled) {
         phssBindIdx = nextBindIdx++;
         phssCandidatesBindIdx = nextBindIdx++;
-        sql += " AND phss = ?" + std::to_string(phssBindIdx) + " AND phss_candidates = ?" +
-               std::to_string(phssCandidatesBindIdx);
     }
     if (config_.vec0_ef_search > 0) {
         efSearchBindIdx = nextBindIdx++;
-        sql += " AND ef_search = ?" + std::to_string(efSearchBindIdx);
     }
-    if (candidateRowids != nullptr) {
+    if (hasCandidates) {
         candidateRowidsBindIdx = nextBindIdx++;
-        sql += " AND rowid IN (SELECT value FROM json_each(?" +
-               std::to_string(candidateRowidsBindIdx) + "))";
-    }
-    sql += " ORDER BY distance";
-    int rc = sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr);
-    if (rc != SQLITE_OK) {
-        spdlog::warn("[vec0] Failed to prepare search query for dim {}: {}", query_dim,
-                     sqlite3_errmsg(db_));
-        return Error{ErrorCode::DatabaseError,
-                     "Failed to prepare vec0 search query: " + std::string(sqlite3_errmsg(db_))};
-    }
-
-    sqlite3_bind_blob(stmt, 1, unit_query.data(),
-                      static_cast<int>(unit_query.size() * sizeof(float)), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(k));
-    if (config_.vec0_phss_enabled) {
-        sqlite3_bind_int(stmt, phssBindIdx, 1);
-        sqlite3_bind_int64(stmt, phssCandidatesBindIdx,
-                           static_cast<sqlite3_int64>(std::max(k, config_.vec0_phss_candidates)));
-    }
-    if (config_.vec0_ef_search > 0) {
-        sqlite3_bind_int64(stmt, efSearchBindIdx,
-                           static_cast<sqlite3_int64>(std::max(k, config_.vec0_ef_search)));
-    }
-    if (candidateRowids != nullptr) {
-        const std::string candidateRowidsJson = nlohmann::json(*candidateRowids).dump();
-        sqlite3_bind_text(stmt, candidateRowidsBindIdx, candidateRowidsJson.c_str(), -1,
-                          SQLITE_TRANSIENT);
     }
 
     std::vector<int64_t> nodeIds;
     nodeIds.reserve(k);
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        nodeIds.push_back(sqlite3_column_int64(stmt, 0));
+    int rc = SQLITE_OK;
+    std::string errMsg;
+    {
+        // Release stmt_mutex_ (and reset the cached statement) before getVectorsByRowidsUnlocked(),
+        // which acquires stmt_mutex_ internally.
+        std::lock_guard stmt_lock(stmt_mutex_);
+        const std::uint64_t cacheKey =
+            (static_cast<std::uint64_t>(query_dim) << 1) | (hasCandidates ? 1ULL : 0ULL);
+        auto it = vec0_search_stmts_.find(cacheKey);
+        sqlite3_stmt* stmt = (it != vec0_search_stmts_.end()) ? it->second : nullptr;
+        if (!stmt) {
+            std::string sql = "SELECT rowid, distance FROM \"" + vec0TableName(query_dim) +
+                              "\" WHERE embedding MATCH ?1 AND k = ?2";
+            if (config_.vec0_phss_enabled) {
+                sql += " AND phss = ?" + std::to_string(phssBindIdx) + " AND phss_candidates = ?" +
+                       std::to_string(phssCandidatesBindIdx);
+            }
+            if (config_.vec0_ef_search > 0) {
+                sql += " AND ef_search = ?" + std::to_string(efSearchBindIdx);
+            }
+            if (hasCandidates) {
+                sql += " AND rowid IN (SELECT value FROM json_each(?" +
+                       std::to_string(candidateRowidsBindIdx) + "))";
+            }
+            sql += " ORDER BY distance";
+            rc = sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr);
+            if (rc != SQLITE_OK) {
+                errMsg = sqlite3_errmsg(db_);
+                spdlog::warn("[vec0] Failed to prepare search query for dim {}: {}", query_dim,
+                             errMsg);
+                return Error{ErrorCode::DatabaseError,
+                             "Failed to prepare vec0 search query: " + errMsg};
+            }
+            vec0_search_stmts_.emplace(cacheKey, stmt);
+        }
+
+        detail::StmtResetGuard guard(stmt);
+        sqlite3_bind_blob(stmt, 1, unit_query.data(),
+                          static_cast<int>(unit_query.size() * sizeof(float)), SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(k));
+        if (config_.vec0_phss_enabled) {
+            sqlite3_bind_int(stmt, phssBindIdx, 1);
+            sqlite3_bind_int64(
+                stmt, phssCandidatesBindIdx,
+                static_cast<sqlite3_int64>(std::max(k, config_.vec0_phss_candidates)));
+        }
+        if (config_.vec0_ef_search > 0) {
+            sqlite3_bind_int64(stmt, efSearchBindIdx,
+                               static_cast<sqlite3_int64>(std::max(k, config_.vec0_ef_search)));
+        }
+        if (hasCandidates) {
+            sqlite3_bind_text(stmt, candidateRowidsBindIdx, candidateRowidsJson.c_str(), -1,
+                              SQLITE_TRANSIENT);
+        }
+
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            nodeIds.push_back(sqlite3_column_int64(stmt, 0));
+        }
+        if (rc != SQLITE_DONE) {
+            errMsg = sqlite3_errmsg(db_);
+        }
     }
-    sqlite3_finalize(stmt);
 
     if (rc != SQLITE_DONE) {
         spdlog::warn("[vec0] Search iteration failed for dim {} rc={} err={}", query_dim, rc,
-                     sqlite3_errmsg(db_));
+                     errMsg);
         return Error{ErrorCode::DatabaseError,
-                     "vec0 search iteration failed rc=" + std::to_string(rc) + ": " +
-                         std::string(sqlite3_errmsg(db_))};
+                     "vec0 search iteration failed rc=" + std::to_string(rc) + ": " + errMsg};
     }
 
     auto fetchedRecords = getVectorsByRowidsUnlocked(nodeIds);
