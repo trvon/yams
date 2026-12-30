@@ -87,11 +87,11 @@ Result<std::optional<PathTreeNode>> findPathTreeNodeInDb(Database& db, int64_t p
                             "centroid_weight, centroid FROM path_tree_nodes "
                             "WHERE parent_id = ? AND path_segment = ?";
 
-    auto stmtResult = db.prepare(sql);
+    auto stmtResult = db.prepareCached(sql);
     if (!stmtResult)
         return stmtResult.error();
 
-    auto stmt = std::move(stmtResult).value();
+    auto& stmt = *stmtResult.value();
     int bindIndex = 1;
 
     if (!parentIsNull) {
@@ -115,13 +115,13 @@ Result<std::optional<PathTreeNode>> findPathTreeNodeByFullPathInDb(Database& db,
     if (fullPath.empty())
         return std::optional<PathTreeNode>{};
 
-    auto stmtResult = db.prepare("SELECT node_id, parent_id, path_segment, full_path, "
-                                 "doc_count, centroid_weight, centroid "
-                                 "FROM path_tree_nodes WHERE full_path = ?");
+    auto stmtResult = db.prepareCached("SELECT node_id, parent_id, path_segment, full_path, "
+                                       "doc_count, centroid_weight, centroid "
+                                       "FROM path_tree_nodes WHERE full_path = ?");
     if (!stmtResult)
         return stmtResult.error();
 
-    auto stmt = std::move(stmtResult).value();
+    auto& stmt = *stmtResult.value();
     if (auto bindRes = stmt.bind(1, fullPath); !bindRes)
         return bindRes.error();
 
@@ -148,12 +148,13 @@ Result<PathTreeNode> MetadataRepository::insertPathTreeNode(int64_t parentId,
                                                             std::string_view pathSegment,
                                                             std::string_view fullPath) {
     return executeQuery<PathTreeNode>([&](Database& db) -> Result<PathTreeNode> {
-        auto insertStmtResult = db.prepare("INSERT OR IGNORE INTO path_tree_nodes "
-                                           "(parent_id, path_segment, full_path) VALUES (?, ?, ?)");
+        auto insertStmtResult =
+            db.prepareCached("INSERT OR IGNORE INTO path_tree_nodes "
+                             "(parent_id, path_segment, full_path) VALUES (?, ?, ?)");
         if (!insertStmtResult)
             return insertStmtResult.error();
 
-        auto insertStmt = std::move(insertStmtResult).value();
+        auto& insertStmt = *insertStmtResult.value();
         if (auto bindParent = bindParentId(insertStmt, 1, parentId); !bindParent)
             return bindParent.error();
         if (auto bindSeg = insertStmt.bind(2, pathSegment); !bindSeg)
@@ -164,13 +165,13 @@ Result<PathTreeNode> MetadataRepository::insertPathTreeNode(int64_t parentId,
         if (auto execResult = insertStmt.execute(); !execResult)
             return execResult.error();
 
-        auto selectStmtResult = db.prepare(
+        auto selectStmtResult = db.prepareCached(
             "SELECT node_id, parent_id, path_segment, full_path, doc_count, centroid_weight "
             "FROM path_tree_nodes WHERE full_path = ?");
         if (!selectStmtResult)
             return selectStmtResult.error();
 
-        auto selectStmt = std::move(selectStmtResult).value();
+        auto& selectStmt = *selectStmtResult.value();
         if (auto bindPath = selectStmt.bind(1, fullPath); !bindPath)
             return bindPath.error();
 
@@ -193,11 +194,11 @@ Result<void> MetadataRepository::incrementPathTreeDocCount(int64_t nodeId, int64
 
         // Use INSERT OR IGNORE to handle concurrent inserts atomically.
         // This avoids the race condition in check-then-insert pattern.
-        auto insertStmtResult = db.prepare(
+        auto insertStmtResult = db.prepareCached(
             "INSERT OR IGNORE INTO path_tree_node_documents (node_id, document_id) VALUES (?, ?)");
         if (!insertStmtResult)
             return insertStmtResult.error();
-        auto insertStmt = std::move(insertStmtResult).value();
+        auto& insertStmt = *insertStmtResult.value();
         if (auto bindNode = insertStmt.bind(1, nodeId); !bindNode)
             return bindNode.error();
         if (auto bindDoc = insertStmt.bind(2, documentId); !bindDoc)
@@ -216,12 +217,12 @@ Result<void> MetadataRepository::incrementPathTreeDocCount(int64_t nodeId, int64
         }
 
         auto updateStmtResult =
-            db.prepare("UPDATE path_tree_nodes "
-                       "SET doc_count = doc_count + 1, last_updated = unixepoch() "
-                       "WHERE node_id = ?");
+            db.prepareCached("UPDATE path_tree_nodes "
+                             "SET doc_count = doc_count + 1, last_updated = unixepoch() "
+                             "WHERE node_id = ?");
         if (!updateStmtResult)
             return updateStmtResult.error();
-        auto updateStmt = std::move(updateStmtResult).value();
+        auto& updateStmt = *updateStmtResult.value();
         if (auto bindNode = updateStmt.bind(1, nodeId); !bindNode)
             return bindNode.error();
         if (auto execUpdate = updateStmt.execute(); !execUpdate)
@@ -818,54 +819,60 @@ Result<void> MetadataRepository::removePathTreeForDocument(const DocumentInfo& i
             parentNodeId = nodeResult.value()->id;
         }
 
-        auto deleteAssocStmtResult = db.prepare(
+        auto deleteAssocStmtResult = db.prepareCached(
             "DELETE FROM path_tree_node_documents WHERE node_id = ? AND document_id = ?");
         if (!deleteAssocStmtResult)
             return deleteAssocStmtResult.error();
-        auto deleteAssocStmt = std::move(deleteAssocStmtResult).value();
+        auto& deleteAssocStmt = *deleteAssocStmtResult.value();
 
         auto decrementStmtResult =
-            db.prepare("UPDATE path_tree_nodes "
-                       "SET doc_count = MAX(0, doc_count - 1), last_updated = unixepoch() "
-                       "WHERE node_id = ?");
+            db.prepareCached("UPDATE path_tree_nodes "
+                             "SET doc_count = MAX(0, doc_count - 1), last_updated = unixepoch() "
+                             "WHERE node_id = ?");
         if (!decrementStmtResult)
             return decrementStmtResult.error();
-        auto decrementStmt = std::move(decrementStmtResult).value();
+        auto& decrementStmt = *decrementStmtResult.value();
 
-        auto selectCentroidStmtResult =
-            db.prepare("SELECT centroid, centroid_weight FROM path_tree_nodes WHERE node_id = ?");
-        if (!selectCentroidStmtResult)
-            return selectCentroidStmtResult.error();
-        auto selectCentroidStmt = std::move(selectCentroidStmtResult).value();
+        std::optional<CachedStatement> selectCentroidCached;
+        std::optional<CachedStatement> clearCentroidCached;
+        std::optional<CachedStatement> updateCentroidCached;
+        if (!embeddingValues.empty()) {
+            auto selectCentroidStmtResult = db.prepareCached(
+                "SELECT centroid, centroid_weight FROM path_tree_nodes WHERE node_id = ?");
+            if (!selectCentroidStmtResult)
+                return selectCentroidStmtResult.error();
+            selectCentroidCached.emplace(std::move(selectCentroidStmtResult).value());
 
-        auto clearCentroidStmtResult =
-            db.prepare("UPDATE path_tree_nodes "
-                       "SET centroid = NULL, centroid_weight = 0, last_updated = unixepoch() "
-                       "WHERE node_id = ?");
-        if (!clearCentroidStmtResult)
-            return clearCentroidStmtResult.error();
-        auto clearCentroidStmt = std::move(clearCentroidStmtResult).value();
+            auto clearCentroidStmtResult = db.prepareCached(
+                "UPDATE path_tree_nodes "
+                "SET centroid = NULL, centroid_weight = 0, last_updated = unixepoch() "
+                "WHERE node_id = ?");
+            if (!clearCentroidStmtResult)
+                return clearCentroidStmtResult.error();
+            clearCentroidCached.emplace(std::move(clearCentroidStmtResult).value());
 
-        auto updateCentroidStmtResult =
-            db.prepare("UPDATE path_tree_nodes "
-                       "SET centroid = ?, centroid_weight = ?, last_updated = unixepoch() "
-                       "WHERE node_id = ?");
-        if (!updateCentroidStmtResult)
-            return updateCentroidStmtResult.error();
-        auto updateCentroidStmt = std::move(updateCentroidStmtResult).value();
+            auto updateCentroidStmtResult = db.prepareCached(
+                "UPDATE path_tree_nodes "
+                "SET centroid = ?, centroid_weight = ?, last_updated = unixepoch() "
+                "WHERE node_id = ?");
+            if (!updateCentroidStmtResult)
+                return updateCentroidStmtResult.error();
+            updateCentroidCached.emplace(std::move(updateCentroidStmtResult).value());
+        }
 
-        auto checkDeleteStmtResult =
-            db.prepare("SELECT doc_count, "
-                       "(SELECT COUNT(*) FROM path_tree_nodes WHERE parent_id = ?) as child_count "
-                       "FROM path_tree_nodes WHERE node_id = ?");
+        auto checkDeleteStmtResult = db.prepareCached(
+            "SELECT doc_count, "
+            "(SELECT COUNT(*) FROM path_tree_nodes WHERE parent_id = ?) as child_count "
+            "FROM path_tree_nodes WHERE node_id = ?");
         if (!checkDeleteStmtResult)
             return checkDeleteStmtResult.error();
-        auto checkDeleteStmt = std::move(checkDeleteStmtResult).value();
+        auto& checkDeleteStmt = *checkDeleteStmtResult.value();
 
-        auto deleteNodeStmtResult = db.prepare("DELETE FROM path_tree_nodes WHERE node_id = ?");
+        auto deleteNodeStmtResult =
+            db.prepareCached("DELETE FROM path_tree_nodes WHERE node_id = ?");
         if (!deleteNodeStmtResult)
             return deleteNodeStmtResult.error();
-        auto deleteNodeStmt = std::move(deleteNodeStmtResult).value();
+        auto& deleteNodeStmt = *deleteNodeStmtResult.value();
 
         for (auto it = pathNodeIds.rbegin(); it != pathNodeIds.rend(); ++it) {
             const int64_t nodeId = *it;
@@ -896,6 +903,10 @@ Result<void> MetadataRepository::removePathTreeForDocument(const DocumentInfo& i
             if (embeddingValues.empty()) {
                 continue;
             }
+
+            auto& selectCentroidStmt = **selectCentroidCached;
+            auto& clearCentroidStmt = **clearCentroidCached;
+            auto& updateCentroidStmt = **updateCentroidCached;
 
             if (auto resetResult = selectCentroidStmt.reset(); !resetResult)
                 return resetResult.error();

@@ -2779,122 +2779,137 @@ public:
 
     Result<std::int64_t> ensurePathNode(const PathNodeDescriptor& descriptor) override {
         return withWriteConnection([&](Database& db) -> Result<std::int64_t> {
-            // Node key: path:<snapshot_id>:<normalized_path>
-            std::string nodeKey = "path:" + descriptor.snapshotId + ":" + descriptor.path;
-
-            // Check if path node exists
-            auto selectStmt =
-                db.prepareCached("SELECT id FROM kg_nodes WHERE node_key = ? AND type = 'path'");
-            if (!selectStmt)
-                return selectStmt.error();
-
-            auto& stmt = *selectStmt.value();
-            auto bindRes = stmt.bindAll(nodeKey);
-            if (!bindRes)
-                return bindRes.error();
-
-            auto stepRes = stmt.step();
-            if (!stepRes)
-                return stepRes.error();
-
             std::int64_t snapshotNodeId = 0;
-            if (stepRes.value()) {
-                snapshotNodeId = stmt.getInt64(0);
-            } else {
-                // Node doesn't exist, create it with properties JSON
-                auto insertStmt = db.prepare(
-                    "INSERT INTO kg_nodes (node_key, label, type, created_time, properties) "
-                    "VALUES (?, ?, 'path', unixepoch(), ?)");
-                if (!insertStmt)
-                    return insertStmt.error();
+            auto txRes = db.transaction([&]() -> Result<void> {
+                // Node key: path:<snapshot_id>:<normalized_path>
+                std::string nodeKey = "path:" + descriptor.snapshotId + ":" + descriptor.path;
 
-                auto& insert = insertStmt.value();
+                {
+                    // Scope CachedStatement before acquiring the same SQL for logicalKey below.
+                    auto selectStmt = db.prepareCached(
+                        "SELECT id FROM kg_nodes WHERE node_key = ? AND type = 'path'");
+                    if (!selectStmt)
+                        return selectStmt.error();
 
-                // Build properties JSON
-                std::string properties = "{";
-                properties += "\"snapshot_id\":\"" + descriptor.snapshotId + "\",";
-                properties += "\"path\":\"" + descriptor.path + "\",";
-                properties +=
-                    "\"is_directory\":" + std::string(descriptor.isDirectory ? "true" : "false");
-                if (!descriptor.rootTreeHash.empty()) {
-                    properties += ",\"root_tree_hash\":\"" + descriptor.rootTreeHash + "\"";
+                    auto& stmt = *selectStmt.value();
+                    auto bindRes = stmt.bindAll(nodeKey);
+                    if (!bindRes)
+                        return bindRes.error();
+
+                    auto stepRes = stmt.step();
+                    if (!stepRes)
+                        return stepRes.error();
+
+                    if (stepRes.value()) {
+                        snapshotNodeId = stmt.getInt64(0);
+                    }
                 }
-                properties += "}";
 
-                auto insertBind = insert.bindAll(nodeKey, descriptor.path, properties);
-                if (!insertBind)
-                    return insertBind.error();
+                if (snapshotNodeId == 0) {
+                    // Node doesn't exist, create it with properties JSON
+                    auto insertStmt = db.prepareCached(
+                        "INSERT INTO kg_nodes (node_key, label, type, created_time, properties) "
+                        "VALUES (?, ?, 'path', unixepoch(), ?)");
+                    if (!insertStmt)
+                        return insertStmt.error();
 
-                auto execRes = insert.execute();
-                if (!execRes)
-                    return execRes.error();
+                    auto& insert = *insertStmt.value();
 
-                snapshotNodeId = db.lastInsertRowId();
-            }
+                    // Build properties JSON
+                    std::string properties = "{";
+                    properties += "\"snapshot_id\":\"" + descriptor.snapshotId + "\",";
+                    properties += "\"path\":\"" + descriptor.path + "\",";
+                    properties += "\"is_directory\":" +
+                                  std::string(descriptor.isDirectory ? "true" : "false");
+                    if (!descriptor.rootTreeHash.empty()) {
+                        properties += ",\"root_tree_hash\":\"" + descriptor.rootTreeHash + "\"";
+                    }
+                    properties += "}";
 
-            // Logical path node to group snapshot path nodes.
-            std::string logicalKey = "path:logical:" + descriptor.path;
-            auto logicalSelect =
-                db.prepareCached("SELECT id FROM kg_nodes WHERE node_key = ? AND type = 'path'");
-            if (!logicalSelect)
-                return logicalSelect.error();
+                    auto insertBind = insert.bindAll(nodeKey, descriptor.path, properties);
+                    if (!insertBind)
+                        return insertBind.error();
 
-            auto& logicalStmt = *logicalSelect.value();
-            auto logicalBind = logicalStmt.bindAll(logicalKey);
-            if (!logicalBind)
-                return logicalBind.error();
+                    auto execRes = insert.execute();
+                    if (!execRes)
+                        return execRes.error();
 
-            auto logicalStep = logicalStmt.step();
-            if (!logicalStep)
-                return logicalStep.error();
+                    snapshotNodeId = db.lastInsertRowId();
+                }
 
-            std::int64_t logicalNodeId = 0;
-            if (logicalStep.value()) {
-                logicalNodeId = logicalStmt.getInt64(0);
-            } else {
-                auto logicalInsert = db.prepare(
-                    "INSERT INTO kg_nodes (node_key, label, type, created_time, properties) "
-                    "VALUES (?, ?, 'path', unixepoch(), ?)");
-                if (!logicalInsert)
-                    return logicalInsert.error();
+                // Logical path node to group snapshot path nodes.
+                std::string logicalKey = "path:logical:" + descriptor.path;
+                std::int64_t logicalNodeId = 0;
+                {
+                    auto logicalSelect = db.prepareCached(
+                        "SELECT id FROM kg_nodes WHERE node_key = ? AND type = 'path'");
+                    if (!logicalSelect)
+                        return logicalSelect.error();
 
-                auto& insert = logicalInsert.value();
-                std::string properties = "{";
-                properties += "\"path\":\"" + descriptor.path + "\",";
-                properties +=
-                    "\"is_directory\":" + std::string(descriptor.isDirectory ? "true" : "false");
-                properties += ",\"logical\":true";
-                properties += "}";
-                auto logicalInsertBind = insert.bindAll(logicalKey, descriptor.path, properties);
-                if (!logicalInsertBind)
-                    return logicalInsertBind.error();
-                auto logicalExec = insert.execute();
-                if (!logicalExec)
-                    return logicalExec.error();
-                logicalNodeId = db.lastInsertRowId();
-            }
+                    auto& logicalStmt = *logicalSelect.value();
+                    auto logicalBind = logicalStmt.bindAll(logicalKey);
+                    if (!logicalBind)
+                        return logicalBind.error();
 
-            if (logicalNodeId > 0 && snapshotNodeId > 0) {
-                auto edgeStmt = db.prepare("INSERT INTO kg_edges (src_node_id, dst_node_id, "
-                                           "relation, created_time, properties) "
-                                           "SELECT ?, ?, 'path_version', unixepoch(), ? "
-                                           "WHERE NOT EXISTS ("
-                                           "  SELECT 1 FROM kg_edges WHERE src_node_id = ? AND "
-                                           "dst_node_id = ? AND relation = 'path_version'"
-                                           ")");
-                if (!edgeStmt)
-                    return edgeStmt.error();
-                std::string edgeProps = "{\"snapshot_id\":\"" + descriptor.snapshotId + "\"}";
-                auto& edge = edgeStmt.value();
-                auto edgeBind = edge.bindAll(logicalNodeId, snapshotNodeId, edgeProps,
-                                             logicalNodeId, snapshotNodeId);
-                if (!edgeBind)
-                    return edgeBind.error();
-                auto edgeExec = edge.execute();
-                if (!edgeExec)
-                    return edgeExec.error();
-            }
+                    auto logicalStep = logicalStmt.step();
+                    if (!logicalStep)
+                        return logicalStep.error();
 
+                    if (logicalStep.value()) {
+                        logicalNodeId = logicalStmt.getInt64(0);
+                    }
+                }
+
+                if (logicalNodeId == 0) {
+                    auto logicalInsert = db.prepareCached(
+                        "INSERT INTO kg_nodes (node_key, label, type, created_time, properties) "
+                        "VALUES (?, ?, 'path', unixepoch(), ?)");
+                    if (!logicalInsert)
+                        return logicalInsert.error();
+
+                    auto& insert = *logicalInsert.value();
+                    std::string properties = "{";
+                    properties += "\"path\":\"" + descriptor.path + "\",";
+                    properties += "\"is_directory\":" +
+                                  std::string(descriptor.isDirectory ? "true" : "false");
+                    properties += ",\"logical\":true";
+                    properties += "}";
+                    auto logicalInsertBind =
+                        insert.bindAll(logicalKey, descriptor.path, properties);
+                    if (!logicalInsertBind)
+                        return logicalInsertBind.error();
+                    auto logicalExec = insert.execute();
+                    if (!logicalExec)
+                        return logicalExec.error();
+                    logicalNodeId = db.lastInsertRowId();
+                }
+
+                if (logicalNodeId > 0 && snapshotNodeId > 0) {
+                    auto edgeStmt =
+                        db.prepareCached("INSERT INTO kg_edges (src_node_id, dst_node_id, "
+                                         "relation, created_time, properties) "
+                                         "SELECT ?, ?, 'path_version', unixepoch(), ? "
+                                         "WHERE NOT EXISTS ("
+                                         "  SELECT 1 FROM kg_edges WHERE src_node_id = ? AND "
+                                         "dst_node_id = ? AND relation = 'path_version'"
+                                         ")");
+                    if (!edgeStmt)
+                        return edgeStmt.error();
+                    std::string edgeProps = "{\"snapshot_id\":\"" + descriptor.snapshotId + "\"}";
+                    auto& edge = *edgeStmt.value();
+                    auto edgeBind = edge.bindAll(logicalNodeId, snapshotNodeId, edgeProps,
+                                                 logicalNodeId, snapshotNodeId);
+                    if (!edgeBind)
+                        return edgeBind.error();
+                    auto edgeExec = edge.execute();
+                    if (!edgeExec)
+                        return edgeExec.error();
+                }
+
+                return Result<void>{};
+            });
+            if (!txRes)
+                return txRes.error();
             return snapshotNodeId;
         });
     }
@@ -2903,13 +2918,13 @@ public:
                                  std::int64_t diffId) override {
         return withWriteConnection([&](Database& db) -> Result<void> {
             // Create edge: path --[has_version]--> blob
-            auto insertStmt = db.prepare("INSERT INTO kg_edges (src_node_id, dst_node_id, "
-                                         "relation, created_time, properties) "
-                                         "VALUES (?, ?, 'has_version', unixepoch(), ?)");
+            auto insertStmt = db.prepareCached("INSERT INTO kg_edges (src_node_id, dst_node_id, "
+                                               "relation, created_time, properties) "
+                                               "VALUES (?, ?, 'has_version', unixepoch(), ?)");
             if (!insertStmt)
                 return insertStmt.error();
 
-            auto& stmt = insertStmt.value();
+            auto& stmt = *insertStmt.value();
             std::string properties = "{\"diff_id\":" + std::to_string(diffId) + "}";
 
             auto bindRes = stmt.bindAll(pathNodeId, blobNodeId, properties);
@@ -2928,13 +2943,13 @@ public:
                                   std::int64_t diffId) override {
         return withWriteConnection([&](Database& db) -> Result<void> {
             // Create edge: old_path --[renamed_to]--> new_path
-            auto insertStmt = db.prepare("INSERT INTO kg_edges (src_node_id, dst_node_id, "
-                                         "relation, created_time, properties) "
-                                         "VALUES (?, ?, 'renamed_to', unixepoch(), ?)");
+            auto insertStmt = db.prepareCached("INSERT INTO kg_edges (src_node_id, dst_node_id, "
+                                               "relation, created_time, properties) "
+                                               "VALUES (?, ?, 'renamed_to', unixepoch(), ?)");
             if (!insertStmt)
                 return insertStmt.error();
 
-            auto& stmt = insertStmt.value();
+            auto& stmt = *insertStmt.value();
             std::string properties = "{\"diff_id\":" + std::to_string(diffId) + "}";
 
             auto bindRes = stmt.bindAll(fromPathNodeId, toPathNodeId, properties);

@@ -470,11 +470,30 @@ public:
     // report it unavailable; grep then scans every document as before.
     virtual bool grepTrigramIndexAvailable() { return false; }
     virtual bool grepTrigramHasCoverage() { return grepTrigramIndexAvailable(); }
+    struct GrepTrigramBatchEntry {
+        int64_t documentId{0};
+        std::string_view sha256Hash;
+        std::string_view bytes;
+    };
     /// Replace a document's indexed trigrams with those of `bytes` (the content grep scans) and
     /// record `sha256Hash` as the covered content.
     virtual Result<void> indexGrepTrigrams(int64_t /*documentId*/, std::string_view /*sha256Hash*/,
                                            std::string_view /*bytes*/) {
         return Error{ErrorCode::NotSupported, "grep trigram index unavailable"};
+    }
+    /// Index a batch of documents in a single transaction when supported; returns the number of
+    /// entries indexed. Default falls back to per-document `indexGrepTrigrams`.
+    virtual Result<std::size_t>
+    indexGrepTrigramsBatch(std::span<const GrepTrigramBatchEntry> entries) {
+        std::size_t count = 0;
+        for (const auto& entry : entries) {
+            auto res = indexGrepTrigrams(entry.documentId, entry.sha256Hash, entry.bytes);
+            if (!res) {
+                return res.error();
+            }
+            ++count;
+        }
+        return count;
     }
     virtual Result<void> removeGrepTrigrams(int64_t /*documentId*/) { return {}; }
     /// A document grep would scan whose bytes are not indexed at their current hash.
@@ -1027,6 +1046,8 @@ public:
     bool grepTrigramHasCoverage() override;
     Result<void> indexGrepTrigrams(int64_t documentId, std::string_view sha256Hash,
                                    std::string_view bytes) override;
+    Result<std::size_t>
+    indexGrepTrigramsBatch(std::span<const GrepTrigramBatchEntry> entries) override;
     Result<void> removeGrepTrigrams(int64_t documentId) override;
     Result<std::vector<GrepTrigramPending>> grepTrigramPending(std::size_t limit,
                                                                int64_t maxBytes) override;
