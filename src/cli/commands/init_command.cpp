@@ -465,15 +465,6 @@ private:
         return masked;
     }
 
-    static std::string trimWhitespace(std::string value) {
-        const auto first = value.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos) {
-            return {};
-        }
-        const auto last = value.find_last_not_of(" \t\r\n");
-        return value.substr(first, last - first + 1);
-    }
-
     static void printLaterCommand(const std::string& command) {
         std::cout << formatLaterCommand(command);
     }
@@ -528,7 +519,7 @@ private:
     }
 
     static std::string normalizeS3EndpointInput(std::string endpoint) {
-        endpoint = trimWhitespace(std::move(endpoint));
+        endpoint = yams::common::trimCopy(endpoint);
         if (endpoint.empty()) {
             return endpoint;
         }

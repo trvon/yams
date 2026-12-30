@@ -8,10 +8,6 @@ namespace yams::daemon {
 
 namespace {
 
-std::string toLower(std::string_view value) {
-    return yams::common::asciiToLowerCopy(value);
-}
-
 RerankerChoice none(std::string warning = {}) {
     return RerankerChoice{RerankerSource::None, "none", std::move(warning)};
 }
@@ -48,7 +44,7 @@ EmbeddingRerankCapability classifyEmbeddingReranker(bool providerAvailable, bool
     if (isSimeonProvider) {
         return EmbeddingRerankCapability::SimeonInProcess;
     }
-    if (toLower(embeddingModel).find("colbert") != std::string::npos) {
+    if (yams::common::asciiToLowerCopy(embeddingModel).find("colbert") != std::string::npos) {
         return EmbeddingRerankCapability::Colbert;
     }
     return EmbeddingRerankCapability::CannotScore;
@@ -56,7 +52,7 @@ EmbeddingRerankCapability classifyEmbeddingReranker(bool providerAvailable, bool
 
 RerankerChoice chooseReranker(std::string_view configuredBackend,
                               EmbeddingRerankCapability embedding, bool simeonOuterMaxSim) {
-    const std::string backend = toLower(configuredBackend);
+    const std::string backend = yams::common::asciiToLowerCopy(configuredBackend);
 
     if (backend.empty() || backend == "auto") {
         return chooseAuto(embedding, simeonOuterMaxSim);

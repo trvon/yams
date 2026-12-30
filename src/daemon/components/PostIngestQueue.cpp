@@ -94,18 +94,6 @@ PostIngestBatchPolicy resolvePostIngestBatchPolicy() {
     return {};
 }
 
-std::string normalizeEntityTextForKey(std::string_view text) {
-    return yams::search::normalizeEntityTextForKey(text);
-}
-
-std::string canonicalizeNlEntityType(std::string_view rawType, std::string_view rawText) {
-    return yams::search::canonicalizeEntityType(rawType, rawText);
-}
-
-bool isLowValueNlEntity(std::string_view normalizedText, std::string_view normalizedType) {
-    return yams::search::isLowValueEntityText(normalizedText, normalizedType);
-}
-
 bool isUsefulNlEntity(const search::QueryConcept& qc) {
     if (qc.text.empty() || qc.confidence < kMinNlEntityConfidence) {
         return false;
@@ -126,9 +114,9 @@ bool isUsefulNlEntity(const search::QueryConcept& qc) {
         return false;
     }
 
-    const std::string normalizedText = normalizeEntityTextForKey(qc.text);
-    const std::string normalizedType = canonicalizeNlEntityType(qc.type, qc.text);
-    if (isLowValueNlEntity(normalizedText, normalizedType)) {
+    const std::string normalizedText = yams::search::normalizeEntityTextForKey(qc.text);
+    const std::string normalizedType = yams::search::canonicalizeEntityType(qc.type, qc.text);
+    if (yams::search::isLowValueEntityText(normalizedText, normalizedType)) {
         return false;
     }
     return true;
@@ -2116,8 +2104,8 @@ void PostIngestQueue::processEntityExtractionStage(const std::string& hash, int6
                     canonicalNodes.push_back(node);
 
                     if (node.type.has_value() && !node.type->empty()) {
-                        entityTypeCounts[canonicalizeNlEntityType(*node.type,
-                                                                  node.label.value_or(""))] += 1;
+                        entityTypeCounts[yams::search::canonicalizeEntityType(
+                            *node.type, node.label.value_or(""))] += 1;
                     } else {
                         entityTypeCounts["unknown"] += 1;
                     }
@@ -2483,9 +2471,9 @@ void PostIngestQueue::processTitleExtractionStage(
                     continue;
                 }
 
-                std::string key = canonicalizeNlEntityType(qc.type, qc.text);
+                std::string key = yams::search::canonicalizeEntityType(qc.type, qc.text);
                 key.push_back(':');
-                key.append(normalizeEntityTextForKey(qc.text));
+                key.append(yams::search::normalizeEntityTextForKey(qc.text));
 
                 auto it = nlEntityByKey.find(key);
                 if (it == nlEntityByKey.end() || qc.confidence > it->second->confidence) {
