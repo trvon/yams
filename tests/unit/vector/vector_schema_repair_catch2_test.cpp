@@ -6,7 +6,7 @@
 //
 // No environment-based skip: neither the repair functions nor SqliteVecBackend read
 // YAMS_DISABLE_VECTORS / YAMS_SQLITE_VEC_SKIP_INIT, and sqlite-vec-cpp is statically linked
-// (ensureVecLoaded is a no-op), so these cases run as-is in the CI unit lane, which exports both.
+// (ensureVecLoaded is a no-op), so these cases run unconditionally.
 
 #include <catch2/catch_test_macros.hpp>
 

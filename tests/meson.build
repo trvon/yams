@@ -2017,21 +2017,51 @@ if catch2_dep.found()
     install: false,
   )
 
-#Storage submodule tests(StorageEngine, CompressedStorageEngine, ReferenceCounter, etc.)
+#Storage submodule tests split by domain for parallel meson test execution and failure locality
 #Migrated from GTest as part of yams - 3s4 / yams - 8b9
-  catch2_storage_submodule_exe = executable('catch2_storage_submodule',
+  catch2_storage_reference_counter_exe = executable('catch2_storage_reference_counter',
     files(
       'unit/storage/block_reference_repair_catch2_test.cpp',
-      'unit/storage/compressed_storage_engine_catch2_test.cpp',
-      'unit/storage/compressed_storage_stats_catch2_test.cpp',
-      'unit/storage/storage_backend_engine_adapter_catch2_test.cpp',
       'unit/storage/reference_counter_catch2_test.cpp',
       'unit/storage/sqlite_retry_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_storage_engine_core_exe = executable('catch2_storage_engine_core',
+    files(
+      'unit/storage/storage_engine_catch2_test.cpp',
+      'unit/storage/storage_engine_integrity_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_storage_compressed_exe = executable('catch2_storage_compressed',
+    files(
+      'unit/storage/compressed_storage_engine_catch2_test.cpp',
+      'unit/storage/compressed_storage_stats_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_storage_backends_exe = executable('catch2_storage_backends',
+    files(
+      'unit/storage/storage_backend_engine_adapter_catch2_test.cpp',
       'unit/storage/s3_signer_catch2_test.cpp',
       'unit/storage/storage_backend_factory_catch2_test.cpp',
       'unit/storage/storage_runtime_resolver_catch2_test.cpp',
-      'unit/storage/storage_engine_catch2_test.cpp',
-      'unit/storage/storage_engine_integrity_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
@@ -2232,40 +2262,70 @@ if catch2_dep.found()
     install: false,
   )
 
-#MCP submodule tests(MCPServer, Transport, JSON - RPC, Tools Schema, etc.)
+#MCP submodule tests split by domain for parallel meson test execution and failure locality
 #Migrated from GTest as part of yams - 3s4 / yams - 84g
-  catch2_mcp_submodule_exe = executable('catch2_mcp_submodule',
+  catch2_mcp_protocol_transport_exe = executable('catch2_mcp_protocol_transport',
     files(
       'unit/mcp/initialize_response_catch2_test.cpp',
       'unit/mcp/mcp_add_disconnect_catch2_test.cpp',
+      'unit/mcp/mcp_disconnect_uniform_errors_catch2_test.cpp',
+      'unit/mcp/mcp_error_handling_catch2_test.cpp',
+      'unit/mcp/mcp_jsonrpc_roundtrip_catch2_test.cpp',
+      'unit/mcp/mcp_protocol_version_features_test.cpp',
+      'unit/mcp/mcp_socket_resolution_catch2_test.cpp',
+      'unit/mcp/mcp_timeout_catch2_test.cpp',
+      'unit/mcp/stdio_transport_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_mcp_server_lifecycle_exe = executable('catch2_mcp_server_lifecycle',
+    files(
       'unit/mcp/mcp_apps/capability_negotiation_test.cpp',
       'unit/mcp/mcp_apps/tool_metadata_test.cpp',
       'unit/mcp/mcp_apps/ui_resource_handling_test.cpp',
-      'unit/mcp/mcp_daemon_dto_parsing_catch2_test.cpp',
-      'unit/mcp/mcp_daemon_dto_parsing_more_catch2_test.cpp',
-      'unit/mcp/mcp_error_handling_catch2_test.cpp',
-      'unit/mcp/mcp_context_suggestion_catch2_test.cpp',
-      'unit/mcp/mcp_semantic_dedupe_catch2_test.cpp',
-      'unit/mcp/mcp_disconnect_uniform_errors_catch2_test.cpp',
       'unit/mcp/mcp_doctor_flags_catch2_test.cpp',
-      'unit/mcp/mcp_jsonrpc_roundtrip_catch2_test.cpp',
-      'unit/mcp/mcp_protocol_version_features_test.cpp',
       'unit/mcp/mcp_prompts_catch2_test.cpp',
       'unit/mcp/mcp_resource_read_catch2_test.cpp',
-      'unit/mcp/mcp_request_routing_catch2_test.cpp',
-      'unit/mcp/mcp_search_dto_catch2_test.cpp',
-      'unit/mcp/mcp_tool_registry_dto_roundtrip_catch2_test.cpp',
       'unit/mcp/mcp_server_catch2_test.cpp',
       'unit/mcp/mcp_server_exec_catch2_test.cpp',
-      'unit/mcp/mcp_socket_resolution_catch2_test.cpp',
-      'unit/mcp/mcp_timeout_catch2_test.cpp',
-      'unit/mcp/mcp_code_mode_catch2_test.cpp',
-      'unit/mcp/mcp_composite_dispatch_catch2_test.cpp',
-      'unit/mcp/mcp_mode_router_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_mcp_dto_registry_exe = executable('catch2_mcp_dto_registry',
+    files(
+      'unit/mcp/mcp_daemon_dto_parsing_catch2_test.cpp',
+      'unit/mcp/mcp_daemon_dto_parsing_more_catch2_test.cpp',
+      'unit/mcp/mcp_search_dto_catch2_test.cpp',
+      'unit/mcp/mcp_tool_registry_dto_roundtrip_catch2_test.cpp',
       'unit/mcp/mcp_tool_registry_wrappers_catch2_test.cpp',
       'unit/mcp/tool_registry_edge_catch2_test.cpp',
       'unit/mcp/mcp_tools_schema_and_smoke_catch2_test.cpp',
-      'unit/mcp/stdio_transport_catch2_test.cpp',
+      'unit/mcp/mcp_context_suggestion_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_mcp_dispatch_routing_exe = executable('catch2_mcp_dispatch_routing',
+    files(
+      'unit/mcp/mcp_code_mode_catch2_test.cpp',
+      'unit/mcp/mcp_composite_dispatch_catch2_test.cpp',
+      'unit/mcp/mcp_mode_router_catch2_test.cpp',
+      'unit/mcp/mcp_request_routing_catch2_test.cpp',
+      'unit/mcp/mcp_semantic_dedupe_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
@@ -2550,18 +2610,38 @@ if catch2_dep.found()
   if get_option('enable-vector-tests')
     vector_test_cpp_args = test_cpp_noerror_args + ['-DYAMS_TESTING=1']
 
-    catch2_vector_submodule_exe = executable('catch2_vector_submodule',
+    catch2_vector_sqlite_vec_comprehensive_exe = executable('catch2_vector_sqlite_vec_comprehensive',
+      files(
+        'unit/vector/sqlite_vec_backend_comprehensive_catch2_test.cpp',
+      ),
+      include_directories: incs,
+      dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+      cpp_args: vector_test_cpp_args,
+      build_rpath: ':'.join(_test_rpaths),
+      install: false,
+    )
+
+    catch2_vector_sqlite_vec_lifecycle_exe = executable('catch2_vector_sqlite_vec_lifecycle',
+      files(
+        'unit/vector/sqlite_vec_backend_persistence_catch2_test.cpp',
+        'unit/vector/sqlite_vec_backend_spq_incremental_catch2_test.cpp',
+        'unit/vector/sqlite_vec_c_api_smoke_catch2_test.cpp',
+        'unit/vector/vector_schema_migration_vec0_catch2_test.cpp',
+        'unit/vector/vector_dimension_validation_catch2_test.cpp',
+      ),
+      include_directories: incs,
+      dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+      cpp_args: vector_test_cpp_args,
+      build_rpath: ':'.join(_test_rpaths),
+      install: false,
+    )
+
+    catch2_vector_chunking_index_exe = executable('catch2_vector_chunking_index',
       files(
         'unit/vector/document_chunker_catch2_test.cpp',
         'unit/vector/dim_resolver_catch2_test.cpp',
         'unit/vector/embedding_service_synthetic_catch2_test.cpp',
-        'unit/vector/sqlite_vec_backend_comprehensive_catch2_test.cpp',
-        'unit/vector/sqlite_vec_backend_persistence_catch2_test.cpp',
-        'unit/vector/sqlite_vec_backend_spq_incremental_catch2_test.cpp',
         'unit/vector/static_cosine_ann_index_catch2_test.cpp',
-        'unit/vector/sqlite_vec_c_api_smoke_catch2_test.cpp',
-        'unit/vector/vector_schema_migration_vec0_catch2_test.cpp',
-        'unit/vector/vector_dimension_validation_catch2_test.cpp',
         'unit/vector/vector_smoke_catch2_test.cpp',
         'unit/vector/simeon_backend_catch2_test.cpp',
       ),
@@ -4070,24 +4150,42 @@ if catch2_dep.found()
     timeout: 60
   )
 
-  test('storage_submodule', catch2_storage_submodule_exe,
+  test('storage_reference_counter', catch2_storage_reference_counter_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
+  test('storage_engine_core', catch2_storage_engine_core_exe,
     suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
+  test('storage_engine_core_slow', catch2_storage_engine_core_exe,
+    suite: ['catch2', 'slow', 'storage', 'concurrency'],
+    args: ['[slow]'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 300
+  )
+
+  test('storage_compressed', catch2_storage_compressed_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
+  test('storage_backends', catch2_storage_backends_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
   )
 
   test('compressed_corpus_invariants', compressed_corpus_invariants_catch2_test,
     suite: ['catch2', 'unit', 'storage', 'concurrency'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 180
-  )
-
-  test('storage_submodule_slow', catch2_storage_submodule_exe,
-    suite: ['catch2', 'slow', 'storage', 'concurrency'],
-    args: ['[slow]'],
-    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
-    timeout: 300
   )
 
   test('benchmark_invocation', catch2_benchmark_invocation_exe,
@@ -4105,9 +4203,34 @@ if catch2_dep.found()
     timeout: heavy_submodule_timeout
   )
 
-  test('mcp_submodule', catch2_mcp_submodule_exe,
+  test('mcp_protocol_transport', catch2_mcp_protocol_transport_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_server_lifecycle', catch2_mcp_server_lifecycle_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_dto_registry', catch2_mcp_dto_registry_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_dispatch_routing', catch2_mcp_dispatch_routing_exe,
     suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_dispatch_routing_slow', catch2_mcp_dispatch_routing_exe,
+    suite: ['catch2', 'slow', 'mcp', 'concurrency'],
+    args: ['[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 180
   )
@@ -4116,13 +4239,6 @@ if catch2_dep.found()
     suite: ['catch2', 'unit', 'mcp'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
-  )
-
-  test('mcp_submodule_slow', catch2_mcp_submodule_exe,
-    suite: ['catch2', 'slow', 'mcp', 'concurrency'],
-    args: ['[slow]'],
-    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
-    timeout: 180
   )
 
   cli_test_env = {
@@ -4233,13 +4349,25 @@ if catch2_dep.found()
     timeout: 60
   )
 
-#Vector test suite(requires enable - vector - tests)
+#Vector test suites(requires enable - vector - tests)
 #Migrated from GTest as part of yams - 3s4 / yams - 1d4
   if get_option('enable-vector-tests')
-    test('vector_submodule', catch2_vector_submodule_exe,
+    test('vector_sqlite_vec_comprehensive', catch2_vector_sqlite_vec_comprehensive_exe,
       suite: ['catch2', 'unit', 'vector', 'concurrency'],
       env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
       timeout: heavy_submodule_timeout
+    )
+
+    test('vector_sqlite_vec_lifecycle', catch2_vector_sqlite_vec_lifecycle_exe,
+      suite: ['catch2', 'unit', 'vector', 'concurrency'],
+      env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+      timeout: 180
+    )
+
+    test('vector_chunking_index', catch2_vector_chunking_index_exe,
+      suite: ['catch2', 'unit', 'vector', 'concurrency'],
+      env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+      timeout: 180
     )
   endif
 
