@@ -109,25 +109,30 @@ if (get_option('enable-integration-tests') or dbg) and catch2_dep.found()
       timeout: 240 * _test_timeout_scale,
     )
 
-    smoke_daemon_cli_exe = executable('yams_smoke_daemon_cli_tests',
-      files(
-        'cli_subprocess_segfault_regression_smoke_catch2_test.cpp',
-        'daemon_cli_start_status_regression_smoke_catch2_test.cpp',
-      ),
-      objects: smoke_main_objs,
-      include_directories: incs,
-      dependencies: smoke_common_deps,
-      cpp_args: smoke_common_cpp_args,
-      install: false,
-    )
+    # Both cases in yams_smoke_daemon_cli_tests SKIP unconditionally on Windows
+    # (Unix-only subprocess signal & POSIX shell start/status checks); Catch2 v3
+    # exits non-zero when every selected case skips, so declare only on POSIX.
+    if host_machine.system() != 'windows'
+      smoke_daemon_cli_exe = executable('yams_smoke_daemon_cli_tests',
+        files(
+          'cli_subprocess_segfault_regression_smoke_catch2_test.cpp',
+          'daemon_cli_start_status_regression_smoke_catch2_test.cpp',
+        ),
+        objects: smoke_main_objs,
+        include_directories: incs,
+        dependencies: smoke_common_deps,
+        cpp_args: smoke_common_cpp_args,
+        install: false,
+      )
 
-    test('integration_smoke_daemon_cli', smoke_daemon_cli_exe,
-      suite: smoke_common_suites,
-      env: smoke_common_env,
-      depends: smoke_test_depends,
-      is_parallel: true,
-      timeout: 300 * _test_timeout_scale,
-    )
+      test('integration_smoke_daemon_cli', smoke_daemon_cli_exe,
+        suite: smoke_common_suites,
+        env: smoke_common_env,
+        depends: smoke_test_depends,
+        is_parallel: true,
+        timeout: 300 * _test_timeout_scale,
+      )
+    endif
 
     smoke_daemon_pipeline_exe = executable('yams_smoke_daemon_pipeline_tests',
       files(
