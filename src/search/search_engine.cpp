@@ -23,12 +23,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <iomanip>
+#include <cstdio>
 #include <limits>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -99,27 +99,37 @@ struct FusedEntry {
     std::optional<double> vecNorm;
 };
 
-void ingestLeg(const std::vector<SearchLegCandidate>& candidates, const NormalizedLegScores& norm,
+template <typename CandidateVec>
+void ingestLeg(CandidateVec& candidates, const NormalizedLegScores& norm,
                std::unordered_map<std::string, FusedEntry>& entries,
                std::optional<double> FusedEntry::* field) {
+    constexpr bool kCanMove = !std::is_const_v<CandidateVec>;
     for (size_t i = 0; i < candidates.size(); ++i) {
-        const auto& c = candidates[i];
+        auto& c = candidates[i];
         const std::string& key = !c.documentHash.empty() ? c.documentHash : c.document.sha256Hash;
         if (key.empty()) {
             continue;
         }
         auto& entry = entries[key];
         if (entry.document.sha256Hash.empty()) {
-            entry.document = c.document;
+            if constexpr (kCanMove) {
+                entry.document = std::move(c.document);
+            } else {
+                entry.document = c.document;
+            }
             if (entry.document.sha256Hash.empty()) {
-                entry.document.sha256Hash = key;
+                entry.document.sha256Hash = c.documentHash;
             }
             if (entry.document.id == 0) {
                 entry.document.id = c.documentId;
             }
         }
         if (entry.snippet.empty() && !c.snippet.empty()) {
-            entry.snippet = c.snippet;
+            if constexpr (kCanMove) {
+                entry.snippet = std::move(c.snippet);
+            } else {
+                entry.snippet = c.snippet;
+            }
         }
         const double score = norm.scores[i];
         auto& slot = entry.*field;
@@ -139,9 +149,12 @@ std::vector<double> extractRawScores(const std::vector<SearchLegCandidate>& cand
 }
 
 std::string formatFloat3(double v) {
-    std::ostringstream oss;
-    oss << std::fixed << std::setprecision(3) << v;
-    return oss.str();
+    char buf[32];
+    int n = std::snprintf(buf, sizeof(buf), "%.3f", v);
+    if (n > 0) {
+        return std::string(buf, static_cast<size_t>(std::min<int>(n, sizeof(buf) - 1)));
+    }
+    return "0.000";
 }
 
 void populateExtensionFacet(SearchResponse& response) {
@@ -215,13 +228,13 @@ NormalizedLegScores normalizeLegScores(const std::vector<SearchLegCandidate>& ca
     return out;
 }
 
-SearchFusionOutput fuseSearchCandidates(const std::vector<SearchLegCandidate>& ftsCandidates,
-                                        const std::vector<SearchLegCandidate>& simeonCandidates,
-                                        const std::vector<SearchLegCandidate>& vectorCandidates,
-                                        QueryIntent intent, const CorpusSearchProfile& profile,
-                                        const SearchEngineConfig::V2Config& config,
-                                        const SearchParams& params,
-                                        const std::unordered_set<std::string>* allowedHashes) {
+template <typename CandidateVec>
+SearchFusionOutput
+fuseSearchCandidatesImpl(CandidateVec& ftsCandidates, CandidateVec& simeonCandidates,
+                         CandidateVec& vectorCandidates, QueryIntent intent,
+                         const CorpusSearchProfile& profile,
+                         const SearchEngineConfig::V2Config& config, const SearchParams& params,
+                         const std::unordered_set<std::string>* allowedHashes) {
     SearchFusionOutput output;
 
     const auto ftsNorm =
@@ -332,6 +345,17 @@ SearchFusionOutput fuseSearchCandidates(const std::vector<SearchLegCandidate>& f
               });
 
     return output;
+}
+
+SearchFusionOutput fuseSearchCandidates(const std::vector<SearchLegCandidate>& ftsCandidates,
+                                        const std::vector<SearchLegCandidate>& simeonCandidates,
+                                        const std::vector<SearchLegCandidate>& vectorCandidates,
+                                        QueryIntent intent, const CorpusSearchProfile& profile,
+                                        const SearchEngineConfig::V2Config& config,
+                                        const SearchParams& params,
+                                        const std::unordered_set<std::string>* allowedHashes) {
+    return fuseSearchCandidatesImpl(ftsCandidates, simeonCandidates, vectorCandidates, intent,
+                                    profile, config, params, allowedHashes);
 }
 
 void applyStage3Rerank(std::vector<SearchResult>& results, std::span<const float> rerankScores,
@@ -636,9 +660,9 @@ Result<SearchResponse> executeSearch(
     const auto tFuse = std::chrono::steady_clock::now();
     auto fused = [&]() {
         YAMS_ZONE_SCOPED_N("search::fusion");
-        return fuseSearchCandidates(ftsCandidates, simeonCandidates, vectorCandidates, intent,
-                                    profile, cfg, params,
-                                    allowedTagHashes ? &*allowedTagHashes : nullptr);
+        return fuseSearchCandidatesImpl(ftsCandidates, simeonCandidates, vectorCandidates, intent,
+                                        profile, cfg, params,
+                                        allowedTagHashes ? &*allowedTagHashes : nullptr);
     }();
     response.componentTimingMicros["fusion"] =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -

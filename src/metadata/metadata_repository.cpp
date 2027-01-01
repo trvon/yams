@@ -1619,10 +1619,10 @@ Result<void> indexDocumentContentImpl(Database& db, int64_t documentId, const st
 
     if (verifyDocumentExists) {
         // Verify document exists before indexing (FTS5 doesn't enforce foreign keys)
-        auto checkStmt = db.prepare("SELECT COUNT(*) FROM documents WHERE id = ?");
+        auto checkStmt = db.prepareCached("SELECT COUNT(*) FROM documents WHERE id = ?");
         if (!checkStmt)
             return checkStmt.error();
-        Statement checkS = std::move(checkStmt).value();
+        auto& checkS = *checkStmt.value();
         auto checkBind = checkS.bind(1, documentId);
         if (!checkBind)
             return checkBind.error();
@@ -1775,10 +1775,10 @@ Result<bool> MetadataRepository::hasFtsEntry(int64_t documentId) {
         if (!fts5Result.value())
             return false; // FTS5 not available, no entry possible
 
-        auto stmtResult = db.prepare("SELECT rowid FROM documents_fts WHERE rowid = ?");
+        auto stmtResult = db.prepareCached("SELECT rowid FROM documents_fts WHERE rowid = ?");
         if (!stmtResult)
             return stmtResult.error();
-        Statement stmt = std::move(stmtResult).value();
+        auto& stmt = *stmtResult.value();
         auto bindResult = stmt.bind(1, documentId);
         if (!bindResult)
             return bindResult.error();
@@ -1853,11 +1853,11 @@ Result<void> MetadataRepository::removeFromIndex(int64_t documentId) {
             return {};
         }
 
-        auto stmtResult = db.prepare("DELETE FROM documents_fts WHERE rowid = ?");
+        auto stmtResult = db.prepareCached("DELETE FROM documents_fts WHERE rowid = ?");
         if (!stmtResult)
             return stmtResult.error();
 
-        Statement stmt = std::move(stmtResult).value();
+        auto& stmt = *stmtResult.value();
         auto bindResult = stmt.bind(1, documentId);
         if (!bindResult)
             return bindResult.error();
@@ -4382,7 +4382,7 @@ MetadataRepository::findDocumentsBySessionId(const std::string& sessionId) {
 
 Result<int64_t> MetadataRepository::countDocumentsBySessionId(const std::string& sessionId) {
     return executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
-        auto stmtResult = db.prepare(R"(
+        auto stmtResult = db.prepareCached(R"(
             SELECT COUNT(DISTINCT document_id)
             FROM metadata
             WHERE key = 'session_id' AND value = ?
@@ -4391,7 +4391,7 @@ Result<int64_t> MetadataRepository::countDocumentsBySessionId(const std::string&
         if (!stmtResult)
             return stmtResult.error();
 
-        Statement stmt = std::move(stmtResult).value();
+        auto& stmt = *stmtResult.value();
         auto bindResult = stmt.bind(1, sessionId);
         if (!bindResult)
             return bindResult.error();
@@ -4668,7 +4668,7 @@ MetadataRepository::findDocumentsByTags(const std::vector<std::string>& tags, bo
 Result<std::vector<std::string>> MetadataRepository::getDocumentTags(int64_t documentId) {
     return executeReadQuery<std::vector<std::string>>(
         [&](Database& db) -> Result<std::vector<std::string>> {
-            auto stmtResult = db.prepare(R"(
+            auto stmtResult = db.prepareCached(R"(
                 SELECT key
                 FROM metadata
                 WHERE document_id = ?
@@ -4679,7 +4679,7 @@ Result<std::vector<std::string>> MetadataRepository::getDocumentTags(int64_t doc
             if (!stmtResult)
                 return stmtResult.error();
 
-            Statement stmt = std::move(stmtResult).value();
+            auto& stmt = *stmtResult.value();
             auto bindResult = stmt.bind(1, documentId);
             if (!bindResult)
                 return Error{bindResult.error()};
