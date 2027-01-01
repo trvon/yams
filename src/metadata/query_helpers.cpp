@@ -4,6 +4,7 @@
 #include <string_view>
 #include <unordered_set>
 #include <vector>
+#include <yams/metadata/path_utils.h>
 #include <yams/metadata/query_helpers.h>
 
 namespace yams::metadata::sql {

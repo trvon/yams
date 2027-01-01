@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Bodies of MemorySyncLoop, moved out of the header (see memory_sync.h for the contract).
+#include <yams/crypto/hasher.h>
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/profiling.h>
 

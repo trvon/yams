@@ -17,6 +17,7 @@
 #include <yams/manifest/manifest_manager.h>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/metadata_repository.h>
+#include <yams/storage/storage_engine.h>
 #include <yams/vector/vector_database.h>
 
 #include <nlohmann/json.hpp>

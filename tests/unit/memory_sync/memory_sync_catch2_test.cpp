@@ -22,6 +22,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
+#include <yams/crypto/hasher.h>
 #include <yams/memory_sync/memory_sync.h>
 #include <yams/memory_sync/writer_auth.h>
 #include <yams/storage/storage_backend.h>

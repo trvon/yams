@@ -8,6 +8,7 @@
 #include <yams/compression/framed_payload.h>
 #include <yams/crypto/hasher.h>
 #include <yams/manifest/manifest_manager.h>
+#include <yams/storage/storage_engine.h>
 
 #include <sqlite3.h>
 #include <cstddef>

@@ -19,6 +19,8 @@
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
+#include <yams/core/thread_annotations.h>
+
 #include <yams/core/types.h>
 #include <yams/daemon/components/knowledge_graph_completion.h>
 #include <yams/daemon/components/ResourceGovernor.h>
@@ -564,8 +566,8 @@ private:
     std::atomic<std::size_t> inFlight_{0};
 
     mutable std::mutex statsMutex_;
-    Stats stats_;
-    std::unordered_map<std::string, SourceTiming> sourceTimings_;
+    Stats stats_ YAMS_GUARDED_BY(statsMutex_);
+    std::unordered_map<std::string, SourceTiming> sourceTimings_ YAMS_GUARDED_BY(statsMutex_);
 };
 
 } // namespace yams::daemon

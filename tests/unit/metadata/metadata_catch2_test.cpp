@@ -16,6 +16,7 @@
 #include <yams/metadata/database.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/metadata_repository.h>
+#include <yams/metadata/path_utils.h>
 #include <yams/metadata/query_helpers.h>
 
 #include "src/metadata/repository/document_query_filters.hpp"

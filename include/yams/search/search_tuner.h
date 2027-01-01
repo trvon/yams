@@ -1,6 +1,7 @@
 #pragma once
 
 #include <yams/common/transparent_hash.h>
+#include <yams/core/thread_annotations.h>
 #include <yams/core/types.h>
 #include <yams/search/relevance_label_store.h>
 #include <yams/search/search_engine_config.h>
@@ -924,9 +925,9 @@ private:
         std::string lastDecision;
     };
 
-    [[nodiscard]] SearchEngineConfig buildConfigFromParamsLocked() const;
-    [[nodiscard]] nlohmann::json adaptiveStateToJsonLocked() const;
-    void observeLocked(const RuntimeTelemetry& telemetry);
+    [[nodiscard]] SearchEngineConfig buildConfigFromParamsLocked() const YAMS_REQUIRES(mutex_);
+    [[nodiscard]] nlohmann::json adaptiveStateToJsonLocked() const YAMS_REQUIRES(mutex_);
+    void observeLocked(const RuntimeTelemetry& telemetry) YAMS_REQUIRES(mutex_);
 
     TuningState state_;
     TunedParams baseParams_;
@@ -935,9 +936,9 @@ private:
     storage::CorpusStats stats_; // Keep a copy for toJson()
     SearchEngineConfig baseConfig_{};
     mutable std::mutex mutex_;
-    AdaptiveRuntimeState adaptive_;
-    std::filesystem::path persistPath_; // empty => auto-persist disabled
-    std::uint64_t lastPersistedObservation_ = 0;
+    AdaptiveRuntimeState adaptive_ YAMS_GUARDED_BY(mutex_);
+    std::filesystem::path persistPath_ YAMS_GUARDED_BY(mutex_); // empty => auto-persist disabled
+    std::uint64_t lastPersistedObservation_ YAMS_GUARDED_BY(mutex_) = 0;
 };
 
 } // namespace yams::search
