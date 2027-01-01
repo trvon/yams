@@ -1,20 +1,15 @@
 #pragma once
 
-#include <yams/core/concepts.h>
 #include <yams/core/types.h>
 
 #include <atomic>
 #include <filesystem>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <ranges>
-#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include <yams/compression/compression_header.h>

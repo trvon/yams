@@ -1,12 +1,17 @@
 // pi-lens-ignore: fatal error
 #include <yams/api/content_store_builder.h>
 #include <yams/api/content_store_error.h>
+#include <yams/chunking/chunker.h>
 #include <yams/chunking/streaming_chunker.h>
 #include <yams/common/fs_utils.h>
 #include <yams/compression/compression_policy.h>
 #include <yams/config/config_helpers.h>
+#include <yams/crypto/hasher.h>
+#include <yams/manifest/manifest_manager.h>
 #include <yams/storage/compressed_storage_engine.h>
 #include <yams/storage/packed_storage_engine.h>
+#include <yams/storage/reference_counter.h>
+#include <yams/storage/storage_engine.h>
 
 #include <spdlog/spdlog.h>
 #include <algorithm>

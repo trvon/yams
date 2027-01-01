@@ -3,6 +3,7 @@
 #pragma once
 
 // pi-lens-ignore: fatal error
+#include <yams/core/thread_annotations.h>
 #include <yams/daemon/p2p/p2p_protocol.h>
 #include <yams/metadata/database.h>
 
@@ -73,12 +74,13 @@ public:
 private:
     PeerRegistry(std::unique_ptr<metadata::Database> database, std::size_t maxPeers);
     Result<void> initializeSchema();
-    Result<std::optional<std::string>> findPinLocked(std::string_view nodeId) const;
-    Result<bool> operatorPinnedLocked(std::string_view nodeId) const;
-    Result<std::size_t> peerCountLocked() const;
+    Result<std::optional<std::string>> findPinLocked(std::string_view nodeId) const
+        YAMS_REQUIRES(mutex_);
+    Result<bool> operatorPinnedLocked(std::string_view nodeId) const YAMS_REQUIRES(mutex_);
+    Result<std::size_t> peerCountLocked() const YAMS_REQUIRES(mutex_);
 
     mutable std::mutex mutex_;
-    std::unique_ptr<metadata::Database> database_;
+    std::unique_ptr<metadata::Database> database_ YAMS_GUARDED_BY(mutex_);
     std::size_t maxPeers_{1024};
 };
 

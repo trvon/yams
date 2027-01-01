@@ -24,7 +24,6 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <yams/core/types.h>
-#include <yams/crypto/hasher.h>
 #include <yams/memory_sync/key_policy.h>
 #include <yams/memory_sync/memory_sync_limits.h>
 #include <yams/memory_sync/records.h>

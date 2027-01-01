@@ -1,11 +1,10 @@
 #pragma once
 
-#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
-#include <optional>
+#include <string>
 
 namespace yams::api {
 

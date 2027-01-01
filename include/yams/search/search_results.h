@@ -5,7 +5,6 @@
 #include <unordered_map>
 #include <vector>
 #include <yams/core/types.h>
-#include <yams/metadata/document_metadata.h>
 
 namespace yams::search {
 
