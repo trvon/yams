@@ -3,6 +3,24 @@ set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 
+# Buffer stdin ref updates before unsetting git env vars so we can skip delete-only pushes
+# and still pass ref lines downstream to coverage hooks.
+PREPUSH_REFS="$(cat || true)"
+if [ -n "${PREPUSH_REFS}" ]; then
+  has_non_delete=0
+  while read -r _local_ref local_sha _remote_ref _remote_sha; do
+    [ -z "${local_sha:-}" ] && continue
+    if [ "${local_sha}" != "0000000000000000000000000000000000000000" ]; then
+      has_non_delete=1
+      break
+    fi
+  done <<< "${PREPUSH_REFS}"
+  if [ "${has_non_delete}" -eq 0 ]; then
+    echo "[pre-push] delete-only push; skipping pre-push gate" >&2
+    exit 0
+  fi
+fi
+
 # Git exports repository-local overrides to hooks. Do not let test fixtures in
 # temporary directories inherit this worktree's refs, index or shared config.
 git_local_env="$(git rev-parse --local-env-vars)"
@@ -13,6 +31,15 @@ unset git_local_env git_env_name
 
 if [ "${YAMS_SKIP_PREPUSH_CI_GATE:-0}" != "1" ]; then
   gate_args=()
+  # Default to the fast room-backed push gate; opt into full host ASan+TSan rebuilds
+  # via YAMS_PREPUSH_MODE=full.
+  prepush_mode="${YAMS_PREPUSH_MODE:-fast}"
+  if [ "${prepush_mode}" = "fast" ]; then
+    gate_args+=(--fast)
+  elif [ "${prepush_mode}" != "full" ]; then
+    echo "[pre-push] unknown YAMS_PREPUSH_MODE='${prepush_mode}' (expected 'fast' or 'full')" >&2
+    exit 2
+  fi
   if [ "${YAMS_PREPUSH_GATE_SELF_TEST:-0}" = "1" ]; then
     gate_args+=(--self-test)
   fi
@@ -31,7 +58,7 @@ else
 fi
 
 if [ "${YAMS_PREPUSH_COVERAGE:-0}" = "1" ]; then
-  "$REPO_ROOT/scripts/run-local-coverage.sh" "$@"
+  printf '%s\n' "${PREPUSH_REFS}" | "$REPO_ROOT/scripts/run-local-coverage.sh" "$@"
 else
   echo "[pre-push] coverage gate skipped; set YAMS_PREPUSH_COVERAGE=1 to run it" >&2
 fi
