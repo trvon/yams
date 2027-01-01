@@ -31,11 +31,11 @@ using repository::scope_exit;
 
 Result<int64_t> MetadataRepository::getEmbeddedDocumentCount() {
     return executeReadQuery<int64_t>([&](Database& db) -> Result<int64_t> {
-        auto stmtResult =
-            db.prepare("SELECT COUNT(*) FROM document_embeddings_status WHERE has_embedding = 1");
+        auto stmtResult = db.prepareCached(
+            "SELECT COUNT(*) FROM document_embeddings_status WHERE has_embedding = 1");
         if (!stmtResult)
             return stmtResult.error();
-        auto& stmt = stmtResult.value();
+        auto& stmt = *stmtResult.value();
         auto stepResult = stmt.step();
         if (!stepResult)
             return stepResult.error();
@@ -284,19 +284,19 @@ Result<void> MetadataRepository::batchUpdateDocumentEmbeddingStatusByHashes(
 
             // Ensure model_id exists in vector_models (FK constraint) - once per batch
             if (!modelId.empty()) {
-                auto ensureModelStmt = db.prepare(R"(
+                auto ensureModelStmt = db.prepareCached(R"(
                     INSERT OR IGNORE INTO vector_models (model_id, model_name, embedding_dim)
                     VALUES (?, ?, 0)
                 )");
                 if (ensureModelStmt) {
-                    auto& mstmt = ensureModelStmt.value();
+                    auto& mstmt = *ensureModelStmt.value();
                     mstmt.bind(1, modelId);
                     mstmt.bind(2, modelId); // Use model_id as name if not registered
                     (void)mstmt.execute();
                 }
             }
 
-            auto lookupStmt = db.prepare(R"(
+            auto lookupStmt = db.prepareCached(R"(
                 SELECT d.id, COALESCE(des.has_embedding, 0)
                 FROM documents d
                 LEFT JOIN document_embeddings_status des ON d.id = des.document_id
@@ -306,7 +306,7 @@ Result<void> MetadataRepository::batchUpdateDocumentEmbeddingStatusByHashes(
                 return lookupStmt.error();
             }
 
-            auto updateStmt = db.prepare(R"(
+            auto updateStmt = db.prepareCached(R"(
                 INSERT INTO document_embeddings_status (document_id, has_embedding, model_id, updated_at)
                 VALUES (?, ?, ?, unixepoch())
                 ON CONFLICT(document_id) DO UPDATE SET
@@ -318,8 +318,8 @@ Result<void> MetadataRepository::batchUpdateDocumentEmbeddingStatusByHashes(
                 return updateStmt.error();
             }
 
-            auto& lstmt = lookupStmt.value();
-            auto& ustmt = updateStmt.value();
+            auto& lstmt = *lookupStmt.value();
+            auto& ustmt = *updateStmt.value();
             int64_t embeddedDelta = 0;
 
             for (const auto& hash : hashes) {
@@ -1060,7 +1060,7 @@ Result<void> MetadataRepository::reconcileDocumentEmbeddingStatusByHashes(
 
 Result<bool> MetadataRepository::hasDocumentEmbeddingByHash(const std::string& hash) {
     return executeReadQuery<bool>([&](Database& db) -> Result<bool> {
-        auto stmtResult = db.prepare(R"(
+        auto stmtResult = db.prepareCached(R"(
             SELECT COALESCE(des.has_embedding, 0)
             FROM documents d
             LEFT JOIN document_embeddings_status des ON d.id = des.document_id
@@ -1069,7 +1069,7 @@ Result<bool> MetadataRepository::hasDocumentEmbeddingByHash(const std::string& h
         if (!stmtResult)
             return stmtResult.error();
 
-        auto& stmt = stmtResult.value();
+        auto& stmt = *stmtResult.value();
         if (auto r = stmt.bind(1, hash); !r)
             return r.error();
 
@@ -1089,7 +1089,7 @@ Result<bool> MetadataRepository::hasDocumentEmbeddingByHash(const std::string& h
 Result<std::unordered_set<std::string>> MetadataRepository::getOpenEmbeddingDerivationHashes() {
     return executeReadQuery<std::unordered_set<std::string>>(
         [&](Database& db) -> Result<std::unordered_set<std::string>> {
-            auto stmtResult = db.prepare(R"(
+            auto stmtResult = db.prepareCached(R"(
             SELECT d.sha256_hash
             FROM documents d
             JOIN document_embedding_derivations ded ON ded.document_id = d.id
@@ -1097,7 +1097,7 @@ Result<std::unordered_set<std::string>> MetadataRepository::getOpenEmbeddingDeri
         )");
             if (!stmtResult)
                 return stmtResult.error();
-            auto& stmt = stmtResult.value();
+            auto& stmt = *stmtResult.value();
             std::unordered_set<std::string> hashes;
             while (true) {
                 auto step = stmt.step();
@@ -1390,7 +1390,7 @@ Result<void> MetadataRepository::batchUpdateDocumentExtractionStatuses(
 Result<void> MetadataRepository::updateDocumentRepairStatus(const std::string& hash,
                                                             RepairStatus status) {
     return executeQuery<void>([&](Database& db) -> Result<void> {
-        auto updateStmt = db.prepare(R"(
+        auto updateStmt = db.prepareCached(R"(
             UPDATE documents
             SET repair_status = ?, repair_attempted_at = unixepoch(), repair_attempts = repair_attempts + 1
             WHERE sha256_hash = ?
@@ -1398,7 +1398,7 @@ Result<void> MetadataRepository::updateDocumentRepairStatus(const std::string& h
         if (!updateStmt)
             return updateStmt.error();
 
-        auto& stmt = updateStmt.value();
+        auto& stmt = *updateStmt.value();
         if (auto r = stmt.bind(1, RepairStatusUtils::toString(status)); !r)
             return r.error();
         if (auto r = stmt.bind(2, hash); !r)

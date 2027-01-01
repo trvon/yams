@@ -968,7 +968,17 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
     registerWakeTimer(stage, timer);
 
     auto idleDelay = std::chrono::milliseconds(5);
-    constexpr auto kMaxIdleDelay = std::chrono::milliseconds(50);
+    // Idle back-off ceiling. Enqueue paths call signalWake(stage) to cancel this timer on its
+    // executor, so active-ingest wakeup latency stays 0ms while idle stages avoid 4x20 = 80
+    // timer wakeups/sec on an idle daemon (matches IngestService::channelPoller).
+    auto maxIdleDelay = []() {
+        auto snap = TuningSnapshotRegistry::instance().get();
+        if (snap && snap->daemonIdle) {
+            return std::chrono::milliseconds(std::max<uint32_t>(1u, TuneAdvisor::idleTickMs()));
+        }
+        uint32_t pollMs = snap ? snap->workerPollMs : TuneAdvisor::workerPollMs();
+        return std::chrono::milliseconds(std::max<uint32_t>(1u, pollMs));
+    };
 
     while (!stop_.load(std::memory_order_acquire)) {
         if (stagePaused_[idx].load(std::memory_order_acquire) ||
@@ -1022,8 +1032,11 @@ PostIngestQueue::runStageLoop(Stage stage, boost::asio::any_io_executor workerEx
                 idleDelay = std::chrono::milliseconds(5);
             } else {
                 checkDrainAndSignal();
-                if (idleDelay < kMaxIdleDelay) {
-                    idleDelay = std::min(kMaxIdleDelay, idleDelay * 2);
+                const auto cap = maxIdleDelay();
+                if (idleDelay < cap) {
+                    idleDelay = std::min(cap, idleDelay * 2);
+                } else if (idleDelay > cap) {
+                    idleDelay = cap;
                 }
             }
             continue;

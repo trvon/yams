@@ -277,10 +277,9 @@ public:
     Result<int64_t> insert(Database& db, const Entity& entity) {
         static const std::string sql = buildInsertSql<Entity>();
 
-        // Use prepare() not prepareCached() for INSERT to avoid statement reuse issues
-        YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
-        YAMS_TRY(bindEntityColumns(stmt, entity));
-        YAMS_TRY(stmt.execute());
+        YAMS_TRY_UNWRAP(stmt, db.prepareCached(sql));
+        YAMS_TRY(bindEntityColumns(*stmt, entity));
+        YAMS_TRY(stmt->execute());
 
         return db.lastInsertRowId();
     }
@@ -297,7 +296,7 @@ public:
     Result<void> update(Database& db, const Entity& entity) {
         static const std::string sql = buildUpdateSql<Entity>();
 
-        YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+        YAMS_TRY_UNWRAP(stmt, db.prepareCached(sql));
 
         // Bind all non-PK columns first, then PK for WHERE clause
         int idx = 1;
@@ -315,7 +314,7 @@ public:
                  if (Col::kIsPrimaryKey != wantPk) {
                      return;
                  }
-                 bindResult = stmt.bind(idx++, entity.*(col.member));
+                 bindResult = stmt->bind(idx++, entity.*(col.member));
              }()),
              ...);
             return bindResult;
@@ -325,7 +324,7 @@ public:
         YAMS_TRY(bindByPkFlag(std::make_index_sequence<N>{}, false));
         YAMS_TRY(bindByPkFlag(std::make_index_sequence<N>{}, true));
 
-        return stmt.execute();
+        return stmt->execute();
     }
 
     /**
@@ -391,10 +390,12 @@ public:
         YAMS_TRY(db.beginTransaction());
         auto rollback = scope_exit([&db]() { db.rollback(); });
 
+        YAMS_TRY_UNWRAP(stmt, db.prepareCached(sql));
         for (const auto& entity : entities) {
-            YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
-            YAMS_TRY(bindEntityColumns(stmt, entity));
-            YAMS_TRY(stmt.execute());
+            YAMS_TRY(stmt->reset());
+            YAMS_TRY(stmt->clearBindings());
+            YAMS_TRY(bindEntityColumns(*stmt, entity));
+            YAMS_TRY(stmt->execute());
             ids.push_back(db.lastInsertRowId());
         }
 
@@ -497,10 +498,10 @@ public:
                           ") VALUES (" + placeholders + ") ON CONFLICT(" +
                           std::string(conflictColumn) + ") DO UPDATE SET " + updateSet;
 
-        YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
-        YAMS_TRY(bindEntityColumns(stmt, entity));
+        YAMS_TRY_UNWRAP(stmt, db.prepareCached(sql));
+        YAMS_TRY(bindEntityColumns(*stmt, entity));
 
-        return stmt.execute();
+        return stmt->execute();
     }
 
     /**
@@ -520,11 +521,12 @@ public:
         YAMS_TRY(db.beginTransaction());
         auto rollback = scope_exit([&db]() { db.rollback(); });
 
-        YAMS_TRY_UNWRAP(stmt, db.prepare(sql));
+        YAMS_TRY_UNWRAP(stmt, db.prepareCached(sql));
         int64_t updated = 0;
 
         for (const auto& entity : entities) {
-            YAMS_TRY(stmt.reset());
+            YAMS_TRY(stmt->reset());
+            YAMS_TRY(stmt->clearBindings());
 
             // Bind SET columns (non-PK) first, then PK for WHERE clause
             int idx = 1;
@@ -542,7 +544,7 @@ public:
                      if (Col::kIsPrimaryKey != wantPk) {
                          return;
                      }
-                     bindResult = stmt.bind(idx++, entity.*(col.member));
+                     bindResult = stmt->bind(idx++, entity.*(col.member));
                  }()),
                  ...);
                 return bindResult;
@@ -551,7 +553,7 @@ public:
             YAMS_TRY(bindByPkFlag(std::make_index_sequence<N>{}, false));
             YAMS_TRY(bindByPkFlag(std::make_index_sequence<N>{}, true));
 
-            YAMS_TRY(stmt.execute());
+            YAMS_TRY(stmt->execute());
             updated += db.changes();
         }
 
