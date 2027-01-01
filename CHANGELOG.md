@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.27.0 (2027-01-01)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### Other Changes
+* refactor(core,daemon,mcp,sync): explicit lifecycle FSMs across client, MCP, P2P, daemon, and sync by @trvon in https://github.com/trvon/yams/pull/962
+* fix(cli,config,tests,fuzz): harden restore/migration, expand coverage/ASan/UBSan, and add fuzzers by @trvon in https://github.com/trvon/yams/pull/969
+* fix(storage,repair,metadata): harden file-loss & integrity invariants and add crash/corruption baseline suite by @trvon in https://github.com/trvon/yams/pull/973
+* docs(benchmarks): document packed WAL storage benchmarks, integrity oracle, and config by @trvon in https://github.com/trvon/yams/pull/979
+* feat(storage,mobile,metadata): pack-aware read/repair/doctor, mobile packed flag, and grep freshness index pushdown by @trvon in https://github.com/trvon/yams/pull/980
+* feat(vector): bump sqlite-vec-cpp to 8b32ae4 and wire quantized vec0 + packed4 FastScan by @trvon in https://github.com/trvon/yams/pull/985
+* chore: promote experimental to main by @github-actions[bot] in https://github.com/trvon/yams/pull/986
+* fix(daemon): split co_await cancellation_state for GCC Docker builds by @0xkite in https://github.com/trvon/yams/pull/987
+* chore: promote experimental to main by @github-actions[bot] in https://github.com/trvon/yams/pull/988
+* perf(build): Docker ccache/jobs, Boost.Asio PCH coverage, and raw JSON MCP schemas by @trvon in https://github.com/trvon/yams/pull/989
+* perf(runtime): ServiceManager concurrency safety, MCP/regex hot paths, Apple Silicon padding, and centroid txns by @trvon in https://github.com/trvon/yams/pull/990
+* refactor(cleanup): remove dead parseToml, consolidate string utilities, and enforce YAMS_GUARDED_BY by @trvon in https://github.com/trvon/yams/pull/991
+* TuneAdvisor: add acquire fence before seq2 in readDynamicCapsConsistent by @carlosqwqqwq in https://github.com/trvon/yams/pull/993
+* perf(mcp,search,storage): raw JSON MCP schemas, in-place leg normalization, and move-on-dequeue by @0xkite in https://github.com/trvon/yams/pull/994
+* perf(vector,metadata): lightweight vector count on delete and cached/transactional embedding status updates by @0xkite in https://github.com/trvon/yams/pull/995
+* perf(metadata,tests): ConnectionPool 128B cache-line isolation and deterministic WorkCoordinator stop-throw test by @0xkite in https://github.com/trvon/yams/pull/996
+* ci: bound compiler caches, fix Windows sccache/PCH, and tune Docker GHA caching by @trvon in https://github.com/trvon/yams/pull/997
+* build(tests): deduplicate repeated CLI listener and ORT/ONNX test TUs by @trvon in https://github.com/trvon/yams/pull/998
+* perf(build): add metadata/daemon-client PCHs and prune heavy transitive headers by @trvon in https://github.com/trvon/yams/pull/999
+* perf(search,metadata): zero-copy chunk vector aggregation, batched grep trigrams, and cached SQLite statements by @trvon in https://github.com/trvon/yams/pull/1000
+* refactor: remove dead public headers and redundant local string/entity wrappers by @trvon in https://github.com/trvon/yams/pull/1001
+* perf(build,daemon): add vector/storage PCHs, prune unused headers, and enforce YAMS_GUARDED_BY by @trvon in https://github.com/trvon/yams/pull/1002
+* perf(metadata,vector): cache prepared statements in KnowledgeGraphStore and vec0 search by @trvon in https://github.com/trvon/yams/pull/1003
+* perf(daemon-client): replace 1ms/10ms timer polling with event-driven wakeup in AsioTransportAdapter by @trvon in https://github.com/trvon/yams/pull/1004
+* ci: discover sanitizer-core and mobile targets dynamically via Meson suites by @trvon in https://github.com/trvon/yams/pull/1005
+* ci: unmask static sqlite-vec vector, repair, and hybrid-search tests by @trvon in https://github.com/trvon/yams/pull/1006
+* test: split storage, mcp, and vector unit monoliths and clean stale vector workarounds by @trvon in https://github.com/trvon/yams/pull/1007
+* test: split integration_smoke and parallelize isolated daemon integration tests by @trvon in https://github.com/trvon/yams/pull/1008
+* ci: remove dead clang-tidy step and add nightly coverage workflow by @trvon in https://github.com/trvon/yams/pull/1009
+* chore: promote experimental to main by @trvon in https://github.com/trvon/yams/pull/1010
+
+## New Contributors
+* @carlosqwqqwq made their first contribution in https://github.com/trvon/yams/pull/993
+
+**Full Changelog**: https://github.com/trvon/yams/compare/v0.26.2...v0.27.0
+
 ## 0.26.2 (2026-12-25)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
