@@ -92,6 +92,7 @@ private:
         std::weak_ptr<boost::asio::steady_timer> wakeTimer YAMS_GUARDED_BY(mutex);
         bool active{false}; // Guarded by mutex (waited via unique_lock + doneCv)
         std::atomic<bool> stop{false};
+        std::atomic<bool> wakePosted{false};
     };
 
     bool process(Job& job);

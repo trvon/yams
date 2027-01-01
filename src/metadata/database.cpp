@@ -556,7 +556,7 @@ Result<CachedStatement> Database::prepareCached(std::string_view sql) {
         Statement stmt(db_, sqlCopy);
         return CachedStatement(std::move(stmt), this, std::move(sqlCopy));
     } catch (const std::exception& e) {
-        return Error{ErrorCode::DatabaseError, e.what()};
+        return make_sqlite_error(sqlite3_errcode(db_), e.what());
     }
 }
 

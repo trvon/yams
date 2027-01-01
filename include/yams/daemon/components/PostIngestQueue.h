@@ -213,6 +213,10 @@ public:
     std::uint64_t entitySegmentEdgesCreated() const {
         return entitySegmentEdgesCreated_.load(std::memory_order_relaxed);
     }
+
+    /// Wake the extraction stage loop immediately when an external producer (e.g. RepairService
+    /// stuck-document recovery) pushes directly to the post-ingest event-bus channel.
+    void notifyExtractionReady() { signalWake(Stage::Extraction); }
     std::uint64_t bodySegmentNodesCreated() const {
         return bodySegmentNodesCreated_.load(std::memory_order_relaxed);
     }

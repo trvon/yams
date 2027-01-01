@@ -716,6 +716,9 @@ void PostIngestQueue::enqueueBatchToChannel(
         while (!stop_.load(std::memory_order_acquire)) {
             if (channel->try_push(item)) {
                 ++pushed;
+                if (pushed == 1) {
+                    signalWake(Stage::Extraction);
+                }
                 break;
             }
             if (attempts == 0) {
