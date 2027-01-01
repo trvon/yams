@@ -239,50 +239,63 @@ std::string buildInList(size_t count) {
 template <typename RowT, typename RowMapper, typename RowVisitor>
 Result<std::vector<RowT>> executePreparedVectorQuery(Database& db, const std::string& sql,
                                                      const std::vector<BindParam>& params,
-                                                     RowMapper&& mapRow, RowVisitor&& onRow) {
+                                                     RowMapper&& mapRow, RowVisitor&& onRow,
+                                                     bool cacheStatement = true) {
+    auto runWithStmt = [&](Statement& stmt) -> Result<std::vector<RowT>> {
+        int index = 1;
+        for (const auto& param : params) {
+            Result<void> bindResult;
+            if (param.type == BindParam::Type::Text) {
+                bindResult = stmt.bind(index, param.text);
+            } else {
+                bindResult = stmt.bind(index, param.integer);
+            }
+            if (!bindResult) {
+                return bindResult.error();
+            }
+            ++index;
+        }
+
+        std::vector<RowT> rows;
+        while (true) {
+            auto stepResult = stmt.step();
+            if (!stepResult) {
+                return stepResult.error();
+            }
+            if (!stepResult.value())
+                break;
+
+            RowT row = mapRow(stmt);
+            onRow(row);
+            rows.push_back(std::move(row));
+        }
+
+        return rows;
+    };
+
+    if (cacheStatement && sql.size() <= 4096) {
+        auto cachedResult = db.prepareCached(sql);
+        if (!cachedResult) {
+            return cachedResult.error();
+        }
+        return runWithStmt(*cachedResult.value());
+    }
+
     auto stmtResult = db.prepare(sql);
     if (!stmtResult) {
         return stmtResult.error();
     }
-
     Statement stmt = std::move(stmtResult).value();
-    int index = 1;
-    for (const auto& param : params) {
-        Result<void> bindResult;
-        if (param.type == BindParam::Type::Text) {
-            bindResult = stmt.bind(index, param.text);
-        } else {
-            bindResult = stmt.bind(index, param.integer);
-        }
-        if (!bindResult) {
-            return bindResult.error();
-        }
-        ++index;
-    }
-
-    std::vector<RowT> rows;
-    while (true) {
-        auto stepResult = stmt.step();
-        if (!stepResult) {
-            return stepResult.error();
-        }
-        if (!stepResult.value())
-            break;
-
-        RowT row = mapRow(stmt);
-        onRow(row);
-        rows.push_back(std::move(row));
-    }
-
-    return rows;
+    return runWithStmt(stmt);
 }
 
 template <typename RowT, typename RowMapper>
 Result<std::vector<RowT>> executePreparedVectorQuery(Database& db, const std::string& sql,
                                                      const std::vector<BindParam>& params,
-                                                     RowMapper&& mapRow) {
-    return executePreparedVectorQuery<RowT>(db, sql, params, std::forward<RowMapper>(mapRow),
-                                            [](RowT&) {});
+                                                     RowMapper&& mapRow,
+                                                     bool cacheStatement = true) {
+    return executePreparedVectorQuery<RowT>(
+        db, sql, params, std::forward<RowMapper>(mapRow), [](RowT&) {}, cacheStatement);
 }
 
 uint64_t clampNonNegativeCount(int64_t value) {
@@ -646,29 +659,38 @@ Result<std::optional<DocumentInfo>> MetadataRepository::getDocumentByCondition(
 Result<std::vector<DocumentInfo>> MetadataRepository::queryDocumentsBySpec(
     Database& db, const sql::QuerySpec& spec,
     const std::function<Result<void>(Statement&)>& binder) const {
-    auto stmtResult = db.prepare(sql::buildSelect(spec));
+    const std::string sql = sql::buildSelect(spec);
+    auto runWithStmt = [&](Statement& stmt) -> Result<std::vector<DocumentInfo>> {
+        if (binder) {
+            auto bindResult = binder(stmt);
+            if (!bindResult)
+                return bindResult.error();
+        }
+
+        std::vector<DocumentInfo> result;
+        while (true) {
+            auto stepResult = stmt.step();
+            if (!stepResult)
+                return stepResult.error();
+            if (!stepResult.value())
+                break;
+
+            result.push_back(mapDocumentRow(stmt));
+        }
+
+        return result;
+    };
+
+    if (!spec.limit.has_value() && !spec.offset.has_value() && sql.size() <= 4096) {
+        YAMS_TRY_UNWRAP(cachedStmt, db.prepareCached(sql));
+        return runWithStmt(*cachedStmt);
+    }
+
+    auto stmtResult = db.prepare(sql);
     if (!stmtResult)
         return stmtResult.error();
-
     Statement stmt = std::move(stmtResult).value();
-    if (binder) {
-        auto bindResult = binder(stmt);
-        if (!bindResult)
-            return bindResult.error();
-    }
-
-    std::vector<DocumentInfo> result;
-    while (true) {
-        auto stepResult = stmt.step();
-        if (!stepResult)
-            return stepResult.error();
-        if (!stepResult.value())
-            break;
-
-        result.push_back(mapDocumentRow(stmt));
-    }
-
-    return result;
+    return runWithStmt(stmt);
 }
 
 std::optional<DocumentInfo>
@@ -801,19 +823,31 @@ void MetadataRepository::flushPathCacheBuffer() const {
     }
 
     if (updated->data.size() > pathCacheCapacity_) {
-        std::vector<std::pair<std::string, PathCacheSnapshot::Entry*>> entries;
+        struct EvictCandidate {
+            decltype(updated->data)::iterator it;
+            uint64_t lastHitSeq;
+            uint64_t insertedSeq;
+        };
+        std::vector<EvictCandidate> entries;
         entries.reserve(updated->data.size());
-        for (auto& kv : updated->data) {
-            entries.emplace_back(kv.first, &kv.second);
+        for (auto it = updated->data.begin(); it != updated->data.end(); ++it) {
+            entries.push_back(EvictCandidate{it, it->second.lastHitSeq, it->second.insertedSeq});
         }
-        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
-            if (a.second->lastHitSeq != b.second->lastHitSeq)
-                return a.second->lastHitSeq < b.second->lastHitSeq;
-            return a.second->insertedSeq < b.second->insertedSeq;
-        });
         const auto need = updated->data.size() - pathCacheCapacity_;
-        for (std::size_t i = 0; i < need && i < entries.size(); ++i) {
-            updated->data.erase(entries[i].first);
+        auto nth = entries.begin() + static_cast<std::ptrdiff_t>(need);
+        std::nth_element(entries.begin(), nth, entries.end(),
+                         [](const EvictCandidate& a, const EvictCandidate& b) {
+                             if (a.lastHitSeq != b.lastHitSeq)
+                                 return a.lastHitSeq < b.lastHitSeq;
+                             return a.insertedSeq < b.insertedSeq;
+                         });
+        // std::unordered_map::erase(iterator) never invalidates iterators to other elements.
+        static_assert(std::is_same_v<decltype(updated->data),
+                                     std::unordered_map<std::string, PathCacheSnapshot::Entry>>,
+                      "iterator-based erasure in flushPathCacheBuffer requires node-based "
+                      "std::unordered_map");
+        for (auto it = entries.begin(); it != nth; ++it) {
+            updated->data.erase(it->it);
         }
     }
 
@@ -2305,9 +2339,10 @@ MetadataRepository::queryDocuments(const DocumentQueryOptions& requested) {
                     params = std::move(cteParams);
                 }
             }
+            const bool cacheStatement = options.documentIds.empty();
             auto execResult = executePreparedVectorQuery<DocumentInfo>(
                 db, sql, params, [&](const Statement& stmt) { return mapDocumentRow(stmt); },
-                [&](const DocumentInfo& doc) { storePathCache(doc); });
+                [&](const DocumentInfo& doc) { storePathCache(doc); }, cacheStatement);
             if (!execResult) {
                 if (joinFtsForContains) {
                     spdlog::debug("MetadataRepository::queryDocuments prepare failed (falling back "
@@ -3113,13 +3148,13 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                     addIntParam(params, opts.offset);
                 }
 
+                int topKLimit = 0;
                 if (opts.usePathLocations) {
                     const std::size_t baseConditions =
                         (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
                     const bool unfilteredForTopK = (conditions.size() == baseConditions) &&
                                                    !joinFtsForContains &&
                                                    pushedMetadataFilters.empty();
-                    int topKLimit = 0;
                     if (unfilteredForTopK && opts.limit > 0 &&
                         (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
                         const int64_t combined = static_cast<int64_t>(opts.limit) +
@@ -3143,9 +3178,11 @@ MetadataRepository::queryDocumentsForListProjection(const DocumentQueryOptions& 
                         params = std::move(cteParams);
                     }
                 }
+                const bool cacheStatement = options.documentIds.empty() && topKLimit == 0;
                 return executePreparedVectorQuery<ListDocumentProjection>(
                     db, sql, params,
-                    [&](const Statement& stmt) { return mapListProjectionRow(stmt); });
+                    [&](const Statement& stmt) { return mapListProjectionRow(stmt); },
+                    cacheStatement);
             };
 
             const bool tryFts = options.containsFragment && options.containsUsesFts &&
@@ -3331,13 +3368,13 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                     addIntParam(params, opts.offset);
                 }
 
+                int topKLimit = 0;
                 if (opts.usePathLocations) {
                     const std::size_t baseConditions =
                         (!opts.includeExpired && hasExpiresAt_) ? 1U : 0U;
                     const bool unfilteredForTopK =
                         (conditions.size() == baseConditions) && !joinFtsForContains &&
                         pushedMetadataFilters.empty() && pushedDocumentIds.empty();
-                    int topKLimit = 0;
                     if (unfilteredForTopK && opts.limit > 0 &&
                         (opts.orderByIndexedDesc || opts.orderByNameAsc)) {
                         const int64_t combined = static_cast<int64_t>(opts.limit) +
@@ -3363,8 +3400,10 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                         params = std::move(cteParams);
                     }
                 }
+                const bool cacheStatement = options.documentIds.empty() && topKLimit == 0;
                 return executePreparedVectorQuery<GrepCandidateProjection>(
-                    db, sql, params, [&](const Statement& stmt) {
+                    db, sql, params,
+                    [&](const Statement& stmt) {
                         GrepCandidateProjection p;
                         p.id = stmt.getInt64(0);
                         p.filePath = stmt.getString(1);
@@ -3374,7 +3413,8 @@ MetadataRepository::queryDocumentsForGrepCandidates(const DocumentQueryOptions& 
                         p.contentExtracted = stmt.getInt(5) != 0;
                         p.indexedTime = stmt.getInt64(6);
                         return p;
-                    });
+                    },
+                    cacheStatement);
             };
 
             const bool tryFts = options.containsFragment && options.containsUsesFts &&

@@ -525,17 +525,7 @@ Result<std::unordered_map<std::string, MetadataValue>>
 MetadataRepository::getAllMetadata(int64_t documentId) {
     return executeReadQuery<std::unordered_map<std::string, MetadataValue>>(
         [&](Database& db) -> Result<std::unordered_map<std::string, MetadataValue>> {
-            repository::CrudOps<repository::MetadataEntry> ops;
-            YAMS_TRY_UNWRAP(entries, ops.query(db, "document_id = ?", documentId));
-
-            std::unordered_map<std::string, MetadataValue> result;
-            for (const auto& entry : entries) {
-                MetadataValue value;
-                value.value = entry.value;
-                value.type = MetadataValueTypeUtils::fromString(entry.valueType);
-                result[entry.key] = value;
-            }
-            return result;
+            return getAllMetadataInternal(db, documentId);
         });
 }
 
@@ -552,6 +542,7 @@ MetadataRepository::getMetadataForDocuments(std::span<const int64_t> documentIds
             -> Result<std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>>> {
             using yams::metadata::sql::QuerySpec;
             std::unordered_map<int64_t, std::unordered_map<std::string, MetadataValue>> result;
+            result.reserve(documentIds.size());
 
             for (std::size_t offset = 0; offset < documentIds.size();
                  offset += kMaxMetadataBatchQueryIds) {
@@ -590,16 +581,22 @@ MetadataRepository::getMetadataForDocuments(std::span<const int64_t> documentIds
                     YAMS_TRY(stmt.bind(index++, id));
                 }
 
+                int64_t lastDocId = -1;
+                std::unordered_map<std::string, MetadataValue>* lastDocMap = nullptr;
                 while (true) {
                     YAMS_TRY_UNWRAP(hasRow, stmt.step());
                     if (!hasRow)
                         break;
 
                     const int64_t docId = stmt.getInt64(0);
+                    if (lastDocMap == nullptr || docId != lastDocId) {
+                        lastDocId = docId;
+                        lastDocMap = &result[docId];
+                    }
                     MetadataValue value;
                     value.value = stmt.getString(2);
                     value.type = MetadataValueTypeUtils::fromString(stmt.getString(3));
-                    result[docId][stmt.getString(1)] = value;
+                    lastDocMap->insert_or_assign(stmt.getString(1), std::move(value));
                 }
             }
 
