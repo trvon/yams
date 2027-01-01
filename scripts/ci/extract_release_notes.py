@@ -25,7 +25,10 @@ VERSION_HEADING_RE = re.compile(
 
 
 def normalize_version(version: str) -> str:
-    return version.strip().lstrip("vV")
+    norm = version.strip()
+    if norm.lower().startswith("yams-"):
+        norm = norm[5:]
+    return norm.lstrip("vV")
 
 
 def extract_version_notes(changelog_text: str, version: str) -> str | None:

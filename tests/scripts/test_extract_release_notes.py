@@ -53,6 +53,12 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         self.assertIn("Older release notes", notes)
         self.assertNotIn("quantized vec0", notes)
 
+    def test_normalizes_yams_v_prefixed_tag(self) -> None:
+        notes = ern.extract_version_notes(SAMPLE_CHANGELOG, "yams-v0.27.0")
+        self.assertIsNotNone(notes)
+        assert notes is not None
+        self.assertIn("quantized vec0", notes)
+
     def test_fails_closed_when_version_missing(self) -> None:
         self.assertIsNone(ern.extract_version_notes(SAMPLE_CHANGELOG, "v0.99.0"))
 
