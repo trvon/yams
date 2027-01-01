@@ -5,6 +5,7 @@
 
 #include <spdlog/spdlog.h>
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
 #include <optional>
 #include <utility>

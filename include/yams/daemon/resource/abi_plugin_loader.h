@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <yams/core/thread_annotations.h>
 #include <yams/core/types.h>
 
 namespace yams::daemon {
@@ -80,11 +81,11 @@ private:
     };
 
     mutable std::mutex mutex_;
-    mutable std::map<std::string, std::shared_ptr<HandleInfo>> loaded_;
-    std::filesystem::path trustFile_;
-    std::set<std::filesystem::path> trusted_;
-    NamePolicy namePolicy_{NamePolicy::Relaxed};
-    mutable std::vector<SkipInfo> lastSkips_;
+    mutable std::map<std::string, std::shared_ptr<HandleInfo>> loaded_ YAMS_GUARDED_BY(mutex_);
+    std::filesystem::path trustFile_ YAMS_GUARDED_BY(mutex_);
+    std::set<std::filesystem::path> trusted_ YAMS_GUARDED_BY(mutex_);
+    NamePolicy namePolicy_ YAMS_GUARDED_BY(mutex_){NamePolicy::Relaxed};
+    mutable std::vector<SkipInfo> lastSkips_ YAMS_GUARDED_BY(mutex_);
 
     void loadTrust();
     void saveTrust() const;

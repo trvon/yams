@@ -2,14 +2,18 @@
 
 // pi-lens-ignore: fatal error
 #include <yams/api/content_store.h>
-#include <yams/chunking/chunker.h>
-#include <yams/crypto/hasher.h>
-#include <yams/manifest/manifest_manager.h>
 #include <yams/storage/disk_pressure.h>
-#include <yams/storage/reference_counter.h>
-#include <yams/storage/storage_engine.h>
 
 #include <memory>
+
+namespace yams::chunking {
+class IChunker;
+} // namespace yams::chunking
+
+namespace yams::storage {
+class IReferenceCounter;
+class IStorageEngine;
+} // namespace yams::storage
 
 namespace yams::api {
 

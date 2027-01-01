@@ -19,6 +19,7 @@ yams_extraction = static_library('yams_extraction',
   include_directories: include_directories('../../include'),
   dependencies: [spdlog_dep, yams_core, nlohmann_json_dep, yams_metadata_dep] + yams_tracy_deps,
   cpp_args: yams_tracy_args,
+  cpp_pch: 'pch/extraction_pch.hpp',
   install: false,
 )
 

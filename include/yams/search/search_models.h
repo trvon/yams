@@ -1,5 +1,6 @@
 #pragma once
 
+#include <yams/metadata/document_metadata.h>
 #include <yams/search/search_engine_config.h>
 #include <yams/search/search_results.h>
 
