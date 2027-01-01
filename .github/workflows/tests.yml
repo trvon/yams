@@ -59,6 +59,7 @@ jobs:
           python3 tests/scripts/test_rerun_failed_tests.py -v
           python3 tests/scripts/test_resolve_suite_targets.py -v
           python3 tests/scripts/test_render_coverage_summary.py -v
+          python3 tests/scripts/test_extract_release_notes.py -v
           bash -n scripts/build-deb.sh \
             scripts/build-arch-pkg.sh \
             scripts/local-ci/package-validate-checks.sh \

@@ -2776,10 +2776,15 @@ jobs:
       - name: Extract release notes from CHANGELOG.md (stable only)
         id: changelog
         if: steps.meta.outputs.channel == 'stable'
-        uses: ffurrer2/extract-release-notes@v2
-        with:
-          changelog_file: CHANGELOG.md
-          release_notes_file: RELEASE_NOTES_EXTRACTED.md
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/extract_release_notes.py \
+            --changelog CHANGELOG.md \
+            --version "$TAG" \
+            --output RELEASE_NOTES_EXTRACTED.md
 
       - name: Prepare release body
         id: release-body

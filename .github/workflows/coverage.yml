@@ -186,8 +186,7 @@ jobs:
             --exclude-unreachable-branches \
             --merge-mode-functions merge-use-line-min \
             --json-summary build/coverage/coverage-summary.json \
-            --txt-summary build/coverage/coverage-summary.txt
-          cat build/coverage/coverage-summary.txt
+            --txt-summary | tee build/coverage/coverage-summary.txt
           python3 scripts/ci/render_coverage_summary.py \
             build/coverage/coverage-summary.json \
             --title "Nightly Coverage Summary (linux-x86_64)" \
