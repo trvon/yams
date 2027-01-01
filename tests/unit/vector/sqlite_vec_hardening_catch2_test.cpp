@@ -195,8 +195,8 @@ struct HardeningFixture {
         sqlite3_finalize(stmt);
     }
 
-    // CI runs unit tests with vectors disabled and sqlite-vec init skipped. These cases
-    // exercise VectorDatabase and SqliteVecBackend directly, so clear vector-disable env vars.
+    // Pin a vector-enabled environment for this scope even if a caller exports disable vars
+    // locally.
     yams::test::ScopedEnvVar disableVectors{"YAMS_DISABLE_VECTORS", std::nullopt};
     yams::test::ScopedEnvVar disableVector{"YAMS_DISABLE_VECTOR", std::nullopt};
     yams::test::ScopedEnvVar disableVectorDb{"YAMS_DISABLE_VECTOR_DB", std::nullopt};

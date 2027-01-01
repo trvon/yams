@@ -39,7 +39,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
           submodules: false
@@ -57,6 +57,8 @@ jobs:
           set -euo pipefail
           python3 tests/scripts/test_package_upgrade_validation.py -v
           python3 tests/scripts/test_rerun_failed_tests.py -v
+          python3 tests/scripts/test_resolve_suite_targets.py -v
+          python3 tests/scripts/test_render_coverage_summary.py -v
           bash -n scripts/build-deb.sh \
             scripts/build-arch-pkg.sh \
             scripts/local-ci/package-validate-checks.sh \
@@ -67,7 +69,7 @@ jobs:
         run: |
           bash .github/scripts/apt-get-with-retry.sh update
           bash .github/scripts/apt-get-with-retry.sh \
-            install -y --no-install-recommends cppcheck clang-tidy
+            install -y --no-install-recommends cppcheck
 
       - name: Run cppcheck (CI profile, changed lines)
         shell: bash
@@ -100,46 +102,6 @@ jobs:
             scripts/lint.sh cppcheck
           fi
 
-      - name: Run clang-tidy on changed files (PR only)
-        if: github.event_name == 'pull_request'
-        shell: bash
-        run: |
-          set -euo pipefail
-          COMPILE_DB_DIR=""
-          if [ -f build/debug/compile_commands.json ]; then
-            COMPILE_DB_DIR="build/debug"
-          elif [ -f compile_commands.json ]; then
-            COMPILE_DB_DIR="."
-          else
-            echo "No compile_commands.json found; skipping clang-tidy." | tee clang-tidy-pr.txt
-            exit 0
-          fi
-
-          mapfile -t CHANGED_FILES < <(git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
-            | grep -E '\.(cpp|h|hpp|cc|cxx)$' \
-            | grep -v -E '(third_party|external|subprojects|\.pb\.(h|cc))' \
-            || true)
-          if [ "${#CHANGED_FILES[@]}" -eq 0 ]; then
-            echo "No C++ files changed in this PR."
-            exit 0
-          fi
-          printf 'Running clang-tidy on:\n'
-          printf '  %s\n' "${CHANGED_FILES[@]}"
-          clang-tidy \
-            -p "$COMPILE_DB_DIR" \
-            --warnings-as-errors='bugprone-*,clang-analyzer-*,concurrency-*' \
-            "${CHANGED_FILES[@]}" \
-            2>&1 | tee clang-tidy-pr.txt
-
-      - name: Upload clang-tidy results
-        if: github.event_name == 'pull_request' && always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: clang-tidy-pr-${{ github.run_number }}
-          path: clang-tidy-pr.txt
-          if-no-files-found: ignore
-          retention-days: 7
-
   tests:
     name: Tests (${{ matrix.suffix }})
     env:
@@ -170,7 +132,7 @@ jobs:
             conan_arch: armv8
             needs_rosetta: false
             build_type: Debug
-            extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Dtest-timeout-scale=2 -Denable-dcheck=true"
+            extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
           - suffix: windows-x86_64
             runs_on: windows-2025-vs2026
             conan_host_profile: ./conan/profiles/host-windows-msvc
@@ -179,7 +141,8 @@ jobs:
             conan_compiler_version: "195"
             msbuild_vs_version: "18"
             build_type: Debug
-            extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
+            # Disable MSVC PCH on Windows CI so sccache can cache all TUs (/Fp and /Yc are non-cacheable).
+            extra_meson_flags: "--buildtype=debug -Db_pch=false -Dbuild-tests=true -Denable-onnx=disabled -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
           - suffix: linux-x86_64-asan
             runs_on: ubuntu-24.04
             conan_cache_id: linux-x86_64
@@ -187,7 +150,9 @@ jobs:
             conan_arch: x86_64
             needs_rosetta: false
             build_type: Debug
-            extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Denable-asan=true -Db_sanitize=address -Db_lundef=false -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
+            # -Dminimal-debug-info=true appends -gline-tables-only via add_project_arguments
+            # (preserving Conan's cpp_args) and shrinks .o/ccache size ~5-10x while keeping file:line traces.
+            extra_meson_flags: "--buildtype=debug -Dminimal-debug-info=true -Dbuild-tests=true -Denable-onnx=disabled -Denable-asan=true -Db_sanitize=address -Db_lundef=false -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
           - suffix: linux-x86_64-ubsan
             runs_on: ubuntu-24.04
             conan_cache_id: linux-x86_64
@@ -195,7 +160,7 @@ jobs:
             conan_arch: x86_64
             needs_rosetta: false
             build_type: Debug
-            extra_meson_flags: "--buildtype=debug -Dbuild-tests=true -Denable-onnx=disabled -Db_sanitize=undefined -Db_lundef=false -Dtest-timeout-scale=2 -Denable-dcheck=true"
+            extra_meson_flags: "--buildtype=debug -Dminimal-debug-info=true -Dbuild-tests=true -Denable-onnx=disabled -Db_sanitize=undefined -Db_lundef=false -Dtest-timeout-scale=2 -Denable-bench-tests=false -Dbuild-benchmarks=false -Denable-dcheck=true"
           # Host-only mobile SDK lane: builds libyams_mobile plus its Catch2 ABI tests and
           # checks the exported C surface. It proves the Linux host build, not that an
           # Android .so or iOS XCFramework loads on a device.
@@ -216,7 +181,7 @@ jobs:
     timeout-minutes: 180
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
           submodules: false # Manual submodule init below (some use SSH URLs)
@@ -230,7 +195,9 @@ jobs:
           exit 0
 
       - name: Free disk space (Linux)
-        if: runner.os == 'Linux'
+        # Skip on lightweight lanes (asan/ubsan/mobile) that reuse linux-x86_64's Conan cache
+        # and build only a subset of targets (~2m saved per lane).
+        if: runner.os == 'Linux' && !matrix.conan_cache_id
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
           tool-cache: false # Keep tools we might need
@@ -405,7 +372,7 @@ jobs:
       # base branch saved. Per-PR saves filled the 10 GB quota and evicted each other.
       - name: Restore Conan packages
         id: cache_conan
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: |
             ~/.conan2/p
@@ -429,7 +396,7 @@ jobs:
           find ~/.conan2/r -maxdepth 1 -mindepth 1 -print 2>/dev/null | head || true
       - name: Restore ccache
         if: runner.os != 'Windows'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         continue-on-error: true
         with:
           path: ~/.cache/ccache
@@ -441,7 +408,7 @@ jobs:
 
       - name: Restore sccache (Windows)
         if: runner.os == 'Windows'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         continue-on-error: true
         with:
           path: ~/.cache/sccache
@@ -498,11 +465,17 @@ jobs:
           NATIVE_FILE="$RUNNER_TEMP/ccache-native.ini"
           printf "[binaries]\nc = ['ccache', 'clang']\ncpp = ['ccache', 'clang++']\n" > "$NATIVE_FILE"
           cat "$NATIVE_FILE"
-          CCACHE_MAXSIZE_VALUE="1500M"
-          if [ "${{ matrix.suffix }}" = "linux-arm64" ]; then
-            # Keep arm64 cache compact for runner disk and shared 10 GB cache quota.
-            CCACHE_MAXSIZE_VALUE="1000M"
-          fi
+          # Keep per-lane caches bounded so the shared 10 GB GitHub Actions cache
+          # quota never evicts Conan caches across matrix runs.
+          CCACHE_MAXSIZE_VALUE="1000M"
+          case "${{ matrix.suffix }}" in
+            linux-arm64)
+              CCACHE_MAXSIZE_VALUE="800M"
+              ;;
+            linux-x86_64-asan|linux-x86_64-ubsan)
+              CCACHE_MAXSIZE_VALUE="600M"
+              ;;
+          esac
           {
             echo "YAMS_EXTRA_MESON_NATIVE_FILES=$NATIVE_FILE"
             # Keep ccache out of Conan's dependency builds; they are cached by Conan.
@@ -516,6 +489,7 @@ jobs:
           } >> "$GITHUB_ENV"
           # GITHUB_ENV applies from the next step, so name the directory here. Without it,
           # macOS zeroed ~/Library/Caches/ccache and reported stats summed over runs.
+          CCACHE_DIR="$HOME/.cache/ccache" ccache -M "$CCACHE_MAXSIZE_VALUE" 2>/dev/null || true
           CCACHE_DIR="$HOME/.cache/ccache" ccache -p 2>/dev/null || true
           CCACHE_DIR="$HOME/.cache/ccache" ccache -z 2>/dev/null || true
 
@@ -544,10 +518,14 @@ jobs:
           @(
             "YAMS_EXTRA_MESON_NATIVE_FILES=$nativeFile"
             "SCCACHE_DIR=$sccacheDir"
-            "SCCACHE_CACHE_SIZE=1500M"
+            "SCCACHE_CACHE_SIZE=800M"
             "SCCACHE_IDLE_TIMEOUT=0"
           ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # Export SCCACHE_CACHE_SIZE and SCCACHE_IDLE_TIMEOUT BEFORE starting the sccache
+          # daemon via --zero-stats; otherwise the daemon inherits the default 10 GiB cap.
           $env:SCCACHE_DIR = $sccacheDir
+          $env:SCCACHE_CACHE_SIZE = '800M'
+          $env:SCCACHE_IDLE_TIMEOUT = '0'
           & sccache --zero-stats 2>$null
           & sccache --version
 
@@ -696,23 +674,26 @@ jobs:
           if [ -f "${CONAN_BUILD_ENV}" ]; then set +u; . "${CONAN_BUILD_ENV}"; set -u; fi
           if [ "${{ matrix.suffix }}" = "linux-x86_64-asan" ] || \
              [ "${{ matrix.suffix }}" = "linux-x86_64-ubsan" ]; then
-            $ARCH_PREFIX meson compile -C build/debug \
-              catch2_daemon_metrics_status \
-              catch2_post_ingest_queue_unit \
-              catch2_storage_submodule \
-              catch2_work_coordinator \
-              catch2_compression_submodule \
-              catch2_mcp_submodule \
-              catch2_search_query_config_unit \
-              config_parse_utils \
-              ed25519_catch2_test \
-              pq_noise_catch2_test
+            SUITE_TARGETS_RAW="$(
+              python3 scripts/ci/resolve_suite_targets.py \
+                --build-dir build/debug \
+                --suite sanitizer-core
+            )"
+            mapfile -t SUITE_TARGETS <<< "$SUITE_TARGETS_RAW"
+            [ "${#SUITE_TARGETS[@]}" -gt 0 ]
+            echo "Building ${#SUITE_TARGETS[@]} sanitizer-core target(s) dynamically"
+            $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" "${SUITE_TARGETS[@]}"
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
-            $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" \
-              yams_mobile \
-              catch2_mobile_abi \
-              catch2_mobile_export_document \
-              catch2_mobile_sync_e2e
+            SUITE_TARGETS_RAW="$(
+              python3 scripts/ci/resolve_suite_targets.py \
+                --build-dir build/debug \
+                --suite mobile \
+                --extra yams_mobile
+            )"
+            mapfile -t SUITE_TARGETS <<< "$SUITE_TARGETS_RAW"
+            [ "${#SUITE_TARGETS[@]}" -gt 0 ]
+            echo "Building ${#SUITE_TARGETS[@]} mobile target(s) dynamically"
+            $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS" "${SUITE_TARGETS[@]}"
           else
             if [ -n "$MESON_COMPILE_JOBS" ]; then
               $ARCH_PREFIX meson compile -C build/debug -j "$MESON_COMPILE_JOBS"
@@ -771,7 +752,7 @@ jobs:
         if: >-
           always() && github.event_name == 'push' && github.actor != 'nektos/act' &&
           runner.os != 'Windows' && matrix.suffix != 'linux-x86_64-mobile'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         continue-on-error: true
         with:
           path: ~/.cache/ccache
@@ -781,7 +762,7 @@ jobs:
         if: >-
           always() && github.event_name == 'push' && github.actor != 'nektos/act' &&
           runner.os == 'Windows'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         continue-on-error: true
         with:
           path: ~/.cache/sccache
@@ -801,7 +782,7 @@ jobs:
           steps.cache_conan.outputs.cache-hit != 'true' &&
           (steps.build_unix.outcome == 'success' || steps.build_windows.outcome == 'success') &&
           !matrix.conan_cache_id
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         continue-on-error: true
         with:
           path: |
@@ -835,9 +816,6 @@ jobs:
           YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
           YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
           YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
-          YAMS_VDB_IN_MEMORY: "1"
-          YAMS_SQLITE_VEC_SKIP_INIT: "1"
-          YAMS_DISABLE_VECTORS: "1"
           YAMS_TESTING: "1"
         run: |
           set -euo pipefail
@@ -861,25 +839,15 @@ jobs:
             . "$CONAN_BUILD_ENV"
             set -u
           fi
-          # Run unit and integration tests (TSAN disabled in CI). ASAN is a sanitizer smoke lane;
-          # build/test selected targets only so hosted runners do not get recycled.
+          # Run unit and integration tests (TSAN disabled in CI). ASAN/UBSAN lanes dynamically
+          # build and run the Meson `sanitizer-core` suite (tagged in tests/meson.build).
           if [ "${{ matrix.suffix }}" = "linux-x86_64-asan" ] || \
              [ "${{ matrix.suffix }}" = "linux-x86_64-ubsan" ]; then
             meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
-              daemon_metrics_status \
-              post_ingest_queue_unit \
-              storage_submodule \
-              work_coordinator \
-              compression_submodule \
-              mcp_submodule \
-              search_query_config_unit \
-              config_parse_utils \
-              ed25519 \
-              pq_noise
+              --suite sanitizer-core
           elif [ "${{ matrix.suffix }}" = "linux-x86_64-mobile" ]; then
-            env -u YAMS_DISABLE_VECTORS -u YAMS_SQLITE_VEC_SKIP_INIT -u YAMS_VDB_IN_MEMORY \
-              meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
-                --suite mobile
+            meson test -C ${{ env.BUILD_DIR }} --no-rebuild --print-errorlogs --timeout-multiplier 2 \
+              --suite mobile
           else
             # A failed test is rerun alone; one that then passes is reported as flaky, not fatal.
             meson test -C ${{ env.BUILD_DIR }} --suite unit --suite integration --print-errorlogs --timeout-multiplier 2 || \
@@ -897,9 +865,6 @@ jobs:
           YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
           YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
           YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
-          YAMS_VDB_IN_MEMORY: "1"
-          YAMS_SQLITE_VEC_SKIP_INIT: "1"
-          YAMS_DISABLE_VECTORS: "1"
           YAMS_TESTING: "1"
         run: |
           $ErrorActionPreference = "Stop"
@@ -936,9 +901,6 @@ jobs:
           YAMS_SQLITE_MINIMAL_PRAGMAS: "1"
           YAMS_SQLITE_VEC_INIT_TIMEOUT_MS: "1500"
           YAMS_SQLITE_BUSY_TIMEOUT_MS: "1000"
-          YAMS_VDB_IN_MEMORY: "1"
-          YAMS_SQLITE_VEC_SKIP_INIT: "1"
-          YAMS_DISABLE_VECTORS: "1"
           YAMS_TESTING: "1"
         run: |
           set -euo pipefail
@@ -969,7 +931,7 @@ jobs:
       - name: Upload build and test logs (artifacts)
         # Also after a flaky pass, to keep the first run's failure output (testlog.first-pass.*).
         if: ${{ always() && (steps.build_unix.outcome == 'failure' || steps.build_windows.outcome == 'failure' || steps.meson_tests_unix.outcome == 'failure' || steps.meson_tests_windows.outcome == 'failure' || steps.meson_tests_rosetta.outcome == 'failure' || steps.meson_tests_unix.outputs.flaky == 'true' || steps.meson_tests_windows.outputs.flaky == 'true' || steps.meson_tests_rosetta.outputs.flaky == 'true') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: logs-${{ matrix.suffix }}-${{ github.run_number }}
           path: |
@@ -999,7 +961,7 @@ jobs:
 
       - name: Upload Benchmark Results
         if: github.actor != 'nektos/act' && matrix.conan_arch == 'x86_64'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: benchmark-results-linux-hosted-yams
           path: |

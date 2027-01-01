@@ -30,14 +30,6 @@ std::string normalizeGraphPath(const std::string& path) {
     return path;
 }
 
-std::string normalizeEntityTextForKey(std::string_view text) {
-    return search::normalizeEntityTextForKey(text);
-}
-
-std::string canonicalizeNlEntityType(std::string_view rawType, std::string_view rawText) {
-    return search::canonicalizeEntityType(rawType, rawText);
-}
-
 bool isHighValueGraphType(std::string_view type) {
     return type == "protein" || type == "gene" || type == "cell" || type == "disease" ||
            type == "chemical" || type == "drug" || type == "pathway" ||
@@ -46,8 +38,8 @@ bool isHighValueGraphType(std::string_view type) {
 }
 
 bool entityTextOverlapsTitle(std::string_view entityText, std::string_view titleText) {
-    const std::string normalizedEntity = normalizeEntityTextForKey(entityText);
-    const std::string normalizedTitle = normalizeEntityTextForKey(titleText);
+    const std::string normalizedEntity = search::normalizeEntityTextForKey(entityText);
+    const std::string normalizedTitle = search::normalizeEntityTextForKey(titleText);
     if (normalizedEntity.empty() || normalizedTitle.empty()) {
         return false;
     }
@@ -72,10 +64,11 @@ std::vector<TextSegmentWindow> buildBodyClaimSegments(std::string_view textSnipp
 
     std::size_t start = 0;
     if (!titleText.empty()) {
-        const std::string normalizedTitle = normalizeEntityTextForKey(titleText);
+        const std::string normalizedTitle = search::normalizeEntityTextForKey(titleText);
         const auto newline = textSnippet.find('\n');
         if (newline != std::string_view::npos) {
-            const std::string firstLine = normalizeEntityTextForKey(textSnippet.substr(0, newline));
+            const std::string firstLine =
+                search::normalizeEntityTextForKey(textSnippet.substr(0, newline));
             if (!firstLine.empty() && firstLine == normalizedTitle) {
                 start = newline + 1;
             }
@@ -149,7 +142,7 @@ std::vector<AliasVariant> buildAliasVariants(const std::string& entityText,
     const auto kind = search::surfaceVariantKindForEntityType(entityType);
 
     auto addVariant = [&](const std::string& value, float confidenceScale, std::string sourceTag) {
-        std::string normalized = normalizeEntityTextForKey(value);
+        std::string normalized = search::normalizeEntityTextForKey(value);
         if (normalized.size() < 2 || !seen.insert(normalized).second) {
             return;
         }
@@ -333,8 +326,9 @@ PostIngestNlGraphBuildResult buildPostIngestNlGraph(const PostIngestNlGraphConte
     for (const auto& candidate : concepts) {
         const std::string text = common::sanitizeUtf8(candidate.text);
         const std::string type =
-            common::sanitizeUtf8(canonicalizeNlEntityType(candidate.type, candidate.text));
-        const std::string nodeKey = "nl_entity:" + type + ":" + normalizeEntityTextForKey(text);
+            common::sanitizeUtf8(search::canonicalizeEntityType(candidate.type, candidate.text));
+        const std::string nodeKey =
+            "nl_entity:" + type + ":" + search::normalizeEntityTextForKey(text);
 
         metadata::KGNode node;
         node.nodeKey = nodeKey;

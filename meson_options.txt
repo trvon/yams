@@ -27,6 +27,7 @@ option('enable-profiling', type: 'boolean', value: false, description: 'Enable T
 option('enable-rocprofiler-tracy', type: 'feature', value: 'auto', description: 'Link Tracy client against ROCm rocprofiler (auto-detect ROCm; disabled otherwise)')
 option('enable-stress-tests', type: 'boolean', value: false, description: 'Register stress test binary')
 option('enable-dcheck', type: 'boolean', value: true, description: 'Enable YAMS_DCHECK even when NDEBUG is set (enabled by default; disable with -Denable-dcheck=false for max-speed shipping builds)')
+option('minimal-debug-info', type: 'boolean', value: false, description: 'Emit -gline-tables-only in debug/sanitizer builds for compact objects and compiler caches while preserving file:line stack traces')
 
 # libc++ hardening modes (only effective when using libc++)
 option('libcxx-hardening', type: 'combo', choices: ['none', 'fast', 'extensive', 'debug'], value: 'fast', description: 'libc++ hardening mode: none, fast (default; bounds checks with little overhead), extensive (more checks), debug (maximum validation)')

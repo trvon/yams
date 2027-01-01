@@ -1153,10 +1153,33 @@ void SqliteVecBackend::Impl::finalizeStatements() {
              &stmt_has_embedding_,
              &stmt_select_generation_,
              &stmt_has_legacy_dim_,
+             &stmt_lookup_candidate_rowids_fast_,
+             &stmt_lookup_candidate_rowids_legacy_,
          }) {
         if (*slot) {
             sqlite3_finalize(*slot);
             *slot = nullptr;
+        }
+    }
+    for (auto& [key, stmt] : vec0_search_stmts_) {
+        (void)key;
+        if (stmt) {
+            sqlite3_finalize(stmt);
+        }
+    }
+    vec0_search_stmts_.clear();
+}
+
+void SqliteVecBackend::Impl::finalizeVec0StatementsForDim(size_t dim) {
+    std::lock_guard stmt_lock(stmt_mutex_);
+    const std::uint64_t baseKey = static_cast<std::uint64_t>(dim) << 1;
+    for (const std::uint64_t key : {baseKey, baseKey | std::uint64_t{1}}) {
+        auto it = vec0_search_stmts_.find(key);
+        if (it != vec0_search_stmts_.end()) {
+            if (it->second) {
+                sqlite3_finalize(it->second);
+            }
+            vec0_search_stmts_.erase(it);
         }
     }
 }
@@ -1239,6 +1262,10 @@ Result<void> SqliteVecBackend::deleteVector(const std::string& chunk_id) {
 
 Result<void> SqliteVecBackend::deleteVectorsByDocument(const std::string& document_hash) {
     return impl_->deleteVectorsByDocument(document_hash);
+}
+
+Result<size_t> SqliteVecBackend::countVectorsByDocument(const std::string& document_hash) {
+    return impl_->countVectorsByDocument(document_hash);
 }
 
 Result<std::vector<VectorRecord>>

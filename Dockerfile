@@ -71,7 +71,7 @@ ARG BUILD_BENCHMARKS=false
 ARG BUILD_DOCS=false
 # Empty: scripts/cppstd.sh chooses from the image's compiler.
 ARG YAMS_CPPSTD=
-ARG BUILD_JOBS=2
+ARG BUILD_JOBS=4
 
 COPY . .
 
@@ -84,12 +84,18 @@ RUN git init 2>/dev/null || true && \
 # Use setup.sh with retry logic for Conan remote issues
 # Configure Conan to retry downloads more aggressively for transient network failures
 RUN --mount=type=cache,target=/root/.conan2 \
+  --mount=type=cache,target=/root/.cache/ccache \
   --mount=type=cache,target=/usr/local/cargo/registry \
   --mount=type=cache,target=/usr/local/cargo/git \
   --mount=type=cache,target=/src/subprojects/libsql/target \
   set -eux; \
   # Prevent rustup from auto-updating when rust-toolchain.toml requests different targets
   export RUSTUP_TOOLCHAIN=1.83.0 && \
+  export CCACHE_DIR=/root/.cache/ccache && \
+  export CCACHE_BASEDIR=/src && \
+  export CCACHE_NOHASHDIR=1 && \
+  export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime && \
+  export SOURCE_DATE_EPOCH=315532800 && \
   mkdir -p /root/.conan2 && \
   printf 'core.net.http:timeout=120\ncore.net.http:max_retries=10\ncore.download:retry=10\ncore.download:retry_wait=5\n' > /root/.conan2/global.conf && \
   conan --version && \
@@ -107,9 +113,9 @@ RUN --mount=type=cache,target=/root/.conan2 \
   echo "=== Build attempt $attempt ==="; \
   if [ "${BUILD_TESTS}" = "true" ]; then \
   echo "BUILD_TESTS=true: enabling Release tests"; \
-  SETUP_ARGS="Release --with-tests --with-onnx"; \
+  SETUP_ARGS="Release --with-tests"; \
   else \
-  SETUP_ARGS="Release --with-onnx"; \
+  SETUP_ARGS="Release"; \
   fi; \
   # shellcheck disable=SC2086
   if ./setup.sh ${SETUP_ARGS}; then \
@@ -243,7 +249,7 @@ RUN set -eux; \
   fi; \
   # Conan runtime_deploy copies shared libs into build dir; add it to loader path.
   export LD_LIBRARY_PATH="/opt/yams/usr/local/lib:/src/build/release:${LD_LIBRARY_PATH:-}"; \
-  meson test -C build/release -j${BUILD_JOBS} --no-rebuild --print-errorlogs mcp_submodule cli_submodule
+  meson test -C build/release -j${BUILD_JOBS} --no-rebuild --print-errorlogs mcp_protocol_transport mcp_server_lifecycle mcp_dto_registry mcp_dispatch_routing cli_submodule
 
 # Stage 1.3: full test suite (optional)
 FROM builder AS tests

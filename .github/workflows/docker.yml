@@ -7,6 +7,11 @@ on:
     types: [published]
   pull_request:
     branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
@@ -74,11 +79,11 @@ jobs:
           fi
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to Container Registry
-        if: github.event_name != 'pull_request' && env.ACT != 'true'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && env.ACT != 'true'
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -86,7 +91,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
@@ -121,12 +126,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Build and push AMD64 Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: ${{ env.ACT != 'true' && github.event_name != 'pull_request' }}
+          push: ${{ env.ACT != 'true' && github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' }}
           load: ${{ env.ACT == 'true' }}
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
@@ -142,9 +147,11 @@ jobs:
             GIT_COMMIT=${{ github.sha }}
             GIT_TAG=${{ github.ref_name }}
             ZIG_VERSION=${{ env.ZIG_VERSION }}
-          # Use GitHub Actions cache for BuildKit layers (scoped per arch)
+            BUILD_JOBS=4
+          # Use GitHub Actions cache for BuildKit layers (scoped per arch).
+          # mode=min avoids exporting multi-GB intermediate builder layers that evict Conan/ccache.
           cache-from: type=gha,scope=docker-${{ runner.os }}-amd64
-          cache-to: type=gha,mode=max,scope=docker-${{ runner.os }}-amd64
+          cache-to: type=gha,mode=min,scope=docker-${{ runner.os }}-amd64
           # Enable BuildKit inline caching and leverage Conan layer reuse; future enhancement could mount host cache
           provenance: false
 
@@ -202,14 +209,14 @@ jobs:
           echo "Determined version: $VERSION"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
         with:
           driver-opts: |
             image=moby/buildkit:latest
 
       - name: Log in to Container Registry
-        if: github.event_name != 'pull_request' && env.ACT != 'true'
-        uses: docker/login-action@v3
+        if: github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && env.ACT != 'true'
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -217,7 +224,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
@@ -252,12 +259,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Build and push ARM64 Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/arm64
-          push: ${{ env.ACT != 'true' && github.event_name != 'pull_request' }}
+          push: ${{ env.ACT != 'true' && github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' }}
           load: ${{ env.ACT == 'true' }}
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
@@ -273,9 +280,11 @@ jobs:
             GIT_COMMIT=${{ github.sha }}
             GIT_TAG=${{ github.ref_name }}
             ZIG_VERSION=${{ env.ZIG_VERSION }}
-          # Use GitHub Actions cache for BuildKit layers (scoped per arch)
+            BUILD_JOBS=4
+          # Use GitHub Actions cache for BuildKit layers (scoped per arch).
+          # mode=min avoids exporting multi-GB intermediate builder layers that evict Conan/ccache.
           cache-from: type=gha,scope=docker-${{ runner.os }}-arm64
-          cache-to: type=gha,mode=max,scope=docker-${{ runner.os }}-arm64
+          cache-to: type=gha,mode=min,scope=docker-${{ runner.os }}-arm64
           provenance: false
 
   # Create multi-arch manifest
@@ -286,7 +295,7 @@ jobs:
     if: github.event_name == 'release' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
     steps:
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to Container Registry
         shell: bash

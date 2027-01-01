@@ -135,6 +135,7 @@ yams_daemon_client_lib = static_library('yams_daemon_client',
   cpp_args: daemon_client_testing_cpp_args +
     (cpp.get_id() == 'msvc' ? ['/wd4100'] : ['-Wno-unused-parameter']) + yams_tracy_args,
   include_directories: include_directories('../../../include'),
+  cpp_pch: 'pch/daemon_client_pch.hpp',
   install: false,
 )
 

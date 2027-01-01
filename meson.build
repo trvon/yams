@@ -162,6 +162,14 @@ if enable_ubsan
   endif
 endif
 
+if get_option('minimal-debug-info') and cpp.get_id() not in ['msvc', 'clang-cl']
+  _min_debug_args = cpp.get_supported_arguments('-gline-tables-only')
+  if _min_debug_args.length() > 0
+    add_project_arguments(_min_debug_args, language: ['cpp', 'c'])
+    message('Minimal debug info enabled (-gline-tables-only)')
+  endif
+endif
+
 # Profiling builds are optimized; keep frame pointers so Tracy call stacks and
 # perf/Instruments unwinding stay accurate.
 if get_option('enable-profiling') and cpp.get_id() not in ['msvc', 'clang-cl']

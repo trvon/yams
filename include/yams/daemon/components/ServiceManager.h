@@ -22,14 +22,12 @@
 #include <vector>
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/cancellation_signal.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
-#include <boost/asio/this_coro.hpp>
-#include <boost/asio/thread_pool.hpp>
-#include <boost/asio/use_awaitable.hpp>
-#include <boost/asio/use_future.hpp>
+
+namespace boost::asio {
+class thread_pool;
+} // namespace boost::asio
 #include <yams/app/services/services.hpp>
 #include <yams/app/services/session_service.hpp>
 #include <yams/compat/thread_stop_compat.h>
@@ -806,7 +804,7 @@ public:
     }
     void __test_setGraphQueryService(
         std::shared_ptr<app::services::IGraphQueryService> graphQueryService) {
-        graphQueryServiceOverride_ = std::move(graphQueryService);
+        graphQueryServiceOverride_.store(std::move(graphQueryService), std::memory_order_release);
     }
     void __test_setAdoptedProviderPluginName(const std::string& name) {
         embeddingLifecycle_.setAdoptedPluginName(name);
@@ -1008,9 +1006,10 @@ private:
     // All the services managed by this component
     yams::features::AtomicSharedPtr<metadata::Database> database_;
     yams::features::AtomicSharedPtr<GraphComponent> graphComponent_;
-    std::shared_ptr<app::services::IGraphQueryService> graphQueryServiceOverride_;
+    yams::features::AtomicSharedPtr<app::services::IGraphQueryService> graphQueryServiceOverride_;
     yams::features::AtomicSharedPtr<IModelProvider> modelProvider_;
     std::shared_ptr<IModelProvider> simeonRerankerProvider_;
+    std::once_flag simeonRerankerProviderOnce_;
     // Static-embedding table from <dataDir>/models/static/*.smstat, loaded once (see
     // loadStaticEmbeddingTable()).
     std::shared_ptr<const simeon::StaticEmbedding> staticEmbeddingTable_;

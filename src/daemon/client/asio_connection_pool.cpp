@@ -902,6 +902,9 @@ void failAllHandlersAndRetire(const std::shared_ptr<AsioConnection>& conn,
             } catch (const std::future_error& ex) {
                 log_pool_debug("Promise already satisfied while completing handler", ex);
             }
+            if (h.unary->on_ready) {
+                h.unary->on_ready();
+            }
         }
         if (h.streaming) {
             h.streaming->onError(err);
@@ -909,6 +912,9 @@ void failAllHandlersAndRetire(const std::shared_ptr<AsioConnection>& conn,
                 h.streaming->done_promise->set_value(Result<void>(err));
             } catch (const std::future_error& ex) {
                 log_pool_debug("Promise already satisfied while completing handler", ex);
+            }
+            if (h.streaming->on_ready) {
+                h.streaming->on_ready();
             }
         }
     }
@@ -1117,6 +1123,9 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                                 log_pool_debug("Promise already satisfied while completing handler",
                                                e);
                             }
+                            if (extractedHandler->unary->on_ready) {
+                                extractedHandler->unary->on_ready();
+                            }
                         } else if (extractedHandler->streaming) {
                             extractedHandler->streaming->onHeader(r);
                             extractedHandler->streaming->onComplete();
@@ -1126,6 +1135,9 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                             } catch (const std::future_error& e) {
                                 log_pool_debug("Promise already satisfied while completing handler",
                                                e);
+                            }
+                            if (extractedHandler->streaming->on_ready) {
+                                extractedHandler->streaming->on_ready();
                             }
                         }
                         continue;
@@ -1156,6 +1168,9 @@ awaitable<void> AsioConnectionPool::ensure_read_loop_started(std::shared_ptr<Asi
                                 } catch (const std::future_error& e) {
                                     log_pool_debug(
                                         "Promise already satisfied while completing handler", e);
+                                }
+                                if (extractedHandler->streaming->on_ready) {
+                                    extractedHandler->streaming->on_ready();
                                 }
                             }
                         }

@@ -16,6 +16,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <queue>
 #include <source_location>
@@ -302,12 +303,25 @@ private:
     // Always present so YAMS_TESTING does not change ConnectionPool's object layout.
     std::function<void()> beforeCreateForTesting_;
 
-    mutable std::mutex mutex_;
+#if defined(__APPLE__) && defined(__aarch64__)
+    static constexpr std::size_t kCacheLineBytes = 128;
+#elif defined(__cpp_lib_hardware_interference_size)
+    static constexpr std::size_t kCacheLineBytes = std::hardware_destructive_interference_size;
+#else
+    static constexpr std::size_t kCacheLineBytes = 64;
+#endif
+
+    // Cache-line 1: lock + pool queues (written under mutex_)
+    alignas(kCacheLineBytes) mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::queue<std::unique_ptr<PooledConnection>> available_;
     std::unordered_set<PooledConnection*> leased_;
     std::size_t pendingCreations_{0}; // Protected by mutex_; not yet published connections.
-    std::atomic<size_t> totalConnections_{0};
+    bool initialized_{false};
+
+    // Cache-line 2: hot atomic acquisition/release counters (isolated from mutex_ & read-mostly
+    // lifecycle flags to avoid false sharing on 128B Apple Silicon and 64B x86 cache lines)
+    alignas(kCacheLineBytes) std::atomic<size_t> totalConnections_{0};
     std::atomic<size_t> activeConnections_{0};
     std::atomic<size_t> waitingRequests_{0};
     std::atomic<size_t> maxWaitingRequests_{0};
@@ -316,12 +330,15 @@ private:
     std::atomic<size_t> totalAcquired_{0};
     std::atomic<size_t> totalReleased_{0};
     std::atomic<size_t> failedAcquisitions_{0};
-    bool initialized_{false};
-    std::atomic<bool> shutdown_{false};
+
+    // Cache-line 3: read-mostly lifecycle flags
+    alignas(kCacheLineBytes) std::atomic<bool> shutdown_{false};
     std::atomic<bool> acquireInterrupted_{false};
     std::atomic<uint64_t> currentGeneration_{0}; // PBI-079: Incremented on refreshAll()
 
-    std::array<std::atomic<std::uint64_t>, kHolderHistogramBucketCount> holderDurationBuckets_{};
+    // Cache-line 4: holder duration telemetry
+    alignas(kCacheLineBytes) std::array<std::atomic<std::uint64_t>,
+                                        kHolderHistogramBucketCount> holderDurationBuckets_{};
     std::atomic<std::uint64_t> slowHolderCount_{0};
     std::atomic<std::uint64_t> maxHolderMicros_{0};
     std::atomic<std::uint64_t> slowHolderThresholdMicros_{5'000'000ULL};

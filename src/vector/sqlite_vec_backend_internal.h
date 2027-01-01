@@ -560,6 +560,7 @@ public:
     Result<void> updateVector(const std::string& chunk_id, const VectorRecord& record);
     Result<void> deleteVector(const std::string& chunk_id);
     Result<void> deleteVectorsByDocument(const std::string& document_hash);
+    Result<size_t> countVectorsByDocument(const std::string& document_hash);
     Result<std::optional<VectorRecord>> getVector(const std::string& chunk_id);
     Result<std::map<std::string, VectorRecord>>
     getVectorsBatch(const std::vector<std::string>& chunk_ids);
@@ -650,6 +651,7 @@ private:
     Result<void> checkpointWalUnlocked();
     void prepareStatements();
     void finalizeStatements();
+    void finalizeVec0StatementsForDim(size_t dim);
     Result<void> beginBulkLoadUnlocked();
     Result<void> finalizeBulkLoadUnlocked();
 
@@ -758,6 +760,9 @@ private:
     sqlite3_stmt* stmt_has_embedding_ = nullptr;
     mutable sqlite3_stmt* stmt_select_generation_ = nullptr;
     mutable sqlite3_stmt* stmt_has_legacy_dim_ = nullptr;
+    mutable sqlite3_stmt* stmt_lookup_candidate_rowids_fast_ = nullptr;
+    mutable sqlite3_stmt* stmt_lookup_candidate_rowids_legacy_ = nullptr;
+    mutable std::unordered_map<std::uint64_t, sqlite3_stmt*> vec0_search_stmts_;
 
     // Thread safety: acquire `mutex_` before `stmt_mutex_`.
     mutable std::shared_mutex mutex_;

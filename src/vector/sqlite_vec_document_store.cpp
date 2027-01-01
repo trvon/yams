@@ -350,6 +350,29 @@ Result<void> SqliteVecBackend::Impl::deleteVectorsByDocument(const std::string& 
     return Result<void>{};
 }
 
+Result<size_t> SqliteVecBackend::Impl::countVectorsByDocument(const std::string& document_hash) {
+    std::shared_lock lock(mutex_);
+    if (!db_) {
+        return Error{ErrorCode::NotInitialized, "Database not initialized"};
+    }
+    static constexpr const char* kCountSql = "SELECT COUNT(*) FROM vectors WHERE document_hash = ?";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, kCountSql, -1, &stmt, nullptr) != SQLITE_OK) {
+        return Error{ErrorCode::DatabaseError, "Failed to prepare document vector count: " +
+                                                   std::string(sqlite3_errmsg(db_))};
+    }
+    detail::StmtFinalizeGuard finalize(stmt);
+    sqlite3_bind_text(stmt, 1, document_hash.data(), static_cast<int>(document_hash.size()),
+                      SQLITE_STATIC);
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        const int64_t count = sqlite3_column_int64(stmt, 0);
+        return static_cast<size_t>(count > 0 ? count : 0);
+    }
+    return Error{ErrorCode::DatabaseError,
+                 "Failed to count document vectors: " + std::string(sqlite3_errmsg(db_))};
+}
+
 Result<std::optional<VectorRecord>> SqliteVecBackend::Impl::getVector(const std::string& chunk_id) {
     std::shared_lock lock(mutex_);
     if (!db_) {

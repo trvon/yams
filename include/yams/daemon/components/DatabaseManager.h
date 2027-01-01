@@ -4,12 +4,10 @@
 #pragma once
 
 #include <yams/core/cpp23_features.hpp>
+#include <yams/core/thread_annotations.h>
 
 #include <yams/core/types.h>
 #include <yams/daemon/components/IComponent.h>
-
-#include <boost/asio/any_io_executor.hpp>
-#include <boost/asio/awaitable.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -206,14 +204,14 @@ private:
 
     yams::features::AtomicSharedPtr<metadata::Database> database_;
     mutable std::mutex poolMutex_;
-    std::shared_ptr<metadata::ConnectionPool> connectionPool_;
-    std::shared_ptr<metadata::ConnectionPool> readConnectionPool_;
+    std::shared_ptr<metadata::ConnectionPool> connectionPool_ YAMS_GUARDED_BY(poolMutex_);
+    std::shared_ptr<metadata::ConnectionPool> readConnectionPool_ YAMS_GUARDED_BY(poolMutex_);
     yams::features::AtomicSharedPtr<metadata::MetadataRepository> metadataRepo_;
     yams::features::AtomicSharedPtr<metadata::KnowledgeGraphStore> kgStore_;
 
     yams::features::AtomicSharedPtr<api::IContentStore> contentStore_;
     mutable std::mutex contentStoreErrorMutex_;
-    std::string contentStoreError_;
+    std::string contentStoreError_ YAMS_GUARDED_BY(contentStoreErrorMutex_);
 
     std::filesystem::path dbPath_;
     std::atomic<bool> integrityStampEligible_{false};

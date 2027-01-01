@@ -954,7 +954,7 @@ private:
                     break;
                 }
 
-                job = asyncQueue_.front();
+                job = std::move(asyncQueue_.front());
                 asyncQueue_.pop();
                 activeJobs_++;
 

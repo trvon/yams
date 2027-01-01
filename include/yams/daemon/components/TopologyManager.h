@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yams/core/thread_annotations.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -294,10 +296,10 @@ private:
     Dependencies deps_;
 
     mutable std::mutex dirtyMutex_;
-    std::unordered_set<std::string> dirtyHashes_;
+    std::unordered_set<std::string> dirtyHashes_ YAMS_GUARDED_BY(dirtyMutex_);
 
     mutable std::mutex telemetryMutex_;
-    TelemetrySnapshot telemetry_;
+    TelemetrySnapshot telemetry_ YAMS_GUARDED_BY(telemetryMutex_);
 
     std::atomic<bool> rebuildRunning_{false};
     std::atomic<bool> rebuildScheduled_{false};
@@ -321,21 +323,22 @@ private:
     std::atomic<std::size_t> roadMaxPerCluster_{topology::TopologyBuildConfig{}.roadMaxPerCluster};
     std::atomic<topology::RoadOrderKind> roadOrder_{topology::TopologyBuildConfig{}.roadOrder};
     mutable std::mutex featureCompositionMutex_;
-    topology::FeatureComposition featureComposition_;
+    topology::FeatureComposition featureComposition_ YAMS_GUARDED_BY(featureCompositionMutex_);
     std::atomic<bool> autoRebuildEnabled_{true};
     std::atomic<std::uint64_t> publishedEpoch_{0};
     // Tuner state (Phase G). Protected by tunerMutex_ since multiple
     // fields move together on each pull / observation.
     mutable std::mutex tunerMutex_;
-    std::shared_ptr<TopologyTuner> tuner_;
-    std::chrono::steady_clock::time_point tunerLastPullTime_{};
-    std::chrono::milliseconds tunerLastDuration_{0};
-    std::size_t tunerLastPullDocCount_{0};
-    std::string tunerCurrentArmId_;
+    std::shared_ptr<TopologyTuner> tuner_ YAMS_GUARDED_BY(tunerMutex_);
+    std::chrono::steady_clock::time_point tunerLastPullTime_ YAMS_GUARDED_BY(tunerMutex_){};
+    std::chrono::milliseconds tunerLastDuration_ YAMS_GUARDED_BY(tunerMutex_){0};
+    std::size_t tunerLastPullDocCount_ YAMS_GUARDED_BY(tunerMutex_){0};
+    std::string tunerCurrentArmId_ YAMS_GUARDED_BY(tunerMutex_);
     // Always present so YAMS_TESTING does not alter TopologyManager's object layout.
     // Empty in production; only the setter above is test-gated.
     mutable std::mutex testingHookMutex_;
-    std::function<void(std::string_view)> afterRebuildPhaseForTesting_;
+    std::function<void(std::string_view)>
+        afterRebuildPhaseForTesting_ YAMS_GUARDED_BY(testingHookMutex_);
 };
 
 } // namespace yams::daemon

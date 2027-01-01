@@ -206,7 +206,7 @@ run_targeted_native_tests() {
 		record_summary ""
 		return 0
 	fi
-	run_step "targeted-native-known-failures" bash -lc "cd '${REPO_ROOT}' && meson test -C '${bd}' metadata_corruption daemon_background_processing integration_smoke --print-errorlogs --timeout-multiplier 2"
+	run_step "targeted-native-known-failures" bash -lc "cd '${REPO_ROOT}' && meson test -C '${bd}' metadata_corruption daemon_background_processing --print-errorlogs --timeout-multiplier 2 && meson test -C '${bd}' --suite smoke --print-errorlogs --timeout-multiplier 2"
 }
 
 run_package_lane() {

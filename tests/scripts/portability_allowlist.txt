@@ -16,8 +16,8 @@ include/yams/compat/unistd.h:15:portability/env-read # reviewed raw environment 
 include/yams/daemon/resource/gpu_info.h:370:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:387:portability/env-read # reviewed raw environment read
 include/yams/daemon/resource/gpu_info.h:441:portability/env-read # reviewed raw environment read
-include/yams/mcp/tool_registry.h:33:portability/env-read # reviewed raw environment read
-include/yams/metadata/connection_pool.h:331:portability/jthread # feature-test guarded std::jthread
+include/yams/mcp/tool_registry.h:32:portability/env-read # reviewed raw environment read
+include/yams/metadata/connection_pool.h:348:portability/jthread # feature-test guarded std::jthread
 plugins/glint/gliner_session.cpp:37:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:90:portability/env-read # reviewed raw environment read
 plugins/onnx/model_provider.cpp:101:portability/env-read # reviewed raw environment read
@@ -76,10 +76,10 @@ src/metadata/versioning_util.cpp:395:portability/env-read # reviewed raw environ
 src/storage/reference_counter.cpp:61:portability/env-read # reviewed raw environment read
 src/storage/reference_counter.cpp:108:portability/env-read # reviewed raw environment read
 src/storage/reference_db.cpp:263:portability/path-cstr # std::string filename, not filesystem::path
-src/storage/s3_signer.cpp:73:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:150:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:152:portability/env-read # reviewed raw environment read
-src/storage/s3_signer.cpp:154:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:60:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:137:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:139:portability/env-read # reviewed raw environment read
+src/storage/s3_signer.cpp:141:portability/env-read # reviewed raw environment read
 src/vector/sqlite_vec_schema_conn.cpp:351:portability/path-cstr # std::string filename, not filesystem::path
 tests/benchmarks/beir_loader.h:89:portability/env-read # reviewed raw environment read
 tests/benchmarks/bench_utils.h:42:portability/env-read # reviewed raw environment read
@@ -263,8 +263,6 @@ tests/unit/vector/vector_dimension_validation_catch2_test.cpp:27:portability/env
 tests/unit/vector/vector_schema_migration_vec0_catch2_test.cpp:27:portability/path-cstr # std::string filename, not filesystem::path
 tests/unit/vector/vector_smoke_catch2_test.cpp:34:portability/env-read # reviewed raw environment read
 tests/unit/vector/vector_smoke_catch2_test.cpp:40:portability/env-read # reviewed raw environment read
-tests/unit/vector/vector_sync_adapter_catch2_test.cpp:34:portability/env-read # reviewed raw environment read
-tests/unit/vector/vector_sync_adapter_catch2_test.cpp:40:portability/env-read # reviewed raw environment read
 tools/fuzzing/fuzz_plugin_abi_mount.cpp:18:portability/env-read # reviewed raw environment read
 tools/yams-cli/main.cpp:71:portability/env-read # reviewed raw environment read
 plugins/onnx/onnx_colbert_session.cpp:61:portability/env-read # reviewed raw environment read

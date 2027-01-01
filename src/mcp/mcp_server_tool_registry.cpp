@@ -129,39 +129,23 @@ void MCPServer::initializeToolRegistry() {
                     true);
             }
         },
-        json{
-            {"type", "object"},
-            {"properties",
-             {{"query", {{"type", "string"}, {"description", "Search query"}}},
-              {"limit", {{"type", "integer"}, {"description", "Maximum results"}, {"default", 10}}},
-              {"fuzzy",
-               {{"type", "boolean"}, {"description", "Enable fuzzy search"}, {"default", false}}},
-              {"similarity",
-               {{"type", "number"}, {"description", "Similarity threshold"}, {"default", 0.7}}},
-              {"type", {{"type", "string"}, {"description", "Search type"}, {"default", "hybrid"}}},
-              {"paths_only",
-               {{"type", "boolean"}, {"description", "Return only paths"}, {"default", false}}},
-              {"path_pattern",
-               {{"type", "string"},
-                {"description", "Single path pattern (glob) to filter results"}}},
-              {"include_patterns",
-               {{"type", "array"},
-                {"items", {{"type", "string"}}},
-                {"description", "Multiple path patterns (glob) to filter results (OR logic). "
-                                "Preferred over path_pattern for multiple patterns."}}},
-              {"tags",
-               {{"type", "array"},
-                {"items", {{"type", "string"}}},
-                {"description", "Filter by tags (YAMS extension)"}}},
-              {"match_all_tags",
-               {{"type", "boolean"},
-                {"description", "Require all tags to match (AND logic)"},
-                {"default", false}}},
-              {"cwd",
-               {{"type", "string"},
-                {"description",
-                 "Scope search to files under this directory path (absolute or relative)"}}}}},
-            {"required", json::array({"query"})}},
+        json::parse(R"json({
+  "type": "object",
+  "properties": {
+    "query": {"type": "string", "description": "Search query"},
+    "limit": {"type": "integer", "description": "Maximum results", "default": 10},
+    "fuzzy": {"type": "boolean", "description": "Enable fuzzy search", "default": false},
+    "similarity": {"type": "number", "description": "Similarity threshold", "default": 0.7},
+    "type": {"type": "string", "description": "Search type", "default": "hybrid"},
+    "paths_only": {"type": "boolean", "description": "Return only paths", "default": false},
+    "path_pattern": {"type": "string", "description": "Single path pattern (glob) to filter results"},
+    "include_patterns": {"type": "array", "items": {"type": "string"}, "description": "Multiple path patterns (glob) to filter results (OR logic). Preferred over path_pattern for multiple patterns."},
+    "tags": {"type": "array", "items": {"type": "string"}, "description": "Filter by tags (YAMS extension)"},
+    "match_all_tags": {"type": "boolean", "description": "Require all tags to match (AND logic)", "default": false},
+    "cwd": {"type": "string", "description": "Scope search to files under this directory path (absolute or relative)"}
+  },
+  "required": ["query"]
+})json"),
         "Search documents using hybrid search (vector + full-text + knowledge graph)",
         "Search Documents", readOnlyAnnotation);
 
@@ -204,48 +188,24 @@ void MCPServer::initializeToolRegistry() {
                     true);
             }
         },
-        json{{"type", "object"},
-             {"properties",
-              {{"pattern", {{"type", "string"}, {"description", "Regex pattern to search"}}},
-               {"name",
-                {{"type", "string"},
-                 {"description", "Optional file name or subpath to scope search"}}},
-               {"paths",
-                {{"type", "array"},
-                 {"items", {{"type", "string"}}},
-                 {"description", "Paths to search"}}},
-               {"include_patterns",
-                {{"type", "array"},
-                 {"items", {{"type", "string"}}},
-                 {"description", "File include globs (e.g., '*.md')"}}},
-               {"subpath",
-                {{"type", "boolean"},
-                 {"description", "Allow suffix match for path-like names"},
-                 {"default", true}}},
-               {"ignore_case",
-                {{"type", "boolean"},
-                 {"description", "Case insensitive search"},
-                 {"default", false}}},
-               {"line_numbers",
-                {{"type", "boolean"}, {"description", "Show line numbers"}, {"default", false}}},
-               {"context", {{"type", "integer"}, {"description", "Context lines"}, {"default", 0}}},
-               {"fast_first",
-                {{"type", "boolean"},
-                 {"description", "Return a fast semantic-first burst"},
-                 {"default", false}}},
-               {"tags",
-                {{"type", "array"},
-                 {"items", {{"type", "string"}}},
-                 {"description", "Filter by tags"}}},
-               {"match_all_tags",
-                {{"type", "boolean"},
-                 {"description", "Require all tags to match (AND logic)"},
-                 {"default", false}}},
-               {"cwd",
-                {{"type", "string"},
-                 {"description",
-                  "Scope grep to files under this directory path (absolute or relative)"}}}}},
-             {"required", json::array({"pattern"})}},
+        json::parse(R"json({
+  "type": "object",
+  "properties": {
+    "pattern": {"type": "string", "description": "Regex pattern to search"},
+    "name": {"type": "string", "description": "Optional file name or subpath to scope search"},
+    "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths to search"},
+    "include_patterns": {"type": "array", "items": {"type": "string"}, "description": "File include globs (e.g., '*.md')"},
+    "subpath": {"type": "boolean", "description": "Allow suffix match for path-like names", "default": true},
+    "ignore_case": {"type": "boolean", "description": "Case insensitive search", "default": false},
+    "line_numbers": {"type": "boolean", "description": "Show line numbers", "default": false},
+    "context": {"type": "integer", "description": "Context lines", "default": 0},
+    "fast_first": {"type": "boolean", "description": "Return a fast semantic-first burst", "default": false},
+    "tags": {"type": "array", "items": {"type": "string"}, "description": "Filter by tags"},
+    "match_all_tags": {"type": "boolean", "description": "Require all tags to match (AND logic)", "default": false},
+    "cwd": {"type": "string", "description": "Scope grep to files under this directory path (absolute or relative)"}
+  },
+  "required": ["pattern"]
+})json"),
         "Search documents using regular expressions with grep-like functionality", "Grep Search",
         readOnlyAnnotation);
 
@@ -294,29 +254,24 @@ void MCPServer::initializeToolRegistry() {
             [this](const json& args) mutable -> boost::asio::awaitable<json> {
                 co_return co_await handlePipelineQuery(args);
             },
-            json{{"type", "object"},
-                 {"properties",
-                  {{"steps",
-                    {{"type", "array"},
-                     {"description",
-                      "Ordered pipeline steps. Each step's result is available as $prev in "
-                      "subsequent steps."},
-                     {"items",
-                      {{"type", "object"},
-                       {"properties",
-                        {{"op",
-                          {{"type", "string"},
-                           {"enum", json::array({"search", "grep", "list", "file_history", "diff",
-                                                 "list_collections", "list_snapshots",
-                                                 "suggest_context", "semantic_dedupe", "graph",
-                                                 "get", "status", "describe"})}}},
-                         {"params",
-                          {{"type", "object"},
-                           {"description",
-                            "Operation-specific parameters. Use describe op to discover "
-                            "schemas."}}}}},
-                       {"required", json::array({"op"})}}}}}}},
-                 {"required", json::array({"steps"})}},
+            json::parse(R"json({
+  "type": "object",
+  "properties": {
+    "steps": {
+      "type": "array",
+      "description": "Ordered pipeline steps. Each step's result is available as $prev in subsequent steps.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "op": {"type": "string", "enum": ["search", "grep", "list", "file_history", "diff", "list_collections", "list_snapshots", "suggest_context", "semantic_dedupe", "graph", "get", "status", "describe"]},
+          "params": {"type": "object", "description": "Operation-specific parameters. Use describe op to discover schemas."}
+        },
+        "required": ["op"]
+      }
+    }
+  },
+  "required": ["steps"]
+})json"),
             "Read-only operations: search, grep, list, file_history, diff, list_collections, "
             "list_snapshots, suggest_context, semantic_dedupe, graph, get, status. Supports "
             "multi-step pipelines where each step can reference $prev results. Use "
@@ -329,32 +284,25 @@ void MCPServer::initializeToolRegistry() {
             [this](const json& args) mutable -> boost::asio::awaitable<json> {
                 co_return co_await handleBatchExecute(args);
             },
-            json{{"type", "object"},
-                 {"properties",
-                  {{"operations",
-                    {{"type", "array"},
-                     {"description", "Ordered write operations. Executed sequentially; "
-                                     "stops on first error "
-                                     "unless continueOnError is true."},
-                     {"items",
-                      {{"type", "object"},
-                       {"properties",
-                        {{"op",
-                          {{"type", "string"},
-                           {"enum", json::array({"add", "update", "delete", "restore", "download",
-                                                 "graph_ingest", "graph_remove"})}}},
-                         {"params",
-                          {{"type", "object"},
-                           {"description",
-                            "Operation-specific parameters. Use query tool's describe op to "
-                            "discover schemas."}}}}},
-                       {"required", json::array({"op", "params"})}}}}},
-                   {"continueOnError",
-                    {{"type", "boolean"},
-                     {"description",
-                      "If true, continue executing remaining operations after a failure."},
-                     {"default", false}}}}},
-                 {"required", json::array({"operations"})}},
+            json::parse(R"json({
+  "type": "object",
+  "properties": {
+    "operations": {
+      "type": "array",
+      "description": "Ordered write operations. Executed sequentially; stops on first error unless continueOnError is true.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "op": {"type": "string", "enum": ["add", "update", "delete", "restore", "download", "graph_ingest", "graph_remove"]},
+          "params": {"type": "object", "description": "Operation-specific parameters. Use query tool's describe op to discover schemas."}
+        },
+        "required": ["op", "params"]
+      }
+    },
+    "continueOnError": {"type": "boolean", "description": "If true, continue executing remaining operations after a failure.", "default": false}
+  },
+  "required": ["operations"]
+})json"),
             "Write operations: add, update, delete, restore, download, graph_ingest, "
             "graph_remove. Supports batching multiple operations in a single call.",
             "Execute YAMS Operations",
@@ -370,17 +318,14 @@ void MCPServer::initializeToolRegistry() {
                 [this](const json& args) mutable -> boost::asio::awaitable<json> {
                     co_return co_await handleSessionAction(args);
                 },
-                json{{"type", "object"},
-                     {"properties",
-                      {{"action",
-                        {{"type", "string"},
-                         {"enum", json::array({"start", "stop", "pin", "unpin", "watch"})}}},
-                       {"params",
-                        {{"type", "object"},
-                         {"description", "Action-specific parameters. Use query tool's "
-                                         "describe op to discover "
-                                         "schemas."}}}}},
-                     {"required", json::array({"action"})}},
+                json::parse(R"json({
+  "type": "object",
+  "properties": {
+    "action": {"type": "string", "enum": ["start", "stop", "pin", "unpin", "watch"]},
+    "params": {"type": "object", "description": "Action-specific parameters. Use query tool's describe op to discover schemas."}
+  },
+  "required": ["action"]
+})json"),
                 "Session lifecycle: start, stop, pin, unpin, watch.", "Manage Sessions",
                 sessionAnnotation);
         }

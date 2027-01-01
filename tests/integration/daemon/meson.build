@@ -112,7 +112,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon socket connection lifecycle'],
       )
@@ -121,7 +121,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client request execution'],
       )
@@ -130,7 +130,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket', 'download-jobs'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client download job request execution'],
       )
@@ -139,7 +139,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client model request execution'],
       )
@@ -148,7 +148,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client plugin request execution'],
       )
@@ -157,7 +157,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client prune request execution'],
       )
@@ -166,7 +166,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client graph maintenance request execution'],
       )
@@ -175,7 +175,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client collection request execution'],
       )
@@ -184,7 +184,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client session request execution'],
       )
@@ -193,7 +193,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client repair request execution'],
       )
@@ -202,7 +202,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client error handling'],
       )
@@ -211,7 +211,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket', 'concurrency'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client concurrent requests'],
       )
@@ -221,7 +221,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket', 'concurrency'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client parallel status from independent clients'],
       )
@@ -230,7 +230,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client timeout behavior'],
       )
@@ -239,7 +239,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon client move semantics'],
       )
@@ -248,7 +248,7 @@ else
         daemon_catch2_exe,
         suite: ['integration', 'daemon', 'catch2', 'socket'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['Daemon socket file lifecycle'],
       )
@@ -275,7 +275,7 @@ else
         daemon_harness_exe,
         suite: ['integration', 'daemon', 'catch2', 'harness'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['DaemonHarness rolls back owned endpoints when startup callback fails'],
       )
@@ -285,7 +285,7 @@ else
       daemon_harness_exe,
       suite: ['integration', 'daemon', 'catch2', 'harness'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: daemon_integration_timeout,
       args: ['DaemonHarness preserves endpoints claimed after fixture construction'],
     )
@@ -294,7 +294,7 @@ else
       daemon_harness_exe,
       suite: ['integration', 'daemon', 'catch2', 'harness'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: daemon_integration_timeout,
       args: ['DaemonHarness restores process state when configuration throws'],
     )
@@ -304,7 +304,7 @@ else
         daemon_harness_exe,
         suite: ['integration', 'daemon', 'catch2', 'harness'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['DaemonHarness isolates config and observes lifecycle cleanup'],
       )
@@ -313,7 +313,7 @@ else
         daemon_harness_exe,
         suite: ['integration', 'daemon', 'catch2', 'harness'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: daemon_integration_timeout,
         args: ['DaemonHarness full isolation ignores ambient developer config and data'],
       )
@@ -645,7 +645,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 30,
       args: ['Daemon refuses enabled memory sync when writer authentication cannot initialize'],
     )
@@ -653,7 +653,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync periodically converges and stops cleanly'],
     )
@@ -661,7 +661,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Production document deletion also replicates content-byte deletion'],
     )
@@ -669,7 +669,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync stop during production apply prevents later adapters'],
     )
@@ -677,7 +677,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync', 'concurrency'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon serializes concurrent memory sync apply callbacks'],
     )
@@ -685,7 +685,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync IPC reads off-resident authenticated winners'],
     )
@@ -693,7 +693,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync', 'mcp'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 90,
       args: ['MCP get serves authenticated replicated cold documents after content prerequisites'],
     )
@@ -701,7 +701,7 @@ else
         memory_sync_service_integration_exe,
         suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
         env: _daemon_test_env,
-        is_parallel: false,
+        is_parallel: true,
         timeout: 60,
         args: ['Daemon memory sync pressure defers topology without reporting a hard failure'],
     )
@@ -709,7 +709,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon topology status keeps exact deferred totals and retries local prerequisites'],
     )
@@ -717,7 +717,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync stage failures neither skip later stages nor block retry'],
     )
@@ -725,7 +725,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync requires content before metadata visibility'],
     )
@@ -733,7 +733,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync stop during production backfill bounds published documents'],
     )
@@ -741,7 +741,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync backfill budget resumes document cursor'],
     )
@@ -749,7 +749,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync backfill skips a poisoned blob and continues'],
     )
@@ -757,7 +757,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon memory sync backfill skips an oversized blob and continues'],
     )
@@ -765,7 +765,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync', 'p2p'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon readiness and search do not wait for direct P2P recovery'],
     )
@@ -773,7 +773,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync', 'p2p'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Direct P2P recovery that throws degrades P2P instead of terminating'],
     )
@@ -781,7 +781,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon direct deltas immediately hydrate content and metadata'],
     )
@@ -789,7 +789,7 @@ else
       memory_sync_service_integration_exe,
       suite: ['integration', 'daemon', 'catch2', 'memory-sync'],
       env: _daemon_test_env,
-      is_parallel: false,
+      is_parallel: true,
       timeout: 60,
       args: ['Daemon temporary memory sync converges inside one session and cleans only its namespace'],
     )

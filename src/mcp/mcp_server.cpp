@@ -195,12 +195,17 @@ MessageResult MCPServer::handleRequest(const json& request) {
         ~CancelableGuard() { server->unregisterCancelable(*idPtr); }
     } cancelGuard{this, &id};
     try {
-        // Extract method and params
+        // Extract method and params without deep-copying params DOM
         std::string method = request.value("method", "");
-        json params = request.value("params", json::object());
+        static const json kEmptyParams = json::object();
+        const auto paramsIt = request.find("params");
+        const json& params =
+            (paramsIt != request.end() && !paramsIt->is_null()) ? *paramsIt : kEmptyParams;
         const auto& id2 = id; // Reuse already extracted id
 
-        spdlog::debug("MCP server handling method: '{}' with id: {}", method, id.dump());
+        if (spdlog::should_log(spdlog::level::debug)) {
+            spdlog::debug("MCP server handling method: '{}' with id: {}", method, id.dump());
+        }
 
         if (auto routed = dispatchCoreMethod(id2, method, params); routed.has_value()) {
             return std::move(*routed);
@@ -230,16 +235,26 @@ boost::asio::awaitable<MessageResult> MCPServer::handleRequestAsync(const json& 
     } cancelGuard{this, &id};
     try {
         std::string method = request.value("method", "");
-        json params = request.value("params", json::object());
+        static const json kEmptyParams = json::object();
+        const auto paramsIt = request.find("params");
+        const json& params =
+            (paramsIt != request.end() && !paramsIt->is_null()) ? *paramsIt : kEmptyParams;
 
-        spdlog::debug("MCP server handling async method: '{}' with id: {}", method, id.dump());
+        if (spdlog::should_log(spdlog::level::debug)) {
+            spdlog::debug("MCP server handling async method: '{}' with id: {}", method, id.dump());
+        }
 
         if (method == "tools/call") {
             recordEarlyFeatureUse();
             const auto toolName = params.value("name", "");
-            const auto toolArgs = params.value("arguments", json::object());
+            static const json kEmptyArgs = json::object();
+            const auto argsIt = params.find("arguments");
+            const json& toolArgs =
+                (argsIt != params.end() && !argsIt->is_null()) ? *argsIt : kEmptyArgs;
             const auto progressToken = extractProgressToken(params);
-            spdlog::debug("MCP async tool call: '{}' with args: {}", toolName, toolArgs.dump());
+            if (spdlog::should_log(spdlog::level::debug)) {
+                spdlog::debug("MCP async tool call: '{}' with args: {}", toolName, toolArgs.dump());
+            }
             sendProgress("tool", 0.0, std::string("calling ") + toolName, progressToken);
 
 #ifdef TRACY_ENABLE
@@ -811,20 +826,27 @@ MessageResult MCPServer::processMessage(const json& message) {
         return result.error();
     }
 
-    const auto& request = result.value();
+    auto& request = result.value();
     if (request.is_object() && request.value("method", std::string{}) == "tools/call") {
+        // Capture id before moving request into the coroutine frame so a 30s timeout cannot
+        // leave `handleRequestAsync` holding a dangling reference to a destroyed local.
+        const json requestId = request.value("id", json(nullptr));
+        auto runAsync = [this,
+                         req = std::move(request)]() -> boost::asio::awaitable<MessageResult> {
+            co_return co_await handleRequestAsync(req);
+        };
 #if defined(YAMS_WASI)
-        auto future = boost::asio::co_spawn(boost::asio::system_executor(),
-                                            handleRequestAsync(request), boost::asio::use_future);
+        auto future = boost::asio::co_spawn(boost::asio::system_executor(), std::move(runAsync),
+                                            boost::asio::use_future);
 #else
         auto future = boost::asio::co_spawn(yams::daemon::GlobalIOContext::global_executor(),
-                                            handleRequestAsync(request), boost::asio::use_future);
+                                            std::move(runAsync), boost::asio::use_future);
 #endif
         auto status = future.wait_for(std::chrono::seconds(30));
         if (status != std::future_status::ready) {
             return json{{"jsonrpc", "2.0"},
                         {"error", {{"code", -32603}, {"message", "Tool call timed out after 30s"}}},
-                        {"id", request.value("id", nullptr)}};
+                        {"id", requestId}};
         }
         return future.get();
     }

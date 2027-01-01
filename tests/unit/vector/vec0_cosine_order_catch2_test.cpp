@@ -20,8 +20,7 @@ using namespace yams::vector;
 
 namespace {
 
-// CI runs unit tests with vectors disabled and sqlite-vec init skipped. These cases
-// exercise the vec0 engine itself, so pin a vector-enabled environment for their scope.
+// Pin a vector-enabled environment for this scope even if a caller exports disable vars locally.
 struct VectorStoreEnv {
     yams::test::ScopedEnvVar disable{"YAMS_DISABLE_VECTORS", std::nullopt};
     yams::test::ScopedEnvVar disableSingular{"YAMS_DISABLE_VECTOR", std::nullopt};

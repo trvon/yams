@@ -91,6 +91,7 @@ struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
 
     struct UnaryHandler {
         std::shared_ptr<response_promise_t> promise;
+        std::function<void()> on_ready;
     };
     struct StreamingHandler {
         using HeaderCallback = std::function<void(const Response&)>;
@@ -103,6 +104,7 @@ struct AsioConnection : std::enable_shared_from_this<AsioConnection> {
         ErrorCallback onError;
         CompleteCallback onComplete;
         std::shared_ptr<void_promise_t> done_promise;
+        std::function<void()> on_ready;
         bool stream_counted{false};
 
         StreamingHandler() = default;

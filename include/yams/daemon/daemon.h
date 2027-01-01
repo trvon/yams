@@ -7,7 +7,7 @@
 #include <yams/daemon/components/InitWaiterOwnership.h>
 #include <yams/daemon/components/StateComponent.h>
 #include <yams/daemon/components/TuningConfig.h>
-#include <yams/daemon/resource/onnx_model_pool.h> // For DaemonConfig
+#include <yams/daemon/resource/model_provider.h> // For ModelPoolConfig in DaemonConfig
 #include <yams/memory_sync/corpus_scope.h>
 #include <yams/memory_sync/memory_sync_limits.h>
 #include <yams/storage/disk_pressure.h>

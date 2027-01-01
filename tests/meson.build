@@ -1151,6 +1151,14 @@ if catch2_dep.found()
     plugin_test_cpp_args += ['-Dyams_onnx_plugin_BUILT="' + onnx_plugin_path + '"']
   endif
 
+  yams_ort_runtime_resolution_test_lib = static_library('yams_ort_runtime_resolution_test',
+    files('../plugins/ort_runtime/ort_runtime_resolution.cpp'),
+    include_directories: incs,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_by_default: false,
+    install: false,
+  )
+
   # ONNX Runtime resolution policy (pure; no runtime needed): override >
   # configured > system > bundled > legacy, skipping incompatible API versions.
   # Fixtures use ELF/Mach-O library names; Windows resolution is the DLL search.
@@ -1158,10 +1166,10 @@ if catch2_dep.found()
     catch2_ort_runtime_resolution_exe = executable('catch2_ort_runtime_resolution',
       files(
         'unit/plugins/ort_runtime_resolution_catch2_test.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
       ),
       include_directories: incs,
       dependencies: [catch2_dep, catch2_main_dep],
+      link_with: [yams_ort_runtime_resolution_test_lib],
       install: false,
     )
     test('ort_runtime_resolution', catch2_ort_runtime_resolution_exe,
@@ -1180,20 +1188,39 @@ if catch2_dep.found()
   )
 
   if onnx_dep.found()
-    onnx_provider_test_deps = [catch2_dep, catch2_main_dep] + test_deps + onnx_dep
-    catch2_daemon_onnx_provider_exe = executable('catch2_daemon_onnx_provider',
+    onnx_provider_test_deps = [catch2_dep, catch2_main_dep] + test_deps + [onnx_dep]
+    yams_ort_runtime_loader_test_lib = static_library('yams_ort_runtime_loader_test',
+      files('../plugins/ort_runtime/ort_runtime_loader.cpp'),
+      include_directories: incs,
+      dependencies: test_deps + [onnx_dep],
+      link_with: [yams_ort_runtime_resolution_test_lib],
+      cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+      build_by_default: false,
+      install: false,
+    )
+    yams_onnx_provider_test_lib = static_library('yams_onnx_provider_test',
       files(
-        'unit/daemon/onnx_model_provider_config_test.cpp',
         '../plugins/onnx/model_provider.cpp',
         '../plugins/onnx/onnx_text_processing.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
         '../plugins/onnx/onnx_model_pool.cpp',
         '../plugins/onnx/onnx_colbert_session.cpp',
         '../src/vector/tokenizer.cpp',
       ),
       include_directories: incs,
+      dependencies: test_deps + [onnx_dep],
+      link_with: [yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
+      cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+      build_by_default: false,
+      install: false,
+    )
+
+    catch2_daemon_onnx_provider_exe = executable('catch2_daemon_onnx_provider',
+      files(
+        'unit/daemon/onnx_model_provider_config_test.cpp',
+      ),
+      include_directories: incs,
       dependencies: onnx_provider_test_deps,
+      link_with: [yams_onnx_provider_test_lib, yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       install: false,
@@ -1202,11 +1229,10 @@ if catch2_dep.found()
     catch2_gpu_provider_exe = executable('catch2_gpu_provider',
       files(
         'unit/daemon/onnx_gpu_provider_catch2_test.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
       ),
       include_directories: incs,
       dependencies: [catch2_dep, catch2_main_dep] + test_deps + [onnx_dep],
+      link_with: [yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       install: false,
@@ -1215,16 +1241,10 @@ if catch2_dep.found()
     catch2_onnx_embedding_diag_exe = executable('catch2_onnx_embedding_diag',
       files(
         'unit/daemon/onnx_embedding_diagnostic_test.cpp',
-        '../plugins/onnx/model_provider.cpp',
-        '../plugins/onnx/onnx_text_processing.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
-        '../plugins/onnx/onnx_model_pool.cpp',
-        '../plugins/onnx/onnx_colbert_session.cpp',
-        '../src/vector/tokenizer.cpp',
       ),
       include_directories: incs,
       dependencies: onnx_provider_test_deps,
+      link_with: [yams_onnx_provider_test_lib, yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       build_by_default: false,
@@ -1824,16 +1844,10 @@ if catch2_dep.found()
     catch2_onnx_model_pool_exe = executable('catch2_onnx_model_pool',
       files(
         'unit/daemon/onnx_model_pool_catch2_test.cpp',
-        '../plugins/onnx/model_provider.cpp',
-        '../plugins/onnx/onnx_text_processing.cpp',
-        '../plugins/ort_runtime/ort_runtime_loader.cpp',
-        '../plugins/ort_runtime/ort_runtime_resolution.cpp',
-        '../plugins/onnx/onnx_model_pool.cpp',
-        '../plugins/onnx/onnx_colbert_session.cpp',
-        '../src/vector/tokenizer.cpp',
       ),
       include_directories: incs,
       dependencies: onnx_provider_test_deps,
+      link_with: [yams_onnx_provider_test_lib, yams_ort_runtime_loader_test_lib, yams_ort_runtime_resolution_test_lib],
       cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
       build_rpath: ':'.join(_test_rpaths),
       install: false,
@@ -2003,21 +2017,51 @@ if catch2_dep.found()
     install: false,
   )
 
-#Storage submodule tests(StorageEngine, CompressedStorageEngine, ReferenceCounter, etc.)
+#Storage submodule tests split by domain for parallel meson test execution and failure locality
 #Migrated from GTest as part of yams - 3s4 / yams - 8b9
-  catch2_storage_submodule_exe = executable('catch2_storage_submodule',
+  catch2_storage_reference_counter_exe = executable('catch2_storage_reference_counter',
     files(
       'unit/storage/block_reference_repair_catch2_test.cpp',
-      'unit/storage/compressed_storage_engine_catch2_test.cpp',
-      'unit/storage/compressed_storage_stats_catch2_test.cpp',
-      'unit/storage/storage_backend_engine_adapter_catch2_test.cpp',
       'unit/storage/reference_counter_catch2_test.cpp',
       'unit/storage/sqlite_retry_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_storage_engine_core_exe = executable('catch2_storage_engine_core',
+    files(
+      'unit/storage/storage_engine_catch2_test.cpp',
+      'unit/storage/storage_engine_integrity_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_storage_compressed_exe = executable('catch2_storage_compressed',
+    files(
+      'unit/storage/compressed_storage_engine_catch2_test.cpp',
+      'unit/storage/compressed_storage_stats_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_storage_backends_exe = executable('catch2_storage_backends',
+    files(
+      'unit/storage/storage_backend_engine_adapter_catch2_test.cpp',
       'unit/storage/s3_signer_catch2_test.cpp',
       'unit/storage/storage_backend_factory_catch2_test.cpp',
       'unit/storage/storage_runtime_resolver_catch2_test.cpp',
-      'unit/storage/storage_engine_catch2_test.cpp',
-      'unit/storage/storage_engine_integrity_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
@@ -2218,40 +2262,70 @@ if catch2_dep.found()
     install: false,
   )
 
-#MCP submodule tests(MCPServer, Transport, JSON - RPC, Tools Schema, etc.)
+#MCP submodule tests split by domain for parallel meson test execution and failure locality
 #Migrated from GTest as part of yams - 3s4 / yams - 84g
-  catch2_mcp_submodule_exe = executable('catch2_mcp_submodule',
+  catch2_mcp_protocol_transport_exe = executable('catch2_mcp_protocol_transport',
     files(
       'unit/mcp/initialize_response_catch2_test.cpp',
       'unit/mcp/mcp_add_disconnect_catch2_test.cpp',
+      'unit/mcp/mcp_disconnect_uniform_errors_catch2_test.cpp',
+      'unit/mcp/mcp_error_handling_catch2_test.cpp',
+      'unit/mcp/mcp_jsonrpc_roundtrip_catch2_test.cpp',
+      'unit/mcp/mcp_protocol_version_features_test.cpp',
+      'unit/mcp/mcp_socket_resolution_catch2_test.cpp',
+      'unit/mcp/mcp_timeout_catch2_test.cpp',
+      'unit/mcp/stdio_transport_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_mcp_server_lifecycle_exe = executable('catch2_mcp_server_lifecycle',
+    files(
       'unit/mcp/mcp_apps/capability_negotiation_test.cpp',
       'unit/mcp/mcp_apps/tool_metadata_test.cpp',
       'unit/mcp/mcp_apps/ui_resource_handling_test.cpp',
-      'unit/mcp/mcp_daemon_dto_parsing_catch2_test.cpp',
-      'unit/mcp/mcp_daemon_dto_parsing_more_catch2_test.cpp',
-      'unit/mcp/mcp_error_handling_catch2_test.cpp',
-      'unit/mcp/mcp_context_suggestion_catch2_test.cpp',
-      'unit/mcp/mcp_semantic_dedupe_catch2_test.cpp',
-      'unit/mcp/mcp_disconnect_uniform_errors_catch2_test.cpp',
       'unit/mcp/mcp_doctor_flags_catch2_test.cpp',
-      'unit/mcp/mcp_jsonrpc_roundtrip_catch2_test.cpp',
-      'unit/mcp/mcp_protocol_version_features_test.cpp',
       'unit/mcp/mcp_prompts_catch2_test.cpp',
       'unit/mcp/mcp_resource_read_catch2_test.cpp',
-      'unit/mcp/mcp_request_routing_catch2_test.cpp',
-      'unit/mcp/mcp_search_dto_catch2_test.cpp',
-      'unit/mcp/mcp_tool_registry_dto_roundtrip_catch2_test.cpp',
       'unit/mcp/mcp_server_catch2_test.cpp',
       'unit/mcp/mcp_server_exec_catch2_test.cpp',
-      'unit/mcp/mcp_socket_resolution_catch2_test.cpp',
-      'unit/mcp/mcp_timeout_catch2_test.cpp',
-      'unit/mcp/mcp_code_mode_catch2_test.cpp',
-      'unit/mcp/mcp_composite_dispatch_catch2_test.cpp',
-      'unit/mcp/mcp_mode_router_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_mcp_dto_registry_exe = executable('catch2_mcp_dto_registry',
+    files(
+      'unit/mcp/mcp_daemon_dto_parsing_catch2_test.cpp',
+      'unit/mcp/mcp_daemon_dto_parsing_more_catch2_test.cpp',
+      'unit/mcp/mcp_search_dto_catch2_test.cpp',
+      'unit/mcp/mcp_tool_registry_dto_roundtrip_catch2_test.cpp',
       'unit/mcp/mcp_tool_registry_wrappers_catch2_test.cpp',
       'unit/mcp/tool_registry_edge_catch2_test.cpp',
       'unit/mcp/mcp_tools_schema_and_smoke_catch2_test.cpp',
-      'unit/mcp/stdio_transport_catch2_test.cpp',
+      'unit/mcp/mcp_context_suggestion_catch2_test.cpp',
+    ),
+    include_directories: incs,
+    dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+    cpp_args: test_cpp_noerror_args + ['-DYAMS_TESTING=1'],
+    build_rpath: ':'.join(_test_rpaths),
+    install: false,
+  )
+
+  catch2_mcp_dispatch_routing_exe = executable('catch2_mcp_dispatch_routing',
+    files(
+      'unit/mcp/mcp_code_mode_catch2_test.cpp',
+      'unit/mcp/mcp_composite_dispatch_catch2_test.cpp',
+      'unit/mcp/mcp_mode_router_catch2_test.cpp',
+      'unit/mcp/mcp_request_routing_catch2_test.cpp',
+      'unit/mcp/mcp_semantic_dedupe_catch2_test.cpp',
     ),
     include_directories: incs,
     dependencies: [catch2_dep, catch2_main_dep] + test_deps,
@@ -2281,6 +2355,19 @@ if catch2_dep.found()
     cli_test_cpp_args += ['-DYAMS_BUILD_MCP_SERVER=1']
   endif
 
+  # Compile the Catch2 cleanup listener once and link its object directly via
+  # `objects:` so static listener registration (CATCH_REGISTER_LISTENER) is
+  # never dropped by archive linkers on Linux, macOS, or Windows.
+  cli_test_cleanup_listener_lib = static_library('yams_cli_test_cleanup_listener',
+    files('unit/cli/cli_test_cleanup_listener.cpp'),
+    include_directories: incs,
+    dependencies: [catch2_dep] + test_deps,
+    cpp_args: cli_test_cpp_args,
+    build_by_default: false,
+    install: false,
+  )
+  cli_test_cleanup_listener_objs = cli_test_cleanup_listener_lib.extract_all_objects(recursive: false)
+
   catch2_cli_common_exe = executable('catch2_cli_common',
     version_header,
     files(
@@ -2296,7 +2383,6 @@ if catch2_dep.found()
       'unit/common/test_utils_catch2_test.cpp',
       'unit/common/time_utils_catch2_test.cpp',
       'unit/common/utf8_utils_catch2_test.cpp',
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/cli_perf_trace_catch2_test.cpp',
       'unit/cli/error_hints_catch2_test.cpp',
       'unit/cli/homebrew_service_formula_catch2_test.cpp',
@@ -2311,6 +2397,7 @@ if catch2_dep.found()
       'unit/cli/time_parser_catch2_test.cpp',
       'unit/cli/version_generated_header_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2321,13 +2408,13 @@ if catch2_dep.found()
   catch2_cli_config_exe = executable('catch2_cli_config',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/cli_option_isolation_catch2_test.cpp',
     'unit/cli/retrieval_flags_catch2_test.cpp',
       'unit/cli/cli_utility_coverage_catch2_test.cpp',
       'unit/cli/config_command_catch2_test.cpp',
       'unit/cli/data_dir_resolution_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2338,9 +2425,9 @@ if catch2_dep.found()
   catch2_unified_diff_exe = executable('catch2_unified_diff',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/diff/unified_diff_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps + [dependency('yams_diff')],
     cpp_args: cli_test_cpp_args,
@@ -2351,13 +2438,13 @@ if catch2_dep.found()
   catch2_cli_commands_exe = executable('catch2_cli_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/command_registry_catch2_test.cpp',
       'unit/cli/completion_command_catch2_test.cpp',
       'unit/cli/error_format_contract_catch2_test.cpp',
       'unit/cli/exit_code_contract_catch2_test.cpp',
       'unit/cli/watch_command_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2368,7 +2455,6 @@ if catch2_dep.found()
   catch2_cli_content_commands_exe = executable('catch2_cli_content_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/add_command_stdin_catch2_test.cpp',
       'unit/cli/content_roundtrip_catch2_test.cpp',
       'unit/cli/delete_command_catch2_test.cpp',
@@ -2376,6 +2462,7 @@ if catch2_dep.found()
       'unit/cli/name_resolution_contract_catch2_test.cpp',
       'unit/cli/update_command_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2386,9 +2473,9 @@ if catch2_dep.found()
   catch2_cli_query_commands_exe = executable('catch2_cli_query_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/agent_ux_cli_flags_and_list_pagination_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2399,10 +2486,10 @@ if catch2_dep.found()
   catch2_cli_grep_commands_exe = executable('catch2_cli_grep_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/grep_output_contract_catch2_test.cpp',
       'unit/cli/list_time_filters_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2413,10 +2500,10 @@ if catch2_dep.found()
   catch2_cli_status_commands_exe = executable('catch2_cli_status_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/search_no_match_contract_catch2_test.cpp',
       'unit/cli/status_data_dir_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2427,9 +2514,9 @@ if catch2_dep.found()
   catch2_cli_graph_commands_exe = executable('catch2_cli_graph_commands',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/graph_ingest_cli_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2440,12 +2527,12 @@ if catch2_dep.found()
   catch2_cli_model_plugin_exe = executable('catch2_cli_model_plugin',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/model_command_catch2_test.cpp',
       'unit/cli/plugin_command_catch2_test.cpp',
       'unit/cli/repair_command_catch2_test.cpp',
       'unit/cli/session_command_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2456,7 +2543,6 @@ if catch2_dep.found()
   catch2_cli_doctor_exe = executable('catch2_cli_doctor',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/doctor_command_catch2_test.cpp',
       'unit/cli/doctor/db_integrity_catch2_test.cpp',
       'unit/cli/doctor/dim_consistency_catch2_test.cpp',
@@ -2464,6 +2550,7 @@ if catch2_dep.found()
       'unit/cli/doctor/storage_blob_check_catch2_test.cpp',
       'unit/cli/doctor/ref_count_check_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2474,7 +2561,6 @@ if catch2_dep.found()
   catch2_cli_graph_exe = executable('catch2_cli_graph',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/graph_explore_presenter_catch2_test.cpp',
       'unit/cli/graph_helpers_catch2_test.cpp',
       'unit/cli/graph_ingest_support_catch2_test.cpp',
@@ -2482,6 +2568,7 @@ if catch2_dep.found()
       'unit/cli/graph_topology_support_catch2_test.cpp',
       'unit/cli/vector_db_util_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2492,12 +2579,12 @@ if catch2_dep.found()
   catch2_cli_daemon_exe = executable('catch2_cli_daemon',
     version_header,
     files(
-      'unit/cli/cli_test_cleanup_listener.cpp',
       'unit/cli/daemon_helpers_pool_catch2_test.cpp',
       'unit/cli/daemon_command_catch2_test.cpp',
       'unit/cli/daemon_status_render_catch2_test.cpp',
       'unit/cli/p2p_status_format_catch2_test.cpp',
     ),
+    objects: cli_test_cleanup_listener_objs,
     include_directories: incs,
     dependencies: cli_test_deps,
     cpp_args: cli_test_cpp_args,
@@ -2523,18 +2610,38 @@ if catch2_dep.found()
   if get_option('enable-vector-tests')
     vector_test_cpp_args = test_cpp_noerror_args + ['-DYAMS_TESTING=1']
 
-    catch2_vector_submodule_exe = executable('catch2_vector_submodule',
+    catch2_vector_sqlite_vec_comprehensive_exe = executable('catch2_vector_sqlite_vec_comprehensive',
+      files(
+        'unit/vector/sqlite_vec_backend_comprehensive_catch2_test.cpp',
+      ),
+      include_directories: incs,
+      dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+      cpp_args: vector_test_cpp_args,
+      build_rpath: ':'.join(_test_rpaths),
+      install: false,
+    )
+
+    catch2_vector_sqlite_vec_lifecycle_exe = executable('catch2_vector_sqlite_vec_lifecycle',
+      files(
+        'unit/vector/sqlite_vec_backend_persistence_catch2_test.cpp',
+        'unit/vector/sqlite_vec_backend_spq_incremental_catch2_test.cpp',
+        'unit/vector/sqlite_vec_c_api_smoke_catch2_test.cpp',
+        'unit/vector/vector_schema_migration_vec0_catch2_test.cpp',
+        'unit/vector/vector_dimension_validation_catch2_test.cpp',
+      ),
+      include_directories: incs,
+      dependencies: [catch2_dep, catch2_main_dep] + test_deps,
+      cpp_args: vector_test_cpp_args,
+      build_rpath: ':'.join(_test_rpaths),
+      install: false,
+    )
+
+    catch2_vector_chunking_index_exe = executable('catch2_vector_chunking_index',
       files(
         'unit/vector/document_chunker_catch2_test.cpp',
         'unit/vector/dim_resolver_catch2_test.cpp',
         'unit/vector/embedding_service_synthetic_catch2_test.cpp',
-        'unit/vector/sqlite_vec_backend_comprehensive_catch2_test.cpp',
-        'unit/vector/sqlite_vec_backend_persistence_catch2_test.cpp',
-        'unit/vector/sqlite_vec_backend_spq_incremental_catch2_test.cpp',
         'unit/vector/static_cosine_ann_index_catch2_test.cpp',
-        'unit/vector/sqlite_vec_c_api_smoke_catch2_test.cpp',
-        'unit/vector/vector_schema_migration_vec0_catch2_test.cpp',
-        'unit/vector/vector_dimension_validation_catch2_test.cpp',
         'unit/vector/vector_smoke_catch2_test.cpp',
         'unit/vector/simeon_backend_catch2_test.cpp',
       ),
@@ -3637,7 +3744,7 @@ if catch2_dep.found()
   )
 
   test('config_parse_utils', config_parse_utils_exe,
-    suite: ['catch2', 'unit', 'config', 'parse'],
+    suite: ['catch2', 'unit', 'config', 'parse', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
   )
@@ -3711,7 +3818,7 @@ if catch2_dep.found()
   daemon_metrics_timeout = (yams_sanitize_thread or yams_sanitize_address) ? 240 : 180
 
   test('daemon_metrics_status', catch2_daemon_metrics_status_exe,
-    suite: ['catch2', 'unit', 'daemon', 'metrics', 'status', 'concurrency'],
+    suite: ['catch2', 'unit', 'daemon', 'metrics', 'status', 'concurrency', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: daemon_metrics_timeout,
     is_parallel: false
@@ -3788,7 +3895,7 @@ if catch2_dep.found()
   )
 
   test('work_coordinator', catch2_work_coordinator_exe,
-    suite: ['catch2', 'unit', 'daemon', 'work-coordinator', 'concurrency'],
+    suite: ['catch2', 'unit', 'daemon', 'work-coordinator', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
@@ -3900,7 +4007,7 @@ if catch2_dep.found()
   endif
 
   test('asio_transport_exhaustion', catch2_asio_transport_exhaustion_exe,
-    suite: ['catch2', 'unit', 'daemon', 'transport', 'max-inflight', 'concurrency'],
+    suite: ['catch2', 'unit', 'daemon', 'transport', 'max-inflight', 'concurrency', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 120,
     is_parallel: false,
@@ -4043,24 +4150,42 @@ if catch2_dep.found()
     timeout: 60
   )
 
-  test('storage_submodule', catch2_storage_submodule_exe,
-    suite: ['catch2', 'unit', 'storage', 'concurrency'],
+  test('storage_reference_counter', catch2_storage_reference_counter_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
+  test('storage_engine_core', catch2_storage_engine_core_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
+  test('storage_engine_core_slow', catch2_storage_engine_core_exe,
+    suite: ['catch2', 'slow', 'storage', 'concurrency'],
+    args: ['[slow]'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 300
+  )
+
+  test('storage_compressed', catch2_storage_compressed_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
+  )
+
+  test('storage_backends', catch2_storage_backends_exe,
+    suite: ['catch2', 'unit', 'storage', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 180
   )
 
   test('compressed_corpus_invariants', compressed_corpus_invariants_catch2_test,
     suite: ['catch2', 'unit', 'storage', 'concurrency'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 180
-  )
-
-  test('storage_submodule_slow', catch2_storage_submodule_exe,
-    suite: ['catch2', 'slow', 'storage', 'concurrency'],
-    args: ['[slow]'],
-    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
-    timeout: 300
   )
 
   test('benchmark_invocation', catch2_benchmark_invocation_exe,
@@ -4073,14 +4198,39 @@ if catch2_dep.found()
   heavy_submodule_timeout = (yams_sanitize_thread or yams_sanitize_address) ? 600 : 300
 
   test('compression_submodule', catch2_compression_submodule_exe,
-    suite: ['catch2', 'unit', 'compression', 'concurrency'],
+    suite: ['catch2', 'unit', 'compression', 'concurrency', 'sanitizer-core'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: heavy_submodule_timeout
   )
 
-  test('mcp_submodule', catch2_mcp_submodule_exe,
-    suite: ['catch2', 'unit', 'mcp', 'concurrency'],
+  test('mcp_protocol_transport', catch2_mcp_protocol_transport_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_server_lifecycle', catch2_mcp_server_lifecycle_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_dto_registry', catch2_mcp_dto_registry_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_dispatch_routing', catch2_mcp_dispatch_routing_exe,
+    suite: ['catch2', 'unit', 'mcp', 'concurrency', 'sanitizer-core'],
     args: ['~[slow]'],
+    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+    timeout: 120
+  )
+
+  test('mcp_dispatch_routing_slow', catch2_mcp_dispatch_routing_exe,
+    suite: ['catch2', 'slow', 'mcp', 'concurrency'],
+    args: ['[slow]'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 180
   )
@@ -4089,13 +4239,6 @@ if catch2_dep.found()
     suite: ['catch2', 'unit', 'mcp'],
     env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
     timeout: 60
-  )
-
-  test('mcp_submodule_slow', catch2_mcp_submodule_exe,
-    suite: ['catch2', 'slow', 'mcp', 'concurrency'],
-    args: ['[slow]'],
-    env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
-    timeout: 180
   )
 
   cli_test_env = {
@@ -4206,13 +4349,25 @@ if catch2_dep.found()
     timeout: 60
   )
 
-#Vector test suite(requires enable - vector - tests)
+#Vector test suites(requires enable - vector - tests)
 #Migrated from GTest as part of yams - 3s4 / yams - 1d4
   if get_option('enable-vector-tests')
-    test('vector_submodule', catch2_vector_submodule_exe,
+    test('vector_sqlite_vec_comprehensive', catch2_vector_sqlite_vec_comprehensive_exe,
       suite: ['catch2', 'unit', 'vector', 'concurrency'],
       env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
       timeout: heavy_submodule_timeout
+    )
+
+    test('vector_sqlite_vec_lifecycle', catch2_vector_sqlite_vec_lifecycle_exe,
+      suite: ['catch2', 'unit', 'vector', 'concurrency'],
+      env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+      timeout: 180
+    )
+
+    test('vector_chunking_index', catch2_vector_chunking_index_exe,
+      suite: ['catch2', 'unit', 'vector', 'concurrency'],
+      env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path },
+      timeout: 180
     )
   endif
 
@@ -4222,6 +4377,30 @@ endif
 #   'posix_only': true  every selected case SKIPs on Windows; Catch2 exits 4 when all selected
 #                       cases skip, so the test is not declared there. Prefer this over
 #                       --allow-running-no-tests, which also passes a run that selected nothing.
+# Risk-weighted unit suites run by CI ASan/UBSan lanes via `--suite sanitizer-core`
+# (discovered dynamically by scripts/ci/resolve_suite_targets.py; no hardcoded targets in YAML).
+sanitizer_core_table_names = [
+  'post_ingest_queue_unit',
+  'asio_connection_pool',
+  'daemon_client_rpc_transport',
+  'search_query_config_unit',
+  'search_scoring_rerank_unit',
+  'search_pipeline_backends_unit',
+  'vector_vec0_cosine_order',
+  'vector_schema_repair',
+  'vector_database_edge',
+  'vector_sqlite_hardening',
+  'connection_pool',
+  'kg_store',
+  'path_tree_delete',
+  'grep_trigram_index',
+  'topology_manager',
+  'topology_baseline',
+  'version_vector',
+  'ed25519',
+  'pq_noise',
+]
+
 foreach t : catch2_test_table
   t_exe = executable(t.get('target', 'catch2_' + t['name']), t['sources'],
     include_directories: incs,
@@ -4230,9 +4409,13 @@ foreach t : catch2_test_table
     build_rpath: ':'.join(_test_rpaths),
     install: false,
   )
+  t_suite = t['suite']
+  if t['name'] in sanitizer_core_table_names
+    t_suite = t_suite + ['sanitizer-core']
+  endif
   if not t.get('posix_only', false) or daemon_ipc_supported
     test(t['name'], t_exe,
-      suite: t['suite'],
+      suite: t_suite,
       args: t.get('args', []),
       env: { 'LD_LIBRARY_PATH': _test_env_ld_library_path } + t.get('env', {}),
       timeout: t['timeout'],

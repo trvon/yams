@@ -35,6 +35,7 @@ yams_search = static_library('yams_search',
     'query_concept_extractor.cpp',
     'simeon_lexical_backend.cpp',
   ],
+  cpp_pch: 'pch/search_pch.hpp',
   include_directories: [
     include_directories('../../include'),
     include_directories('../../third_party/symspell/include', is_system: true),
