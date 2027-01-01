@@ -1757,3 +1757,114 @@ TEST_CASE("Migration version 46 empties a grep trigram index built before NUL ha
     REQUIRE(hits.has_value());
     CHECK(hits.value() == 0);
 }
+
+TEST_CASE("MetadataRepository statement cache avoids dynamic SQL pollution",
+          "[unit][metadata][schema][statement_cache]") {
+    const auto dbPath = yams::test::migrated_metadata_db_template().clone("stmt_cache_guard_");
+    ConnectionPoolConfig config;
+    config.minConnections = 1;
+    config.maxConnections = 1;
+    ConnectionPool pool(dbPath.string(), config);
+    REQUIRE(pool.initialize().has_value());
+
+    MetadataRepository repo(pool, nullptr, MetadataRepository::SchemaBootstrapMode::AssumeReady);
+
+    std::vector<int64_t> docIds;
+    docIds.reserve(20);
+    for (int i = 0; i < 20; ++i) {
+        DocumentInfo doc;
+        doc.filePath = "/cache_test/dir/file_" + std::to_string(i) + ".txt";
+        doc.fileName = "file_" + std::to_string(i) + ".txt";
+        doc.fileExtension = ".txt";
+        doc.fileSize = 64 + i;
+        doc.sha256Hash = "deadbeef" + std::to_string(1000 + i);
+        doc.mimeType = "text/plain";
+        doc.createdTime =
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+        doc.modifiedTime = doc.createdTime;
+        doc.indexedTime = doc.createdTime;
+        doc.contentExtracted = false;
+        doc.extractionStatus = ExtractionStatus::Pending;
+        auto idRes = repo.insertDocument(doc);
+        REQUIRE(idRes.has_value());
+        docIds.push_back(idRes.value());
+        REQUIRE(repo.setMetadata(idRes.value(), "k1", MetadataValue("v" + std::to_string(i)))
+                    .has_value());
+    }
+
+    auto readStats = [&]() {
+        auto connRes = pool.acquire();
+        REQUIRE(connRes.has_value());
+        return (*connRes.value())->getStatementCacheStats();
+    };
+
+    // 1. Fixed-shape queryDocuments warms and hits the statement cache.
+    DocumentQueryOptions fixedOpts;
+    fixedOpts.exactPath = "/cache_test/dir/file_0.txt";
+    auto firstFixed = repo.queryDocuments(fixedOpts);
+    REQUIRE(firstFixed.has_value());
+    REQUIRE(firstFixed.value().size() == 1);
+    const auto afterFirstFixed = readStats();
+
+    for (int i = 0; i < 5; ++i) {
+        fixedOpts.exactPath = "/cache_test/dir/file_" + std::to_string(i) + ".txt";
+        auto res = repo.queryDocuments(fixedOpts);
+        REQUIRE(res.has_value());
+        REQUIRE(res.value().size() == 1);
+    }
+    const auto afterRepeatedFixed = readStats();
+    CHECK(afterRepeatedFixed.hits > afterFirstFixed.hits);
+    CHECK(afterRepeatedFixed.currentSize == afterFirstFixed.currentSize);
+
+    // 2. Varying literal LIMIT in findDocumentsByHashPrefix must not pollute statementCache_.
+    const auto beforePrefix = readStats();
+    for (std::size_t limit = 1; limit <= 15; ++limit) {
+        auto res = repo.findDocumentsByHashPrefix("deadbeef", limit);
+        REQUIRE(res.has_value());
+        CHECK(res.value().size() == limit);
+    }
+    const auto afterPrefix = readStats();
+    CHECK(afterPrefix.currentSize == beforePrefix.currentSize);
+
+    // 3. Variable-arity documentIds (!usePathLocations) and paginated topKLimit must not pollute.
+    // Warm one iteration so any fixed internal helper query is already cached.
+    {
+        DocumentQueryOptions warmPage;
+        warmPage.limit = 1;
+        warmPage.offset = 1;
+        warmPage.orderByIndexedDesc = true;
+        REQUIRE(repo.queryDocumentsForListProjection(warmPage).has_value());
+    }
+    const auto beforeDynamic = readStats();
+    for (std::size_t n = 2; n <= 12; ++n) {
+        DocumentQueryOptions idOpts;
+        idOpts.usePathLocations = false;
+        idOpts.documentIds.assign(docIds.begin(), docIds.begin() + static_cast<std::ptrdiff_t>(n));
+        auto res = repo.queryDocuments(idOpts);
+        REQUIRE(res.has_value());
+        CHECK(res.value().size() == n);
+
+        DocumentQueryOptions pageOpts;
+        pageOpts.limit = static_cast<int>(n);
+        pageOpts.offset = static_cast<int>(n);
+        pageOpts.orderByIndexedDesc = true;
+        auto pageRes = repo.queryDocumentsForListProjection(pageOpts);
+        REQUIRE(pageRes.has_value());
+    }
+    const auto afterDynamic = readStats();
+    CHECK(afterDynamic.currentSize == beforeDynamic.currentSize);
+
+    // 4. getAllMetadata and getMetadataForDocuments return exact metadata.
+    auto singleMeta = repo.getAllMetadata(docIds[0]);
+    REQUIRE(singleMeta.has_value());
+    REQUIRE(singleMeta.value().contains("k1"));
+    CHECK(singleMeta.value().at("k1").value == "v0");
+
+    auto batchMeta = repo.getMetadataForDocuments(docIds);
+    REQUIRE(batchMeta.has_value());
+    CHECK(batchMeta.value().size() == docIds.size());
+    CHECK(batchMeta.value().at(docIds[5]).at("k1").value == "v5");
+
+    pool.shutdown();
+    yams::test::remove_sqlite_artifacts(dbPath);
+}

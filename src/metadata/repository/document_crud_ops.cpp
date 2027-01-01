@@ -1616,13 +1616,10 @@ Result<std::optional<DocumentInfo>> MetadataRepository::getDocumentInternal(Data
 // Internal helper that uses an existing connection to avoid nested connection acquisition deadlock
 Result<std::unordered_map<std::string, MetadataValue>>
 MetadataRepository::getAllMetadataInternal(Database& db, int64_t documentId) {
-    using yams::metadata::sql::QuerySpec;
-    QuerySpec spec{};
-    spec.table = "metadata";
-    spec.columns = {"key", "value", "value_type"};
-    spec.conditions = {"document_id = ?"};
-
-    YAMS_TRY_UNWRAP(stmt, db.prepare(yams::metadata::sql::buildSelect(spec)));
+    YAMS_TRY_UNWRAP(
+        cachedStmt,
+        db.prepareCached("SELECT key, value, value_type FROM metadata WHERE document_id = ?"));
+    auto& stmt = *cachedStmt;
     YAMS_TRY(stmt.bind(1, documentId));
 
     std::unordered_map<std::string, MetadataValue> result;
@@ -1635,7 +1632,7 @@ MetadataRepository::getAllMetadataInternal(Database& db, int64_t documentId) {
         MetadataValue value;
         value.value = stmt.getString(1);
         value.type = MetadataValueTypeUtils::fromString(stmt.getString(2));
-        result[key] = value;
+        result.insert_or_assign(std::move(key), std::move(value));
     }
 
     return result;
