@@ -12,12 +12,16 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/steady_timer.hpp>
 
+#include <yams/core/thread_annotations.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/knowledge_graph_completion.h>
 
@@ -82,11 +86,21 @@ public:
 #endif
 
 private:
+    struct PollerState {
+        std::mutex mutex;
+        std::condition_variable doneCv;
+        std::weak_ptr<boost::asio::steady_timer> wakeTimer YAMS_GUARDED_BY(mutex);
+        bool active{false}; // Guarded by mutex (waited via unique_lock + doneCv)
+        std::atomic<bool> stop{false};
+        std::atomic<bool> wakePosted{false};
+    };
+
     bool process(Job& job);
-    boost::asio::awaitable<void> channelPoller();
+    boost::asio::awaitable<void> channelPoller(std::shared_ptr<PollerState> state);
+    void signalWake();
 
     ServiceManager* services_{};
-    std::atomic<bool> stop_{false};
+    std::shared_ptr<PollerState> pollerState_{std::make_shared<PollerState>()};
     std::atomic<std::uint64_t> accepted_{0}, processed_{0}, failed_{0};
 };
 

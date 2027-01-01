@@ -2243,6 +2243,11 @@ RepairService::recoverStuckDocumentsAsync(const RepairRequest& req, const Progre
                                       1, 500, 500, isCanceled, notifyQueueFull, maxQueueRetries);
         if (pushed) {
             TuningManager::notifyWakeup();
+            if (ctx_.getPostIngestQueue) {
+                if (auto piq = ctx_.getPostIngestQueue()) {
+                    piq->notifyExtractionReady();
+                }
+            }
             ++result.succeeded;
         } else if (isCanceled()) {
             result.failed += (stuckDocs.size() - i);

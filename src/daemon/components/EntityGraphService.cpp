@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <boost/asio.hpp>
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -36,23 +37,95 @@ void EntityGraphService::start() {
     if (!coordinator)
         return;
 
-    stop_.store(false);
-    coordinator->spawnDetached(coordinator->getExecutor(), channelPoller());
+    {
+        std::lock_guard<std::mutex> lock(pollerState_->mutex);
+        if (pollerState_->active) {
+            return;
+        }
+        pollerState_->stop.store(false, std::memory_order_release);
+        pollerState_->active = true;
+    }
+
+    auto state = pollerState_;
+    // Run on a dedicated strand so signalWake() timer cancellations serialize with
+    // expires_after()/async_wait() without data races or lost-wakeup windows.
+    coordinator->spawnDetached(coordinator->makeStrand(), channelPoller(std::move(state)));
     spdlog::debug("EntityGraphService: channel poller started");
 }
 
 void EntityGraphService::stop() {
     YAMS_ZONE_SCOPED_N("EntityGraph::stop");
-    stop_.store(true);
+    pollerState_->stop.store(true, std::memory_order_release);
+    signalWake();
+
+    // Wait for the poller coroutine to exit before ~EntityGraphService() destroys `this`.
+    // If WorkCoordinator is already stopped (e.g. ServiceManager::shutdown joins WorkCoordinator
+    // before GraphComponent::shutdown), no worker can resume channelPoller() and ActiveGuard only
+    // touches refcounted PollerState during ~io_context().
+    auto isCoordinatorRunning = [this]() {
+        auto* coordinator = services_ ? services_->getWorkCoordinator() : nullptr;
+        return coordinator && coordinator->isRunning();
+    };
+    if (!isCoordinatorRunning()) {
+        return;
+    }
+
+    std::unique_lock<std::mutex> lock(pollerState_->mutex);
+    while (pollerState_->active && isCoordinatorRunning()) {
+        if (pollerState_->doneCv.wait_for(lock, std::chrono::milliseconds(200),
+                                          [&]() { return !pollerState_->active; })) {
+            break;
+        }
+        lock.unlock();
+        signalWake();
+        lock.lock();
+    }
 }
 
-boost::asio::awaitable<void> EntityGraphService::channelPoller() {
+void EntityGraphService::signalWake() {
+    if (pollerState_->wakePosted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::shared_ptr<boost::asio::steady_timer> timer;
+    {
+        std::lock_guard<std::mutex> lock(pollerState_->mutex);
+        timer = pollerState_->wakeTimer.lock();
+    }
+    if (!timer) {
+        pollerState_->wakePosted.store(false, std::memory_order_release);
+        return;
+    }
+    auto state = pollerState_;
+    boost::asio::post(timer->get_executor(), [timer, state = std::move(state)]() {
+        state->wakePosted.store(false, std::memory_order_release);
+        boost::system::error_code ec;
+        timer->cancel(ec);
+    });
+}
+
+boost::asio::awaitable<void> EntityGraphService::channelPoller(std::shared_ptr<PollerState> state) {
+    struct ActiveGuard {
+        std::shared_ptr<PollerState> state;
+        ~ActiveGuard() {
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->active = false;
+            }
+            state->doneCv.notify_all();
+        }
+    } activeGuard{state};
+
     constexpr std::size_t kChannelCapacity = 4096;
     auto channel =
         InternalEventBus::instance().get_or_create_channel<InternalEventBus::EntityGraphJob>(
             "entity_graph_jobs", kChannelCapacity);
 
-    boost::asio::steady_timer timer(co_await boost::asio::this_coro::executor);
+    auto timer =
+        std::make_shared<boost::asio::steady_timer>(co_await boost::asio::this_coro::executor);
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->wakeTimer = timer;
+    }
 
     constexpr auto kMinIdleDelay = std::chrono::milliseconds(1);
     auto idleDelay = kMinIdleDelay;
@@ -67,12 +140,16 @@ boost::asio::awaitable<void> EntityGraphService::channelPoller() {
         return std::chrono::milliseconds(10);
     };
 
-    while (!stop_.load(std::memory_order_relaxed)) {
+    while (!state->stop.load(std::memory_order_acquire)) {
         bool didWork = false;
+        std::size_t batchCount = 0;
+        constexpr std::size_t kMaxSyncBatch = 16;
         InternalEventBus::EntityGraphJob busJob;
 
-        while (channel->try_pop(busJob)) {
+        while (!state->stop.load(std::memory_order_acquire) && batchCount < kMaxSyncBatch &&
+               channel->try_pop(busJob)) {
             didWork = true;
+            ++batchCount;
 
             Job job;
             job.documentHash = std::move(busJob.documentHash);
@@ -102,14 +179,27 @@ boost::asio::awaitable<void> EntityGraphService::channelPoller() {
 
         if (didWork) {
             idleDelay = kMinIdleDelay;
+            if (batchCount >= kMaxSyncBatch && !state->stop.load(std::memory_order_acquire)) {
+                co_await boost::asio::post(co_await boost::asio::this_coro::executor,
+                                           boost::asio::use_awaitable);
+            }
             continue;
         }
 
-        timer.expires_after(idleDelay);
-        co_await timer.async_wait(boost::asio::use_awaitable);
+        timer->expires_after(idleDelay);
+        auto [ec] = co_await timer->async_wait(boost::asio::as_tuple(boost::asio::use_awaitable));
+        if (state->stop.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (ec == boost::asio::error::operation_aborted) {
+            idleDelay = kMinIdleDelay;
+            continue;
+        }
         const auto maxIdle = maxIdleDelay();
         if (idleDelay < maxIdle) {
             idleDelay = std::min(idleDelay * 2, maxIdle);
+        } else if (idleDelay > maxIdle) {
+            idleDelay = maxIdle;
         }
     }
 
@@ -118,7 +208,7 @@ boost::asio::awaitable<void> EntityGraphService::channelPoller() {
 
 Result<void> EntityGraphService::submitExtraction(Job job) {
     YAMS_ZONE_SCOPED_N("EntityGraph::submitExtraction");
-    if (stop_.load(std::memory_order_relaxed)) {
+    if (pollerState_->stop.load(std::memory_order_acquire)) {
         return Error{ErrorCode::InvalidState, "service_stopped"};
     }
     if (!services_) {
@@ -147,6 +237,7 @@ Result<void> EntityGraphService::submitExtraction(Job job) {
     if (channel->try_push(std::move(busJob))) {
         bus.incEntityGraphQueued();
         TuningManager::notifyWakeup();
+        signalWake();
     } else {
         bus.incEntityGraphDropped();
         spdlog::debug("EntityGraphService: channel full, dropping job for {}", filePath);
