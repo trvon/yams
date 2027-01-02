@@ -186,7 +186,8 @@ using yams::Result;
 
 Result<void> ServiceManager::publishMemorySync(const std::string& key, const std::string& value) {
     YAMS_ZONE_SCOPED_N("memory_sync.publish_key");
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "memory sync service is not enabled"};
     }
     auto namespacedKey = memory_sync::userLogicalKey(key);
@@ -204,29 +205,31 @@ Result<void> ServiceManager::publishMemorySync(const std::string& key, const std
     for (const unsigned char byte : value) {
         bytes.push_back(static_cast<std::byte>(byte));
     }
-    return memorySync_->publish(namespacedKey.value(), bytes);
+    return sync->publish(namespacedKey.value(), bytes);
 }
 
 Result<void> ServiceManager::deleteMemorySync(const std::string& key) {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "memory sync service is not enabled"};
     }
     auto namespacedKey = memory_sync::userLogicalKey(key);
     if (!namespacedKey) {
         return namespacedKey.error();
     }
-    return memorySync_->erase(namespacedKey.value(), key);
+    return sync->erase(namespacedKey.value(), key);
 }
 
 Result<std::string> ServiceManager::readMemorySyncCached(const std::string& key) const {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "memory sync service is not enabled"};
     }
     auto namespacedKey = memory_sync::userLogicalKey(key);
     if (!namespacedKey) {
         return namespacedKey.error();
     }
-    auto value = memorySync_->readCached(namespacedKey.value());
+    auto value = sync->readCached(namespacedKey.value());
     if (!value) {
         return value.error();
     }
@@ -242,7 +245,8 @@ Result<std::string> ServiceManager::readMemorySyncCached(const std::string& key)
 }
 
 Result<std::string> ServiceManager::readMemorySyncCommitted(const std::string& key) const {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "memory sync service is not enabled"};
     }
     auto namespacedKey = memory_sync::userLogicalKey(key);
@@ -255,7 +259,7 @@ Result<std::string> ServiceManager::readMemorySyncCommitted(const std::string& k
     }
     // This is an explicit disk read, not a cache miss followed by reconciliation.
     // The loop validates the current committed winner/quarantine and exact blob digest.
-    auto value = memorySync_->readCommitted(namespacedKey.value());
+    auto value = sync->readCommitted(namespacedKey.value());
     if (!value) {
         return value.error();
     }
@@ -271,7 +275,8 @@ Result<std::string> ServiceManager::readMemorySyncCommitted(const std::string& k
 }
 
 Result<ServiceManager::MemorySyncStatus> ServiceManager::getMemorySyncStatus() const {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "memory sync service is not enabled"};
     }
     std::uint64_t peerCount = 0;
@@ -298,25 +303,26 @@ Result<ServiceManager::MemorySyncStatus> ServiceManager::getMemorySyncStatus() c
         return unixMs > 0 && nowMs > unixMs ? nowMs - unixMs : 0;
     };
     const auto lastFailureAgeMs = ageMs(inbound.lastFailureUnixMs);
-    auto syncFailure = memorySync_->lastSyncFailure();
+    auto syncFailure = sync->lastSyncFailure();
     const std::uint64_t syncFailureAgeMs =
         syncFailure.lastError.empty()
             ? 0
             : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                              std::chrono::steady_clock::now() - syncFailure.lastAt)
                                              .count());
+    const auto activeEpoch = activeMemorySyncEpoch_.load(std::memory_order_acquire);
     return MemorySyncStatus{
-        memorySync_->started(),
-        memorySync_->mergedRecordCount(),
-        memorySync_->quarantinedRecordCount(),
-        memorySync_->authFailureCount(),
-        memorySync_->successfulSyncCycles(),
-        memorySync_->failedSyncCycles(),
-        memorySync_->lastSuccessfulSyncAgeMs(),
+        sync->started(),
+        sync->mergedRecordCount(),
+        sync->quarantinedRecordCount(),
+        sync->authFailureCount(),
+        sync->successfulSyncCycles(),
+        sync->failedSyncCycles(),
+        sync->lastSuccessfulSyncAgeMs(),
         config_.memorySync.transport == "direct" ? "direct" : config_.memorySync.backend,
         config_.memorySync.nodeId,
         config_.memorySync.corpusId,
-        config_.memorySync.corpusEpoch,
+        activeEpoch != 0 ? activeEpoch : config_.memorySync.corpusEpoch,
         config_.memorySync.mode,
         config_.memorySync.transport == "direct"
             ? (config_.memorySync.allowFirstContact ? "mutual-tls-legacy-tofu"
@@ -329,7 +335,7 @@ Result<ServiceManager::MemorySyncStatus> ServiceManager::getMemorySyncStatus() c
         inbound.lastFailure,
         lastFailureAgeMs,
         memorySyncApplyHealth_.snapshot(std::chrono::steady_clock::now()),
-        memorySync_->replicationState().quarantinedWriters.size(),
+        sync->replicationState().quarantinedWriters.size(),
         outbound.sessions,
         outbound.failures,
         std::move(outbound.lastFailure),
@@ -340,7 +346,8 @@ Result<ServiceManager::MemorySyncStatus> ServiceManager::getMemorySyncStatus() c
 
 Result<void> ServiceManager::stageMemorySyncDocumentDelete(std::string_view contentHash,
                                                            bool retainContent) {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return {};
     }
     if (!memory_sync::isSha256Digest(contentHash)) {
@@ -386,7 +393,7 @@ Result<void> ServiceManager::stageMemorySyncDocumentDelete(std::string_view cont
         const std::array requests{
             memory_sync::EraseStageRequest{documentKey, std::string(contentHash),
                                            memory_sync::EraseReadinessProbe::MetadataAbsent}};
-        return memorySync_->stageErases(requests);
+        return sync->stageErases(requests);
     }
 
     // Content bytes are independently addressable by hash, so standard deletion requires two
@@ -395,12 +402,13 @@ Result<void> ServiceManager::stageMemorySyncDocumentDelete(std::string_view cont
         memory_sync::EraseStageRequest{blobKey, std::string(contentHash),
                                        memory_sync::EraseReadinessProbe::ContentAbsent},
         memory_sync::EraseStageRequest{documentKey, std::string(contentHash), probe}};
-    return memorySync_->stageErases(requests);
+    return sync->stageErases(requests);
 }
 
 Result<void> ServiceManager::publishMemorySyncDocumentDelete(std::string_view contentHash,
                                                              bool retainContent) {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return {};
     }
     std::lock_guard<std::mutex> deleteLock(memorySyncDeleteOutboxMutex_);
@@ -411,7 +419,7 @@ Result<void> ServiceManager::publishMemorySyncDocumentDelete(std::string_view co
     const std::string blobKey =
         std::string(memory_sync::memoryStoreName(memory_sync::MemoryStore::ContentBlob)) + "/" +
         std::string(contentHash);
-    auto intents = memorySync_->pendingErases();
+    auto intents = sync->pendingErases();
     if (!intents) {
         return intents.error();
     }
@@ -428,12 +436,12 @@ Result<void> ServiceManager::publishMemorySyncDocumentDelete(std::string_view co
         }
         found = true;
         const auto probe = intent->readinessProbe;
-        if (auto published = memorySync_->publishStagedErase(
+        if (auto published = sync->publishStagedErase(
                 key, [this, contentHash = std::string(contentHash),
                       probe] { return memorySyncDeleteLocallyAbsent(contentHash, probe); });
             !published) {
             if (published.error().code == ErrorCode::NotFound) {
-                auto refreshed = memorySync_->pendingErases();
+                auto refreshed = sync->pendingErases();
                 if (!refreshed) {
                     return refreshed.error();
                 }
@@ -441,7 +449,7 @@ Result<void> ServiceManager::publishMemorySyncDocumentDelete(std::string_view co
                     std::ranges::any_of(refreshed.value(), [&](const auto& candidate) {
                         return candidate.logicalKey == key;
                     });
-                if (!stillPending && memorySync_->hasCommittedTombstone(key)) {
+                if (!stillPending && sync->hasCommittedTombstone(key)) {
                     continue;
                 }
             }
@@ -449,8 +457,8 @@ Result<void> ServiceManager::publishMemorySyncDocumentDelete(std::string_view co
         }
     }
     if (!found) {
-        if (memorySync_->hasCommittedTombstone(documentKey) &&
-            (retainContent || memorySync_->hasCommittedTombstone(blobKey))) {
+        if (sync->hasCommittedTombstone(documentKey) &&
+            (retainContent || sync->hasCommittedTombstone(blobKey))) {
             return {};
         }
         return Error{ErrorCode::NotFound, "replicated deletion was not durably staged"};
@@ -501,7 +509,8 @@ std::optional<std::string> ServiceManager::takeMemorySyncCommittedVectorDocument
 
 Result<memory_sync::ApplyStagePass> ServiceManager::applyMemorySyncContentBlobs() {
     YAMS_ZONE_SCOPED_N("memory_sync.apply_blobs");
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "memory sync service is not enabled"};
     }
     auto contentStore = getContentStore();
@@ -511,7 +520,7 @@ Result<memory_sync::ApplyStagePass> ServiceManager::applyMemorySyncContentBlobs(
 
     // The adapter attempts every blob, so a corrupt blob neither starves the blobs after it nor
     // hides the blobs this scan deferred: both outcomes are recorded.
-    memory_sync::ContentBlobSyncAdapter adapter{*contentStore, *memorySync_};
+    memory_sync::ContentBlobSyncAdapter adapter{*contentStore, *sync};
     auto pass = adapter.applyCommitted();
     if (!pass) {
         return pass.error();
@@ -589,9 +598,13 @@ ServiceManager::memorySyncDeleteLocallyAbsent(std::string_view contentHash,
 bool ServiceManager::drainMemorySyncDocumentDeleteOutbox() noexcept {
     YAMS_ZONE_SCOPED_N("memory_sync.drain_deletes");
     try {
+        const auto sync = memorySyncSnapshot();
+        if (!sync) {
+            return false;
+        }
         notifyMemorySyncDeleteOutboxStage("delete_drain_waiting");
         std::lock_guard<std::mutex> deleteLock(memorySyncDeleteOutboxMutex_);
-        auto intents = memorySync_->pendingErases();
+        auto intents = sync->pendingErases();
         if (!intents) {
             spdlog::warn("[ServiceManager] memory_sync delete outbox scan failed: {}",
                          intents.error().message);
@@ -633,8 +646,7 @@ bool ServiceManager::drainMemorySyncDocumentDeleteOutbox() noexcept {
             if (!absent.value()) {
                 if (intent.ready) {
                     eligible = true;
-                    if (auto cancelled = memorySync_->cancelStagedErase(intent.logicalKey);
-                        !cancelled) {
+                    if (auto cancelled = sync->cancelStagedErase(intent.logicalKey); !cancelled) {
                         spdlog::warn("[ServiceManager] stale delete outbox cancellation failed: {}",
                                      cancelled.error().message);
                     }
@@ -642,7 +654,7 @@ bool ServiceManager::drainMemorySyncDocumentDeleteOutbox() noexcept {
                 continue;
             }
             eligible = true;
-            if (auto published = memorySync_->publishStagedErase(
+            if (auto published = sync->publishStagedErase(
                     intent.logicalKey,
                     [this, contentHash = intent.tombstonePayload, probe = intent.readinessProbe] {
                         return memorySyncDeleteLocallyAbsent(contentHash, probe);
@@ -668,7 +680,8 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
     YAMS_ZONE_SCOPED_N("memory_sync.cycle");
     memorySyncApplyAttempts_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> applyLock(memorySyncApplyMutex_);
-    if (!memorySync_ || memorySync_->stopRequested()) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync || sync->stopRequested()) {
         return;
     }
     // A pre-delete intent can survive a crash between local deletion and tombstone publication.
@@ -682,14 +695,14 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
     try {
         // Log quarantine reasons after each cycle (the sync lock is free here, so this never
         // blocks the IPC status path).
-        for (const auto& [key, reason] : memorySync_->quarantinedReasons()) {
+        for (const auto& [key, reason] : sync->quarantinedReasons()) {
             spdlog::debug("[memory_sync] quarantined {}: {}", key, reason);
         }
     } catch (...) {
         spdlog::debug("[memory_sync] quarantine reason logging skipped");
     }
-    const auto publishBackfillIfDue = [this] {
-        if (memorySync_->stopRequested()) {
+    const auto publishBackfillIfDue = [this, sync] {
+        if (sync->stopRequested()) {
             return;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -713,14 +726,14 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
     bool inputsUnchanged = false;
     try {
         YAMS_ZONE_SCOPED_N("memory_sync.apply_inputs");
-        if (auto inputs = memorySync_->adapterInputs(); inputs) {
+        if (auto inputs = sync->adapterInputs(); inputs) {
             applyInputs = std::move(inputs.value());
         }
         // Only a peer's change needs an inbound pass: this node's own publishes (the outbound
         // backfill, local ingest) came from local state and apply back as no-ops.
         inputsUnchanged = applyInputs && lastSettledMemorySyncApplyInputs_ &&
                           applyInputs->sameForeignInputsAs(lastSettledMemorySyncApplyInputs_->value,
-                                                           memorySync_->localNodeId());
+                                                           sync->localNodeId());
         // Deferred topology edges wait on their endpoint nodes, which can also appear locally.
         if (inputsUnchanged && lastSettledTopologyDeferredKgGeneration_) {
             inputsUnchanged = kgGeneration() == lastSettledTopologyDeferredKgGeneration_;
@@ -771,10 +784,10 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
     // do failures.
     bool cycleSettled = true;
     bool topologyDeferred = false;
-    const auto runStage = [this, &stageFailed, &cycleSettled,
+    const auto runStage = [this, sync, &stageFailed, &cycleSettled,
                            &topologyDeferred](memory_sync::ApplyStage stage,
                                               std::string_view completedStage, auto&& applyStage) {
-        if (memorySync_->stopRequested()) {
+        if (sync->stopRequested()) {
             return false;
         }
         const auto name = memory_sync::applyStageName(stage);
@@ -847,7 +860,7 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
     const auto applyContent = [this]() -> Result<StagePass> {
         return applyMemorySyncContentBlobs();
     };
-    const auto applyMetadata = [this]() -> Result<StagePass> {
+    const auto applyMetadata = [this, sync]() -> Result<StagePass> {
         YAMS_ZONE_SCOPED_N("memory_sync.apply_metadata");
         auto repository = getMetadataRepo();
         if (!repository) {
@@ -857,7 +870,7 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
         if (!contentStore) {
             return Error{ErrorCode::InvalidState, "metadata apply requires the content store"};
         }
-        metadata::MetadataSyncAdapter adapter{*repository, *memorySync_,
+        metadata::MetadataSyncAdapter adapter{*repository, *sync,
                                               [contentStore](std::string_view hash) {
                                                   return contentStore->exists(std::string(hash));
                                               },
@@ -871,7 +884,7 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
         }
         return StagePass{.deferredKeys = adapter.deferredKeys(), .failure = {}};
     };
-    const auto applyVectors = [this]() -> Result<StagePass> {
+    const auto applyVectors = [this, sync]() -> Result<StagePass> {
         YAMS_ZONE_SCOPED_N("memory_sync.apply_vectors");
         auto vectorDatabase = getVectorDatabase();
         if (!vectorDatabase) {
@@ -887,7 +900,7 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
                 return coordinator->requestRebuildBlocking(RebuildReason::EmbeddingBatch);
             };
         }
-        vector::VectorSyncAdapter adapter{*vectorDatabase, *memorySync_, std::move(rebuild),
+        vector::VectorSyncAdapter adapter{*vectorDatabase, *sync, std::move(rebuild),
                                           &memorySyncVectorRebuildDirty_,
                                           [contentStore](std::string_view hash) {
                                               return contentStore->exists(std::string(hash));
@@ -902,13 +915,13 @@ void ServiceManager::applyMemorySyncWinners() noexcept {
         }
         return pass;
     };
-    const auto applyTopology = [this]() -> Result<StagePass> {
+    const auto applyTopology = [this, sync]() -> Result<StagePass> {
         YAMS_ZONE_SCOPED_N("memory_sync.apply_topology");
         auto kgStore = getKgStore();
         if (!kgStore) {
             return StagePass{};
         }
-        metadata::TopologySyncAdapter adapter{*kgStore, *memorySync_};
+        metadata::TopologySyncAdapter adapter{*kgStore, *sync};
         auto applied = adapter.apply();
         if (!applied) {
             return applied.error();
@@ -957,7 +970,8 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
     YAMS_ZONE_SCOPED_N("memory_sync.backfill");
     memorySyncBackfillAttempts_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> backfillLock(memorySyncBackfillMutex_);
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return;
     }
 
@@ -969,7 +983,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
     std::size_t remainingItems = state.itemBudgetPerCycle;
     const auto deadline = std::chrono::steady_clock::now() + state.timeBudgetPerCycle;
     const auto shouldStop = [&] {
-        return !memorySync_ || memorySync_->stopRequested() || remainingItems == 0 ||
+        return sync->stopRequested() || remainingItems == 0 ||
                std::chrono::steady_clock::now() >= deadline;
     };
 
@@ -1011,7 +1025,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
         const std::string docKey =
             std::string(memory_sync::memoryStoreName(memory_sync::MemoryStore::Document)) + "/" +
             docHash;
-        auto winners = memorySync_->committedWinnersAfter(docKey, "", 1);
+        auto winners = sync->committedWinnersAfter(docKey, "", 1);
         return !winners.empty() && winners.front().first == docKey &&
                !winners.front().second.isTombstone();
     };
@@ -1146,12 +1160,12 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             tags.emplace_back(key, value);
         }
 
-        memory_sync::ContentBlobSyncAdapter contentAdapter{*contentStore, *memorySync_};
+        memory_sync::ContentBlobSyncAdapter contentAdapter{*contentStore, *sync};
         if (!document.sha256Hash.empty()) {
             // Content larger than the resident publish limit can never replicate under the
             // current limits. Skip it before reading: retrying would re-read and re-hash the same
             // file every cycle while documentIdCursor stays pinned and no later document syncs.
-            const auto publishLimit = memorySync_->maxPublishValueBytes();
+            const auto publishLimit = sync->maxPublishValueBytes();
             if (document.fileSize > 0 &&
                 static_cast<std::uint64_t>(document.fileSize) > publishLimit) {
                 spdlog::warn("[ServiceManager] memory_sync backfill skipping document {} "
@@ -1181,7 +1195,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             }
             blobsPublished += published.value() ? 1U : 0U;
         }
-        metadata::MetadataSyncAdapter metadataAdapter{*repository, *memorySync_};
+        metadata::MetadataSyncAdapter metadataAdapter{*repository, *sync};
         auto published = metadataAdapter.publish(document, tags);
         if (!published) {
             // A document record larger than the resident limit can never publish under the
@@ -1192,7 +1206,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             const bool exceedsResidentLimit =
                 published.error().code == ErrorCode::InvalidArgument &&
                 metadata::MetadataSyncAdapter::serializedRecordBytes(document, tags) >
-                    memorySync_->maxPublishValueBytes();
+                    sync->maxPublishValueBytes();
             if (exceedsResidentLimit) {
                 spdlog::warn("[ServiceManager] memory_sync backfill skipping document {} "
                              "(record exceeds the resident publish limit): {}",
@@ -1241,13 +1255,12 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             skipVector(publishable.error());
             return;
         }
-        vector::VectorSyncAdapter adapter{*vectorDatabase, *memorySync_};
+        vector::VectorSyncAdapter adapter{*vectorDatabase, *sync};
         auto published = adapter.publish(record);
         if (!published) {
             const bool exceedsResidentLimit =
                 published.error().code == ErrorCode::InvalidArgument &&
-                !vector::VectorSyncAdapter::checkPublishable(record,
-                                                             memorySync_->maxPublishValueBytes());
+                !vector::VectorSyncAdapter::checkPublishable(record, sync->maxPublishValueBytes());
             if (isUnrecoverableBlobFailure(published.error().code) || exceedsResidentLimit) {
                 // Keep the local row, but let this pass reach the following vectors. A changed
                 // value advances the store generation; new limits create a fresh service/sweep.
@@ -1383,7 +1396,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
             return false;
         }
         using Phase = MemorySyncBackfillState::TopologyPhase;
-        metadata::TopologySyncAdapter adapter{*kgStore, *memorySync_};
+        metadata::TopologySyncAdapter adapter{*kgStore, *sync};
         // A record that can never publish (text that is not UTF-8, a record over the typed
         // resident limit, an invalid key; the adapter reports these as InvalidData) is skipped
         // so the pass reaches the records behind it, as documents and vectors are. Other
@@ -1467,7 +1480,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                     return true;
                 }
                 case Phase::Retractions: {
-                    auto winners = memorySync_->committedWinnersAfter(
+                    auto winners = sync->committedWinnersAfter(
                         "topology-", state.topologyRetractionKeyCursor, 1);
                     if (winners.empty()) {
                         // Pass complete. The next one starts from the beginning once the graph
@@ -1482,7 +1495,7 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
                         return false;
                     }
                     const auto& [key, winner] = winners.front();
-                    if (winner.isTombstone() || winner.origin != memorySync_->localNodeId()) {
+                    if (winner.isTombstone() || winner.origin != sync->localNodeId()) {
                         state.topologyRetractionKeyCursor = key;
                         continue;
                     }
@@ -1642,14 +1655,15 @@ void ServiceManager::publishMemorySyncBackfill() noexcept try {
 }
 
 Result<void> ServiceManager::configureMemorySyncApply() {
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return {};
     }
-    memorySync_->setAfterSyncCallback([this] { applyMemorySyncWinners(); });
+    sync->setAfterSyncCallback([this] { applyMemorySyncWinners(); });
     // Recover or revalidate durable local delete intents before the worker and direct-P2P
     // listener can expose a checkpoint whose exact tombstone index is still incomplete.
     (void)drainMemorySyncDocumentDeleteOutbox();
-    if (auto started = memorySync_->start(); !started) {
+    if (auto started = sync->start(); !started) {
         return Error{started.error().code,
                      "memory_sync service failed to start: " + started.error().message};
     }
@@ -1744,16 +1758,21 @@ Result<void> ServiceManager::initializeMemorySync(const std::filesystem::path& d
                          "memory_sync service creation failed: " + svc.error().message};
         }
 
-        memorySync_ = std::move(svc.value());
+        std::shared_ptr<yams::memory_sync::MemorySyncService> newSync = std::move(svc.value());
         if (policy.transport == "direct") {
             if (auto restored =
-                    p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *memorySync_);
+                    p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *newSync);
                 !restored) {
                 spdlog::warn("[ServiceManager] could not restore P2P peer keys; peers' records "
                              "stay quarantined until they reconnect: {}",
                              restored.error().message);
             }
         }
+        {
+            std::lock_guard<std::mutex> lock(memorySyncPtrMutex_);
+            memorySync_ = std::move(newSync);
+        }
+        activeMemorySyncEpoch_.store(cfg.corpusEpoch, std::memory_order_release);
         const std::string_view trust =
             policy.transport == "direct"
                 ? (policy.allowFirstContact ? "mutual-tls-legacy-tofu"
@@ -1774,9 +1793,13 @@ Result<void> ServiceManager::initializeMemorySync(const std::filesystem::path& d
 }
 
 void ServiceManager::stopMemorySyncForShutdown() {
-    if (memorySync_) {
-        memorySync_->stop();
-        memorySync_.reset();
+    std::shared_ptr<yams::memory_sync::MemorySyncService> sync;
+    {
+        std::lock_guard<std::mutex> lock(memorySyncPtrMutex_);
+        sync = std::move(memorySync_);
+    }
+    if (sync) {
+        sync->stop();
         spdlog::info("[ServiceManager] Phase 1.9: memory_sync stopped before worker teardown");
     }
 }

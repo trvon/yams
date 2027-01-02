@@ -64,6 +64,10 @@ public:
                       "Rebuild knowledge graph nodes/edges and clean orphaned KG entries");
         cmd->add_flag("--topology", repairTopology_,
                       "Rebuild topology cluster artifacts from semantic graph and embeddings");
+        cmd->add_flag(
+            "--p2p", repairP2p_,
+            "Check or repair direct P2P watermark/epoch divergence (archives op-store and "
+            "advances corpus_epoch; pair peers again afterwards)");
         cmd->add_flag("--dedupe", repairDedupe_,
                       "Remove semantic duplicates using persisted doctor suggestions");
         cmd->add_option("--include-mime", includeMime_,
@@ -114,7 +118,7 @@ public:
         if (!repairOrphans && !repairMime_ && !repairChunks_ && !repairEmbeddings_ &&
             !repairFts5_ && !optimizeDb_ && !repairDownloads_ && !repairPathTree_ &&
             !repairBlockRefs_ && !repairStuckDocs_ && !repairGraph_ && !repairTopology_ &&
-            !repairDedupe_ && !repairAll_) {
+            !repairP2p_ && !repairDedupe_ && !repairAll_) {
             repairOrphans = true;
         }
 
@@ -135,6 +139,7 @@ public:
         req.repairStuckDocs = repairStuckDocs_ || effectiveAll;
         req.repairGraph = repairGraph_ || effectiveAll;
         req.repairTopology = repairTopology_;
+        req.repairP2p = repairP2p_;
         req.repairDedupe = repairDedupe_ || effectiveAll;
         req.optimizeDb = optimizeDb_ || effectiveAll;
         req.repairAll = false;
@@ -465,6 +470,7 @@ private:
     bool repairStuckDocs_ = false;
     bool repairGraph_ = false;
     bool repairTopology_ = false;
+    bool repairP2p_ = false;
     bool repairDedupe_ = false;
     bool foreground_ = false;
     std::vector<std::string> includeMime_;

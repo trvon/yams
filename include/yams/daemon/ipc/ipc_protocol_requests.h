@@ -689,6 +689,7 @@ struct RepairRequest {
     bool repairStuckDocs{false};
     bool repairGraph{false};
     bool repairTopology{false};
+    bool repairP2p{false};
     bool repairDedupe{false};
     bool optimizeDb{false};
     bool repairAll{false};

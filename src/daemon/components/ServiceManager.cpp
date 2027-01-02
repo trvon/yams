@@ -1683,14 +1683,18 @@ void ServiceManager::shutdown() {
     stopSessionWatcherForShutdown();
     stopGrepTrigramIndexerForShutdown();
 
-    // Direct P2P sessions use memory_sync and the peer registry database. Stop and join the
-    // listener/reconnect worker before either dependency starts teardown.
-    stopDirectP2pRecovery();
-    spdlog::info("[ServiceManager] Phase 1.8: direct P2P stopped");
+    // Direct P2P sessions use memory_sync and the peer registry database. Serialize teardown
+    // with repairDirectP2pWatermark() under p2pLifecycleMutex_ so repair can never respawn
+    // P2P or memory_sync after shutdown begins.
+    {
+        std::lock_guard<std::mutex> p2pLifecycleLock(p2pLifecycleMutex_);
+        stopDirectP2pRecovery();
+        spdlog::info("[ServiceManager] Phase 1.8: direct P2P stopped");
 
-    // memory_sync callbacks use WorkCoordinator-owned vector rebuilds and database-backed
-    // destinations. Stop and join the sync worker before either dependency starts teardown.
-    stopMemorySyncForShutdown();
+        // memory_sync callbacks use WorkCoordinator-owned vector rebuilds and database-backed
+        // destinations. Stop and join the sync worker before either dependency starts teardown.
+        stopMemorySyncForShutdown();
+    }
 
     quiesceServicesBeforeWorkerShutdown(checkpointManagerHold);
     stopWorkCoordinatorForShutdown(checkpointManagerHold);
