@@ -7,9 +7,19 @@
 
 #include <nlohmann/json.hpp>
 #include <yams/downloader/downloader.hpp>
+#include <yams/downloader/url_validation.hpp>
+
+#if !defined(_WIN32)
+#include <poll.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -22,6 +32,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -101,6 +112,7 @@ public:
     bool checkCancelBeforeSink{false};
     bool cancelObserved{false};
     bool lastProbeFollowRedirects{true};
+    bool lastFetchFollowRedirects{true};
     int probeCallCount{0};
     int fetchCallCount{0};
 
@@ -127,9 +139,10 @@ public:
                               std::uint64_t size, const TlsConfig&,
                               const std::optional<std::string>&, std::chrono::milliseconds,
                               const std::function<Expected<void>(std::span<const std::byte>)>& sink,
-                              const ShouldCancel& shouldCancel,
-                              const ProgressCallback& onProgress) override {
+                              const ShouldCancel& shouldCancel, const ProgressCallback& onProgress,
+                              bool followRedirects = true) override {
         fetchCallCount++;
+        lastFetchFollowRedirects = followRedirects;
         requestedOffsets.push_back(offset);
         requestedSizes.push_back(size);
         if (onProgress) {
@@ -447,6 +460,7 @@ TEST_CASE("DownloadManager: probe forwards follow_redirects policy", "[downloade
     auto result = dm->download(req);
     REQUIRE(result.ok());
     CHECK_FALSE(httpPtr->lastProbeFollowRedirects);
+    CHECK_FALSE(httpPtr->lastFetchFollowRedirects);
 
     std::error_code ec;
     fs::remove_all(tempDir, ec);
@@ -700,33 +714,259 @@ TEST_CASE("DownloadManager: reports every progress stage in order",
     fs::remove_all(tempDir, ec);
 }
 
+#if !defined(_WIN32)
+namespace {
+
+// Minimal single-response loopback HTTP server for exercising CurlHttpAdapter without external I/O.
+class LoopbackHttpOneShot {
+public:
+    explicit LoopbackHttpOneShot(std::string rawResponse) : response_(std::move(rawResponse)) {
+        listenFd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listenFd_ < 0) {
+            return;
+        }
+        int opt = 1;
+        ::setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(listenFd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listenFd_, 4) != 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+            return;
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(listenFd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
+            port_ = ntohs(addr.sin_port);
+        }
+        serverThread_ = std::thread([this]() { serveOnce(); });
+    }
+
+    ~LoopbackHttpOneShot() {
+        stop_.store(true, std::memory_order_release);
+        if (serverThread_.joinable()) {
+            serverThread_.join();
+        }
+        if (listenFd_ >= 0) {
+            ::close(listenFd_);
+            listenFd_ = -1;
+        }
+    }
+
+    [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
+
+private:
+    void serveOnce() {
+        if (listenFd_ < 0) {
+            return;
+        }
+        int clientFd = -1;
+        while (!stop_.load(std::memory_order_acquire)) {
+            pollfd pfd{};
+            pfd.fd = listenFd_;
+            pfd.events = POLLIN;
+            const int rc = ::poll(&pfd, 1, 10);
+            if (rc > 0 && (pfd.revents & POLLIN) != 0) {
+                clientFd = ::accept(listenFd_, nullptr, nullptr);
+                break;
+            }
+            if (rc < 0) {
+                break;
+            }
+        }
+        if (clientFd < 0) {
+            return;
+        }
+#if defined(SO_NOSIGPIPE)
+        int noSigPipe = 1;
+        ::setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+#endif
+        std::array<char, 2048> reqBuf{};
+        (void)::recv(clientFd, reqBuf.data(), reqBuf.size(), 0);
+        std::size_t sent = 0;
+#if defined(MSG_NOSIGNAL)
+        constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSendFlags = 0;
+#endif
+        while (sent < response_.size()) {
+            const auto remaining = response_.size() - sent;
+            const auto n = ::send(clientFd, response_.data() + sent, remaining, kSendFlags);
+            if (n <= 0) {
+                break;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        ::shutdown(clientFd, SHUT_WR);
+        ::close(clientFd);
+    }
+
+    std::string response_;
+    std::atomic<bool> stop_{false};
+    int listenFd_{-1};
+    std::uint16_t port_{0};
+    std::thread serverThread_;
+};
+
+} // namespace
+
 TEST_CASE("CurlHttpAdapter: a user cancel is reported as OperationCancelled",
           "[downloader][cancel][curl][catch2]") {
-    // The fake adapter above returns OperationCancelled on its own, so the manager-level
-    // cancellation test never exercised the real adapter, which reported a user cancel as
-    // PolicyViolation. DownloadService only recognizes OperationCancelled, so a cancel reached
-    // callers as a network error. A file:// transfer drives the real curl write callback
-    // without a network.
-    auto tempDir = make_temp_dir("yams-dl-curl-cancel-");
-    const auto payloadPath = tempDir / "payload.bin";
-    {
-        std::ofstream out(payloadPath, std::ios::binary);
-        const std::string chunk(64 * 1024, 'x');
-        out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-    }
+    const std::string body(64 * 1024, 'x');
+    const std::string response =
+        "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
+        "\r\nConnection: close\r\n\r\n" + body;
+    LoopbackHttpOneShot server(response);
+    REQUIRE(server.port() != 0);
 
     auto http = makeCurlHttpAdapter();
     REQUIRE(http);
-    const std::string url = "file://" + payloadPath.string();
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/payload.bin";
     auto result = http->fetchRange(
         url, {}, 0, 0, TlsConfig{}, std::nullopt, std::chrono::milliseconds{5000},
-        [](std::span<const std::byte>) -> Expected<void> { return {}; }, [] { return true; }, {});
+        [](std::span<const std::byte>) -> Expected<void> { return {}; }, [] { return true; }, {},
+        /*followRedirects=*/false);
 
     REQUIRE_FALSE(result.ok());
     CHECK((result.error().code == ErrorCode::OperationCancelled));
+}
 
-    std::error_code ec;
-    fs::remove_all(tempDir, ec);
+TEST_CASE("CurlHttpAdapter: fetchRange blocks 302 redirect when followRedirects=false",
+          "[downloader][redirect][curl][security][catch2]") {
+    const std::string response =
+        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    LoopbackHttpOneShot server(response);
+    REQUIRE(server.port() != 0);
+
+    auto http = makeCurlHttpAdapter();
+    REQUIRE(http);
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) + "/redirect";
+    auto result = http->fetchRange(
+        url, {}, 0, 0, TlsConfig{}, std::nullopt, std::chrono::milliseconds{5000},
+        [](std::span<const std::byte>) -> Expected<void> { return {}; }, {}, {},
+        /*followRedirects=*/false);
+
+    REQUIRE_FALSE(result.ok());
+    CHECK((result.error().code == ErrorCode::PolicyViolation));
+}
+#endif
+
+TEST_CASE("Downloader security: URL, protocol, header, filename, and log redaction containment",
+          "[downloader][security][catch2]") {
+    SECTION("F2: non-http/https schemes are rejected by validator, manager, and CurlHttpAdapter") {
+        CHECK_FALSE(parseAndValidateDownloadUrl("file:///etc/passwd").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("gopher://127.0.0.1:6379/_INFO").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("ftp://example.com/file.bin").has_value());
+
+        auto http = makeCurlHttpAdapter();
+        REQUIRE(http);
+        auto fetchRes = http->fetchRange(
+            "file:///etc/passwd", {}, 0, 0, TlsConfig{}, std::nullopt,
+            std::chrono::milliseconds{1000},
+            [](std::span<const std::byte>) -> Expected<void> { return {}; }, {}, {}, false);
+        REQUIRE_FALSE(fetchRes.ok());
+        CHECK((fetchRes.error().code == ErrorCode::PolicyViolation));
+
+        auto tempDir = make_temp_dir("yams-dl-sec-f2-");
+        StorageConfig storage{tempDir / "objects", tempDir / "staging"};
+        auto mockHttp = std::make_unique<TestHttpAdapter>();
+        auto* mockPtr = mockHttp.get();
+        auto dm = makeDownloadManagerWithDependencies(
+            storage, DownloaderConfig{}, std::move(mockHttp), nullptr, nullptr, nullptr, nullptr);
+        DownloadRequest req;
+        req.url = "file:///etc/passwd";
+        auto dmRes = dm->download(req);
+        REQUIRE_FALSE(dmRes.ok());
+        CHECK((dmRes.error().code == ErrorCode::PolicyViolation));
+        CHECK((mockPtr->probeCallCount == 0));
+        CHECK((mockPtr->fetchCallCount == 0));
+        std::error_code ec;
+        fs::remove_all(tempDir, ec);
+    }
+
+    SECTION("F3: backslash authority SSRF and userinfo confusion are rejected") {
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://evil.com\\@allowed.com/x").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://evil.com\\foo/bar").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://user:pass@example.com/file").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://[::1%25eth0]/file").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://[::::]/file").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://.example.com/file").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://example.com:0/file").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://example.com:99999/file").has_value());
+        CHECK_FALSE(parseAndValidateDownloadUrl("https://example.com/a\r\nb").has_value());
+
+        auto okIpv6 = parseAndValidateDownloadUrl("HTTPS://[::1]:8443/path?x=1");
+        REQUIRE(okIpv6.has_value());
+        CHECK(okIpv6.value().scheme == "https");
+        CHECK(okIpv6.value().host == "::1");
+        CHECK((okIpv6.value().port == 8443));
+        CHECK(okIpv6.value().path == "/path?x=1");
+    }
+
+    SECTION("F4: CRLF header injection is rejected before libcurl") {
+        CHECK(validateHttpHeader("X-Custom-Token", "abc123\tdef").has_value());
+        CHECK_FALSE(validateHttpHeader("X-Bad\r\nInjected", "val").has_value());
+        CHECK_FALSE(validateHttpHeader("X-Bad:Name", "val").has_value());
+        CHECK_FALSE(validateHttpHeader("X-Test", "ok\r\nX-Evil: 1").has_value());
+        CHECK_FALSE(validateHttpHeader("X-Test", std::string_view("a\0b", 3)).has_value());
+
+        auto http = makeCurlHttpAdapter();
+        REQUIRE(http);
+        std::vector<Header> badHeaders{{"X-Test", "v\r\nX-Injected: yes"}};
+        auto res = http->fetchRange(
+            "https://example.com/file.bin", badHeaders, 0, 0, TlsConfig{}, std::nullopt,
+            std::chrono::milliseconds{1000},
+            [](std::span<const std::byte>) -> Expected<void> { return {}; }, {}, {}, false);
+        REQUIRE_FALSE(res.ok());
+        CHECK((res.error().code == ErrorCode::InvalidArgument));
+    }
+
+    SECTION("F4: Content-Disposition path traversal and control chars are sanitized") {
+        CHECK(sanitizeSuggestedFilename("../../etc/passwd") == "passwd");
+        CHECK(sanitizeSuggestedFilename("..\\..\\evil.exe") == "evil.exe");
+        CHECK(sanitizeSuggestedFilename("C:foo") == "foo");
+        CHECK(sanitizeSuggestedFilename("C:..").empty());
+        CHECK(sanitizeSuggestedFilename("file. ") == "file");
+        CHECK(sanitizeSuggestedFilename("...").empty());
+        CHECK(sanitizeSuggestedFilename("..").empty());
+        CHECK(sanitizeSuggestedFilename(".").empty());
+        CHECK(sanitizeSuggestedFilename(".\x01.").empty());
+        CHECK(sanitizeSuggestedFilename("foo\r\nbar.txt") == "foobar.txt");
+
+        auto cd1 = parseContentDispositionFilename("attachment; filename=\"../../etc/shadow\"");
+        REQUIRE(cd1.has_value());
+        CHECK(*cd1 == "shadow");
+
+        auto cd2 = parseContentDispositionFilename("attachment; filename=\"..\"");
+        CHECK_FALSE(cd2.has_value());
+
+        auto cdEmptyExt = parseContentDispositionFilename("attachment; filename*=UTF-8''");
+        CHECK_FALSE(cdEmptyExt.has_value());
+
+        auto cdEncodedTraversal =
+            parseContentDispositionFilename("attachment; filename*=UTF-8''..%2F..%2Fetc%2Fpasswd");
+        REQUIRE(cdEncodedTraversal.has_value());
+        CHECK(*cdEncodedTraversal == "passwd");
+
+        auto cd3 = parseContentDispositionFilename(
+            "attachment; filename=\"fallback.txt\"; filename*=UTF-8''dir/sub/preferred.bin");
+        REQUIRE(cd3.has_value());
+        CHECK(*cd3 == "preferred.bin");
+    }
+
+    SECTION("F4: redactUrlForLog strips userinfo, query, fragment, and control chars") {
+        CHECK(redactUrlForLog("https://alice:s3cr3t@example.com/a/b?token=xyz#frag") ==
+              "https://example.com/a/b");
+        CHECK(redactUrlForLog("https://example.com/path?sig=secret") == "https://example.com/path");
+        CHECK(redactUrlForLog("https://example.com/a\r\nb") == "https://example.com/a__b");
+        CHECK(redactUrlForLog("user:secret@host/path") == "host/path");
+        CHECK(redactUrlForLog("https://evil.com\\@user:secret@allowed.com") ==
+              "https://allowed.com");
+    }
 }
 
 // =============================================================================

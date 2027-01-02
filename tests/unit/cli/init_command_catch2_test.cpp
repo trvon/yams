@@ -5,6 +5,13 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/read_until.hpp>
+#include <boost/asio/streambuf.hpp>
+#include <boost/asio/write.hpp>
+
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -13,6 +20,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <yams/cli/doctor/checks/dim_consistency.h>
@@ -919,11 +928,84 @@ TEST_CASE("Static selection creates a minimal explicit config and preserves oper
 
 // ---- Download failures -------------------------------------------------------------------------
 
+struct LoopbackStaticHttpServer {
+    boost::asio::io_context io_;
+    boost::asio::ip::tcp::acceptor acceptor_;
+    std::unordered_map<std::string, std::string> files_;
+    std::thread serverThread_;
+    std::uint16_t port_ = 0;
+
+    explicit LoopbackStaticHttpServer(std::unordered_map<std::string, std::string> files)
+        : acceptor_(io_,
+                    boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0)),
+          files_(std::move(files)) {
+        port_ = acceptor_.local_endpoint().port();
+        startAccept();
+        serverThread_ = std::thread([this] { io_.run(); });
+    }
+
+    ~LoopbackStaticHttpServer() {
+        boost::asio::post(io_, [this] {
+            boost::system::error_code ec;
+            acceptor_.close(ec);
+        });
+        if (serverThread_.joinable()) {
+            serverThread_.join();
+        }
+    }
+
+    std::string urlFor(const std::string& path) const {
+        return "http://127.0.0.1:" + std::to_string(port_) + path;
+    }
+
+private:
+    void startAccept() {
+        auto sock = std::make_shared<boost::asio::ip::tcp::socket>(io_);
+        acceptor_.async_accept(*sock, [this, sock](const boost::system::error_code& ec) {
+            if (ec) {
+                return;
+            }
+            handleClient(std::move(*sock));
+            startAccept();
+        });
+    }
+
+    void handleClient(boost::asio::ip::tcp::socket sock) {
+        boost::system::error_code ec;
+        boost::asio::streambuf buf;
+        boost::asio::read_until(sock, buf, "\r\n\r\n", ec);
+        if (ec) {
+            return;
+        }
+        std::istream reqStream(&buf);
+        std::string method;
+        std::string target;
+        reqStream >> method >> target;
+
+        auto it = files_.find(target);
+        std::string resp;
+        if (it == files_.end()) {
+            resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        } else {
+            const std::string& body = it->second;
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                   "Accept-Ranges: bytes\r\nContent-Length: " +
+                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+            if (method != "HEAD") {
+                resp += body;
+            }
+        }
+        boost::asio::write(sock, boost::asio::buffer(resp), ec);
+        sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+    }
+};
+
 TEST_CASE("downloadStaticTable: a missing source leaves no table behind",
           "[cli][init][static][download]") {
     ScratchDataDir scratch;
-    auto out = yams::cli::downloadStaticTable("t", fileUrl(scratch.dir / "nope.smstat"), "",
-                                              scratch.dir, {}, false);
+    LoopbackStaticHttpServer server({});
+    auto out = yams::cli::downloadStaticTable("t", server.urlFor("/nope.smstat"), "", scratch.dir,
+                                              {}, false);
     REQUIRE_FALSE(out);
     CHECK(out.error().code == yams::ErrorCode::NetworkError);
     CHECK_FALSE(fs::exists(yams::cli::staticTablesDir(scratch.dir) / "t.smstat"));
@@ -933,10 +1015,9 @@ TEST_CASE("downloadStaticTable: a missing source leaves no table behind",
 TEST_CASE("downloadStaticTable: a checksum mismatch leaves no table behind",
           "[cli][init][static][download]") {
     ScratchDataDir scratch;
-    const auto src = scratch.dir / "src" / "t.smstat";
-    writeFile(src, tinyStaticTableBytes());
-    auto out = yams::cli::downloadStaticTable("t", fileUrl(src), std::string(64, '0'), scratch.dir,
-                                              {}, false);
+    LoopbackStaticHttpServer server({{"/t.smstat", tinyStaticTableBytes()}});
+    auto out = yams::cli::downloadStaticTable("t", server.urlFor("/t.smstat"), std::string(64, '0'),
+                                              scratch.dir, {}, false);
     CHECK_FALSE(out);
     CHECK_FALSE(fs::exists(yams::cli::staticTablesDir(scratch.dir) / "t.smstat"));
 }
@@ -944,9 +1025,9 @@ TEST_CASE("downloadStaticTable: a checksum mismatch leaves no table behind",
 TEST_CASE("downloadStaticTable: content that is not a table is rejected and removed",
           "[cli][init][static][download]") {
     ScratchDataDir scratch;
-    const auto src = scratch.dir / "src" / "t.smstat";
-    writeFile(src, "<html>rate limited</html>");
-    auto out = yams::cli::downloadStaticTable("t", fileUrl(src), "", scratch.dir, {}, false);
+    LoopbackStaticHttpServer server({{"/t.smstat", "<html>rate limited</html>"}});
+    auto out =
+        yams::cli::downloadStaticTable("t", server.urlFor("/t.smstat"), "", scratch.dir, {}, false);
     CHECK_FALSE(out);
     CHECK_FALSE(fs::exists(yams::cli::staticTablesDir(scratch.dir) / "t.smstat"));
 }
@@ -957,9 +1038,9 @@ TEST_CASE("downloadStaticTable: replaces a corrupt existing table without --forc
     ScratchDataDir scratch;
     const auto dest = yams::cli::staticTablesDir(scratch.dir) / "t.smstat";
     writeFile(dest, "SMSTAT01-truncated");
-    const auto src = scratch.dir / "src" / "t.smstat";
-    writeFile(src, tinyStaticTableBytes());
-    auto out = yams::cli::downloadStaticTable("t", fileUrl(src), "", scratch.dir, {}, false);
+    LoopbackStaticHttpServer server({{"/t.smstat", tinyStaticTableBytes()}});
+    auto out =
+        yams::cli::downloadStaticTable("t", server.urlFor("/t.smstat"), "", scratch.dir, {}, false);
     REQUIRE(out);
     CHECK(readFile(dest) == tinyStaticTableBytes());
     CHECK(yams::vector::loadSharedStaticEmbeddingTable(dest) != nullptr);
@@ -971,16 +1052,16 @@ TEST_CASE("downloadStaticTable: a failed forced re-download keeps the working ta
     ScratchDataDir scratch;
     const auto dest = yams::cli::staticTablesDir(scratch.dir) / "t.smstat";
     writeFile(dest, tinyStaticTableBytes());
-    const auto bad = scratch.dir / "src" / "bad.smstat";
-    writeFile(bad, "<html>not found</html>");
+    LoopbackStaticHttpServer server({{"/bad.smstat", "<html>not found</html>"}});
 
     SECTION("source is not a table") {
-        auto out = yams::cli::downloadStaticTable("t", fileUrl(bad), "", scratch.dir, {}, true);
+        auto out = yams::cli::downloadStaticTable("t", server.urlFor("/bad.smstat"), "",
+                                                  scratch.dir, {}, true);
         CHECK_FALSE(out);
     }
     SECTION("source is missing") {
-        auto out = yams::cli::downloadStaticTable("t", fileUrl(scratch.dir / "nope"), "",
-                                                  scratch.dir, {}, true);
+        auto out =
+            yams::cli::downloadStaticTable("t", server.urlFor("/nope"), "", scratch.dir, {}, true);
         CHECK_FALSE(out);
     }
     CHECK(readFile(dest) == tinyStaticTableBytes());

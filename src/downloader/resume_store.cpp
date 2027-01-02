@@ -14,6 +14,7 @@
  */
 
 #include <yams/downloader/downloader.hpp>
+#include <yams/downloader/url_validation.hpp>
 
 #include <spdlog/spdlog.h>
 
@@ -56,8 +57,9 @@ public:
         }
 
         spdlog::debug(
-            "ResumeStore: saved state for url='{}' (totalBytes={}, etag={}, lastModified={})", url,
-            state.totalBytes, state.etag.value_or(""), state.lastModified.value_or(""));
+            "ResumeStore: saved state for url='{}' (totalBytes={}, etag={}, lastModified={})",
+            redactUrlForLog(url), state.totalBytes, state.etag.value_or(""),
+            state.lastModified.value_or(""));
         return Expected<void>{};
     }
 

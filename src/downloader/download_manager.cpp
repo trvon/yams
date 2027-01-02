@@ -19,6 +19,7 @@
 #include <yams/common/string_utils.h>
 #include <yams/crypto/hasher.h>
 #include <yams/downloader/downloader.hpp>
+#include <yams/downloader/url_validation.hpp>
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -354,7 +355,8 @@ static std::string makeSessionId(std::string_view url) {
             }
         }
     } catch (const std::exception& ex) {
-        spdlog::debug("Falling back to std::hash session id for {}: {}", url, ex.what());
+        spdlog::debug("Falling back to std::hash session id for {}: {}", redactUrlForLog(url),
+                      ex.what());
     }
 
     std::hash<std::string_view> hasher;
@@ -398,9 +400,20 @@ public:
                 limiter_->setLimits(config_.rateLimit);
             }
 
-            // Pre-checks
+            // Pre-checks: validate URL before any network or storage work
             if (request.url.empty()) {
                 return Error{ErrorCode::InvalidArgument, "Empty URL"};
+            }
+            if (auto urlCheck = parseAndValidateDownloadUrl(request.url); !urlCheck) {
+                const ErrorCode code = (urlCheck.error().code == yams::ErrorCode::PermissionDenied)
+                                           ? ErrorCode::PolicyViolation
+                                           : ErrorCode::InvalidArgument;
+                return Error{code, urlCheck.error().message};
+            }
+            for (const auto& hdr : request.headers) {
+                if (auto hdrCheck = validateHttpHeader(hdr.name, hdr.value); !hdrCheck) {
+                    return Error{ErrorCode::InvalidArgument, hdrCheck.error().message};
+                }
             }
             if (!request.storeOnly) {
                 // For MVP, we only support store-only; export is out of scope
@@ -552,8 +565,8 @@ public:
 
                 auto saveRes = resume_->save(request.url, resumeState);
                 if (!saveRes.ok()) {
-                    spdlog::warn("Failed to persist resume state for {}: {}", request.url,
-                                 saveRes.error().message);
+                    spdlog::warn("Failed to persist resume state for {}: {}",
+                                 redactUrlForLog(request.url), saveRes.error().message);
                 } else {
                     lastPersistedCursor = written;
                 }
@@ -613,7 +626,7 @@ public:
                                            : 0; // 0 => open-ended
             auto fr = http_->fetchRange(request.url, request.headers, offset, size, request.tls,
                                         request.proxy, request.timeout, sink, shouldCancel,
-                                        forwardProgress);
+                                        forwardProgress, request.followRedirects);
             if (!fr.ok()) {
                 disk_->cleanup(stagingFile);
                 return fr.error();

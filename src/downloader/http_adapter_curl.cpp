@@ -14,6 +14,7 @@
 
 #include <yams/common/string_utils.h>
 #include <yams/downloader/downloader.hpp>
+#include <yams/downloader/url_validation.hpp>
 
 #include <spdlog/spdlog.h>
 #include <curl/curl.h>
@@ -131,41 +132,8 @@ static size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata
     } else if (key == "content-type") {
         ctx->contentType = yams::common::trimCopy(val);
     } else if (key == "content-disposition") {
-        // Parse filename or filename* parameter
-        std::string s = std::string(val);
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t semi = s.find(';', pos);
-            std::string part = yams::common::trimCopy(std::string_view(s).substr(
-                pos, (semi == std::string::npos ? s.size() : semi) - pos));
-            if (!part.empty()) {
-                auto eq = part.find('=');
-                if (eq != std::string::npos) {
-                    auto pkey = yams::common::asciiToLowerCopy(
-                        yams::common::trimCopy(std::string_view(part).substr(0, eq)));
-                    auto pval = yams::common::trimCopy(std::string_view(part).substr(eq + 1));
-                    // strip quotes if present
-                    if (pval.size() >= 2 && ((pval.front() == '"' && pval.back() == '"') ||
-                                             (pval.front() == '\'' && pval.back() == '\''))) {
-                        pval = std::string_view(pval).substr(1, pval.size() - 2);
-                    }
-                    if (pkey == "filename*") {
-                        // RFC 5987: charset'lang'urlencoded-filename (best-effort: no URL decode)
-                        std::string pv = std::string(pval);
-                        auto apos = pv.find("''");
-                        if (apos != std::string::npos && apos + 2 < pv.size()) {
-                            ctx->suggestedFilename = pv.substr(apos + 2);
-                        } else {
-                            ctx->suggestedFilename = pv;
-                        }
-                    } else if (pkey == "filename") {
-                        ctx->suggestedFilename = std::string(pval);
-                    }
-                }
-            }
-            if (semi == std::string::npos)
-                break;
-            pos = semi + 1;
+        if (auto sanitized = parseContentDispositionFilename(val); sanitized) {
+            ctx->suggestedFilename = std::move(*sanitized);
         }
     }
 
@@ -223,14 +191,41 @@ static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return total;
 }
 
-// Helper to build curl_slist from headers
-static curl_slist* build_header_list(const std::vector<Header>& headers) {
+// Discard callback for probe() GET Range 0-0 fallback so body bytes never write to stdout.
+static size_t discard_write_cb(char*, size_t size, size_t nmemb, void*) {
+    return size * nmemb;
+}
+
+// Helper to map url_validation error into downloader::Error.
+static Error toDownloaderValidationError(const yams::Error& err) {
+    const ErrorCode code = (err.code == yams::ErrorCode::PermissionDenied)
+                               ? ErrorCode::PolicyViolation
+                               : ErrorCode::InvalidArgument;
+    return Error{code, err.message};
+}
+
+// Helper to validate and build curl_slist from headers (fail-closed against CRLF injection).
+static Expected<curl_slist*> build_header_list(const std::vector<Header>& headers) {
     curl_slist* list = nullptr;
     for (const auto& h : headers) {
+        auto vr = validateHttpHeader(h.name, h.value);
+        if (!vr) {
+            if (list) {
+                curl_slist_free_all(list);
+            }
+            return Error{ErrorCode::InvalidArgument, vr.error().message};
+        }
         std::string line = h.name;
         line.append(": ");
         line.append(h.value);
-        list = curl_slist_append(list, line.c_str());
+        curl_slist* next = curl_slist_append(list, line.c_str());
+        if (!next) {
+            if (list) {
+                curl_slist_free_all(list);
+            }
+            return Error{ErrorCode::Unknown, "curl_slist_append failed"};
+        }
+        list = next;
     }
     return list;
 }
@@ -272,6 +267,15 @@ static void configure_common(CURL* curl, std::chrono::milliseconds timeout, cons
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout.count()));
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                      static_cast<long>(std::min<long>(timeout.count(), 30000)));
+
+    // Protocol containment: strictly http and https (blocks file://, gopher://, ftp://, etc.)
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
 
     // Redirects
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, followRedirects ? 1L : 0L);
@@ -321,12 +325,23 @@ public:
         resumeSupported = false;
         contentLength.reset();
 
+        if (auto urlCheck = parseAndValidateDownloadUrl(url); !urlCheck) {
+            return toDownloaderValidationError(urlCheck.error());
+        }
+
+        auto listRes = build_header_list(headers);
+        if (!listRes.ok()) {
+            return listRes.error();
+        }
+        curl_slist* list = listRes.value();
+
         CURL* curl = curl_easy_init();
         if (!curl) {
+            if (list)
+                curl_slist_free_all(list);
             return Error{ErrorCode::Unknown, "curl_easy_init failed"};
         }
 
-        auto* list = build_header_list(headers);
         HeaderParseContext hctx{};
 
         curl_easy_setopt(curl, CURLOPT_URL, std::string(url).c_str());
@@ -340,10 +355,10 @@ public:
 
         CURLcode rc = curl_easy_perform(curl);
 
-        // Log HTTP status for debugging
+        // Log HTTP status for debugging (with redacted URL)
         long http_status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
-        spdlog::debug("HTTP probe: url={}, CURLcode={} ({}), HTTP status={}", url,
+        spdlog::debug("HTTP probe: url={}, CURLcode={} ({}), HTTP status={}", redactUrlForLog(url),
                       static_cast<int>(rc), curl_easy_strerror(rc), http_status);
 
         if (rc != CURLE_OK) {
@@ -352,9 +367,18 @@ public:
                           curl_easy_strerror(rc));
             curl_easy_setopt(curl, CURLOPT_NOBODY, 0L);
             curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_write_cb);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, nullptr);
 
-            struct curl_slist* range = curl_slist_append(nullptr, "Range: bytes=0-0");
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, range);
+            curl_slist* withRange = curl_slist_append(list, "Range: bytes=0-0");
+            if (!withRange) {
+                if (list)
+                    curl_slist_free_all(list);
+                curl_easy_cleanup(curl);
+                return Error{ErrorCode::Unknown, "curl_slist_append failed"};
+            }
+            list = withRange;
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
             rc = curl_easy_perform(curl);
             if (rc == CURLE_OK) {
                 curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_status);
@@ -363,8 +387,6 @@ public:
                     hctx.acceptRangesBytes = true;
                 }
             }
-            if (range)
-                curl_slist_free_all(range);
             if (list)
                 curl_slist_free_all(list);
             curl_easy_cleanup(curl);
@@ -408,15 +430,26 @@ public:
                               const std::optional<std::string>& proxy,
                               std::chrono::milliseconds timeout,
                               const std::function<Expected<void>(std::span<const std::byte>)>& sink,
-                              const ShouldCancel& shouldCancel,
-                              const ProgressCallback& onProgress) override {
+                              const ShouldCancel& shouldCancel, const ProgressCallback& onProgress,
+                              bool followRedirects = true) override {
+        if (auto urlCheck = parseAndValidateDownloadUrl(url); !urlCheck) {
+            return toDownloaderValidationError(urlCheck.error());
+        }
+
+        auto listRes = build_header_list(headers);
+        if (!listRes.ok()) {
+            return listRes.error();
+        }
+        curl_slist* list = listRes.value();
+
         CURL* curl = curl_easy_init();
         if (!curl) {
+            if (list)
+                curl_slist_free_all(list);
             return Error{ErrorCode::Unknown, "curl_easy_init failed"};
         }
 
         // Build headers including Range
-        curl_slist* list = build_header_list(headers);
         std::string rangeHeader;
         if (size == 0) {
             // Open-ended range from offset
@@ -425,7 +458,14 @@ public:
             const auto last = offset + size - 1;
             rangeHeader = "Range: bytes=" + std::to_string(offset) + "-" + std::to_string(last);
         }
-        list = curl_slist_append(list, rangeHeader.c_str());
+        curl_slist* withRange = curl_slist_append(list, rangeHeader.c_str());
+        if (!withRange) {
+            if (list)
+                curl_slist_free_all(list);
+            curl_easy_cleanup(curl);
+            return Error{ErrorCode::Unknown, "curl_slist_append failed"};
+        }
+        list = withRange;
 
         // Set URL
         curl_easy_setopt(curl, CURLOPT_URL, std::string(url).c_str());
@@ -452,7 +492,7 @@ public:
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &hctx);
 
         // Common config
-        configure_common(curl, timeout, tls, proxy, /*followRedirects=*/true);
+        configure_common(curl, timeout, tls, proxy, followRedirects);
 
         // Initial progress (connecting)
         if (onProgress) {
@@ -481,6 +521,10 @@ public:
         }
         if (rc != CURLE_OK) {
             return makeCurlError(rc, "fetchRange(GET)");
+        }
+        if (!followRedirects && http_status >= 300 && http_status < 400) {
+            return Error{ErrorCode::PolicyViolation,
+                         "Redirect blocked by policy during fetchRange (follow_redirects=false)"};
         }
         if (http_status >= 400) {
             return Error{ErrorCode::ServerError, "HTTP error " + std::to_string(http_status)};
