@@ -1048,6 +1048,64 @@ namespace {
 
 constexpr std::size_t kMaxRepairTrustFileBytes = 1024 * 1024; // 1 MiB
 
+Result<std::string> readRepairRegularFile(const std::filesystem::path& path, std::size_t maxBytes) {
+#ifdef _WIN32
+    // Reject symlinks/reparse points without requiring SE_DACL_PROTECTED, because config.toml
+    // and repair metadata files on Windows inherit standard user-profile ACLs.
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        return Error{ErrorCode::NotFound, "repair file not found: " + path.string()};
+    }
+    if (std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) {
+        return Error{ErrorCode::Unauthorized,
+                     "refusing to read non-regular or symlink repair file: " + path.string()};
+    }
+    HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        return Error{ErrorCode::IOError, "cannot open repair file: " + path.string()};
+    }
+    struct HandleCloser {
+        HANDLE h{INVALID_HANDLE_VALUE};
+        ~HandleCloser() {
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            }
+        }
+    } guard{raw};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(raw, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        return Error{ErrorCode::Unauthorized,
+                     "refusing to read reparse point or directory during P2P repair: " +
+                         path.string()};
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(raw, &size) || size.QuadPart < 0 ||
+        static_cast<unsigned long long>(size.QuadPart) > maxBytes) {
+        return Error{ErrorCode::InvalidArgument,
+                     "repair file is oversized or unreadable: " + path.string()};
+    }
+    std::string content(static_cast<std::size_t>(size.QuadPart), '\0');
+    std::size_t offset = 0;
+    while (offset < content.size()) {
+        DWORD chunk = 0;
+        const auto remaining =
+            std::min<std::size_t>(content.size() - offset, std::numeric_limits<DWORD>::max());
+        if (!ReadFile(raw, content.data() + offset, static_cast<DWORD>(remaining), &chunk,
+                      nullptr) ||
+            chunk == 0) {
+            return Error{ErrorCode::IOError, "cannot read complete repair file: " + path.string()};
+        }
+        offset += chunk;
+    }
+    return content;
+#else
+    return service_manager_detail::readProtectedP2pTrustFile(path, maxBytes);
+#endif
+}
+
 Result<std::optional<std::uint64_t>> readJsonCorpusEpoch(const std::filesystem::path& path) {
     std::error_code ec;
     if (path.empty()) {
@@ -1057,8 +1115,7 @@ Result<std::optional<std::uint64_t>> readJsonCorpusEpoch(const std::filesystem::
     if (ec || !std::filesystem::exists(st)) {
         return std::optional<std::uint64_t>{std::nullopt};
     }
-    auto content =
-        service_manager_detail::readProtectedP2pTrustFile(path, kMaxRepairTrustFileBytes);
+    auto content = readRepairRegularFile(path, kMaxRepairTrustFileBytes);
     if (!content) {
         return content.error();
     }
@@ -1109,9 +1166,7 @@ Result<std::optional<std::uint64_t>> readConfigMemorySyncEpoch(const std::filesy
         return std::optional<std::uint64_t>{std::nullopt};
     }
     // Validate regular file / O_NOFOLLOW before delegating to canonical parse_simple_toml().
-    if (auto guarded =
-            service_manager_detail::readProtectedP2pTrustFile(path, kMaxRepairTrustFileBytes);
-        !guarded) {
+    if (auto guarded = readRepairRegularFile(path, kMaxRepairTrustFileBytes); !guarded) {
         return guarded.error();
     }
     const auto kv = yams::config::parse_simple_toml(path);
@@ -1358,8 +1413,8 @@ Result<P2pEpochRepairResult> advanceDirectP2pEpochOnDisk(const P2pEpochRepairSpe
     std::optional<std::string> originalManifest;
     std::optional<std::string> updatedManifest;
     if (!spec.writerAuthManifestPath.empty()) {
-        auto manifestContent = service_manager_detail::readProtectedP2pTrustFile(
-            spec.writerAuthManifestPath, kMaxRepairTrustFileBytes);
+        auto manifestContent =
+            readRepairRegularFile(spec.writerAuthManifestPath, kMaxRepairTrustFileBytes);
         if (!manifestContent) {
             return manifestContent.error();
         }
@@ -1389,8 +1444,7 @@ Result<P2pEpochRepairResult> advanceDirectP2pEpochOnDisk(const P2pEpochRepairSpe
                          "refusing to follow symlink config file: " + spec.configFilePath.string()};
         }
         configPerms = cfgStatus.permissions();
-        auto cfgContent = service_manager_detail::readProtectedP2pTrustFile(
-            spec.configFilePath, kMaxRepairTrustFileBytes);
+        auto cfgContent = readRepairRegularFile(spec.configFilePath, kMaxRepairTrustFileBytes);
         if (!cfgContent) {
             return cfgContent.error();
         }
