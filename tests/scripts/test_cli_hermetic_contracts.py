@@ -636,8 +636,8 @@ class HermeticCliContractTests(unittest.TestCase):
         self.add_stdin_doc("match.txt", "first needle here\nsecond needle here\n")
         self.add_stdin_doc("nomatch.txt", "completely unrelated content\n")
 
-        # Positive: -F "needle" --no-live --json (includes match.txt, excludes nomatch.txt)
-        g_json = self.run_cli("grep", "-F", "needle", "--no-live", "--json")
+        # Positive: -F "needle" --no-live --include-ephemeral --json (includes match.txt, excludes nomatch.txt)
+        g_json = self.run_cli("grep", "-F", "needle", "--no-live", "--include-ephemeral", "--json")
         self.assertEqual(g_json.returncode, 0, g_json.stderr)
         g_data = _parse_json_output(g_json.stdout, "grep -F needle --no-live --json")
         g_serialized = json.dumps(g_data)
@@ -645,14 +645,14 @@ class HermeticCliContractTests(unittest.TestCase):
         self.assertNotIn("nomatch.txt", g_serialized)
 
         # Positive: -L (files without match: includes nomatch.txt, excludes match.txt)
-        g_l = self.run_cli("grep", "-F", "needle", "--no-live", "-L")
+        g_l = self.run_cli("grep", "-F", "needle", "--no-live", "--include-ephemeral", "-L")
         self.assertEqual(g_l.returncode, 0, g_l.stderr)
         l_lines = [ln.strip() for ln in g_l.stdout.splitlines() if ln.strip()]
         self.assertIn("nomatch.txt", l_lines)
         self.assertNotIn("match.txt", l_lines)
 
         # Positive: -c (exact count format for match.txt, excludes nomatch.txt)
-        g_c = self.run_cli("grep", "-F", "needle", "--no-live", "-c")
+        g_c = self.run_cli("grep", "-F", "needle", "--no-live", "--include-ephemeral", "-c")
         self.assertEqual(g_c.returncode, 0, g_c.stderr)
         count_lines = [ln.strip() for ln in g_c.stdout.splitlines() if ln.strip()]
         self.assertTrue(
@@ -763,12 +763,13 @@ class HermeticCliContractTests(unittest.TestCase):
             "medieval pottery kiln stoneware glaze\n",
         )
 
-        # Positive: --stdin --type keyword --json (includes searchable.txt, excludes distractor.txt)
+        # Positive: --stdin --type keyword --include-ephemeral --json (includes searchable.txt, excludes distractor.txt)
         s_stdin = self.run_cli(
             "search",
             "--stdin",
             "--type",
             "keyword",
+            "--include-ephemeral",
             "--json",
             stdin_text="entanglement",
         )
@@ -780,7 +781,7 @@ class HermeticCliContractTests(unittest.TestCase):
         self.assertIn("searchable.txt", s_stdin_blob)
         self.assertNotIn("distractor.txt", s_stdin_blob)
 
-        # Positive: --query-file <file> --type keyword --json (includes searchable.txt, excludes distractor.txt)
+        # Positive: --query-file <file> --type keyword --include-ephemeral --json (includes searchable.txt, excludes distractor.txt)
         qfile = self.root / "work" / "query.txt"
         qfile.write_text("telemetry calibration\n", encoding="utf-8")
         s_qfile = self.run_cli(
@@ -789,6 +790,7 @@ class HermeticCliContractTests(unittest.TestCase):
             str(qfile),
             "--type",
             "keyword",
+            "--include-ephemeral",
             "--json",
         )
         self.assertEqual(s_qfile.returncode, 0, s_qfile.stderr)
