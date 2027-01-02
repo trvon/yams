@@ -2,7 +2,6 @@
 
 #include "search_config_environment_internal.h"
 
-#include <yams/metadata/knowledge_graph_store.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/search/search_engine.h>
 #include <yams/search/search_tuner.h>

@@ -28,9 +28,7 @@
 #include <yams/core/thread_annotations.h>
 #include <yams/daemon/components/ExtractionRouter.h>
 #include <yams/daemon/components/InternalEventBus.h>
-#include <yams/daemon/components/knowledge_graph_completion.h>
 #include <yams/metadata/document_metadata.h>
-#include <yams/metadata/knowledge_graph_store.h>
 #include <yams/search/query_concept_extractor.h>
 
 namespace yams::api {
@@ -40,7 +38,12 @@ class IContentStore;
 namespace yams::metadata {
 class MetadataRepository;
 class ContentIndexWriter;
+class KnowledgeGraphStore;
 } // namespace yams::metadata
+
+namespace yams::daemon {
+class KnowledgeGraphCompletion;
+} // namespace yams::daemon
 
 namespace yams::extraction {
 class IContentExtractor;

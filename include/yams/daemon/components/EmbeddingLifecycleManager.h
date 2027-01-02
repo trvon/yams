@@ -9,13 +9,13 @@
 #include <unordered_set>
 #include <yams/core/types.h>
 #include <yams/daemon/components/EmbeddingProviderFsm.h>
-#include <yams/daemon/ipc/ipc_protocol.h>
 
 namespace yams::daemon {
 
 class EmbeddingService;
 class IModelProvider;
 struct DaemonConfig;
+struct ModelLoadEvent;
 struct ResolvedEmbeddingConfig;
 
 class EmbeddingLifecycleManager {

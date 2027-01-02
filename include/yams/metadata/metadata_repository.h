@@ -19,10 +19,7 @@
 #include <vector>
 #include <yams/metadata/connection_pool.h>
 #include <yams/metadata/database.h>
-#include <yams/metadata/db_lock_telemetry.h>
 #include <yams/metadata/document_metadata.h>
-#include <yams/metadata/metadata_concepts.h>
-#include <yams/profiling.h>
 
 namespace yams::search {
 class SymSpellSearch; // Forward declaration for SQLite-backed fuzzy search
@@ -1916,6 +1913,3 @@ private:
 };
 
 } // namespace yams::metadata
-
-// Concept compliance check for compile-time guarantees
-static_assert(yams::metadata::FullMetadataStore<yams::metadata::MetadataRepository>);

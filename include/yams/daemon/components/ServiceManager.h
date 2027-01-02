@@ -29,18 +29,15 @@ namespace boost::asio {
 class thread_pool;
 } // namespace boost::asio
 #include <yams/app/services/services.hpp>
-#include <yams/app/services/session_service.hpp>
 #include <yams/compat/thread_stop_compat.h>
 #include <yams/core/types.h>
 #include <yams/daemon/components/AsyncInitOrchestrator.h>
 #include <yams/daemon/components/ConfigResolver.h>
-#include <yams/daemon/components/DaemonLifecycleFsm.h>
 #include <yams/daemon/components/DatabaseManager.h>
 #include <yams/daemon/components/EmbeddingLifecycleManager.h>
 #include <yams/daemon/components/EmbeddingProviderFsm.h>
 #include <yams/daemon/components/IComponent.h>
 #include <yams/daemon/components/IngestMetricsPublisher.h>
-#include <yams/daemon/components/InternalEventBus.h>
 #include <yams/daemon/components/PluginHostFsm.h>
 #include <yams/daemon/components/PluginManager.h>
 #include <yams/daemon/components/PostIngestQueue.h>
@@ -58,13 +55,14 @@ class thread_pool;
 #include <yams/daemon/components/TuningConfig.h>
 #include <yams/daemon/components/VectorSystemManager.h>
 #include <yams/daemon/daemon.h>
-#include <yams/daemon/resource/external_plugin_host.h>
 #include <yams/daemon/resource/plugin_host.h>
 #include <yams/memory_sync/apply_health.h>
-#include <yams/profiling.h>
 #include <yams/search/search_execution_context.h>
 
 // Forward declarations for services
+namespace yams::app::services {
+class ISessionService;
+}
 namespace yams::api {
 class IContentStore;
 }
@@ -105,12 +103,14 @@ namespace yams::daemon {
 
 class AbiEntityExtractorAdapter;
 class CheckpointManager;
+class DaemonLifecycleFsm;
 class EmbeddingPhaseTimingSink;
 class EmbeddingService;
 class ExternalPluginHost;
 class GrepTrigramIndexer;
 class IModelProvider;
 class RequestExecutor;
+struct ResolvedEmbeddingConfig;
 class RetrievalSessionManager;
 class SearchComponent;
 class TuningManager;

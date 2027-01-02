@@ -21,8 +21,10 @@
 #include <yams/common/utf8_utils.h>
 #include <yams/config/config_helpers.h>
 #include <yams/core/assert.hpp>
+#include <yams/metadata/db_lock_telemetry.h>
 #include <yams/metadata/document_metadata.h>
 #include <yams/metadata/knowledge_graph_store.h>
+#include <yams/metadata/metadata_concepts.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/migration.h>
 #include <yams/metadata/path_utils.h>
@@ -31,6 +33,8 @@
 #include <yams/search/symspell_search.h>
 #include <yams/storage/corpus_stats.h>
 #include <yams/storage/sqlite_retry.h>
+
+static_assert(yams::metadata::FullMetadataStore<yams::metadata::MetadataRepository>);
 
 // Phase 2: MetadataRepository refactor - ADR-0004
 // Using result helpers for reduced error handling boilerplate
