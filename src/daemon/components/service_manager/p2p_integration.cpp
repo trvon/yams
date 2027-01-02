@@ -33,6 +33,7 @@
 #include <yams/api/content_store.h>
 #include <yams/common/fs_utils.h>
 #include <yams/common/utf8_utils.h>
+#include <yams/config/config_helpers.h>
 #include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/p2p/p2p_daemon_admission.h>
@@ -1098,7 +1099,7 @@ Result<std::uint64_t> parseStrictUnsignedEpoch(std::string_view val,
     return parsed;
 }
 
-Result<std::optional<std::uint64_t>> readTomlMemorySyncEpoch(const std::filesystem::path& path) {
+Result<std::optional<std::uint64_t>> readConfigMemorySyncEpoch(const std::filesystem::path& path) {
     std::error_code ec;
     if (path.empty()) {
         return std::optional<std::uint64_t>{std::nullopt};
@@ -1107,49 +1108,22 @@ Result<std::optional<std::uint64_t>> readTomlMemorySyncEpoch(const std::filesyst
     if (ec || !std::filesystem::exists(st)) {
         return std::optional<std::uint64_t>{std::nullopt};
     }
-    auto content =
-        service_manager_detail::readProtectedP2pTrustFile(path, kMaxRepairTrustFileBytes);
-    if (!content) {
-        return content.error();
+    // Validate regular file / O_NOFOLLOW before delegating to canonical parse_simple_toml().
+    if (auto guarded =
+            service_manager_detail::readProtectedP2pTrustFile(path, kMaxRepairTrustFileBytes);
+        !guarded) {
+        return guarded.error();
     }
-    std::istringstream in(content.value());
-    bool inMemorySync = false;
-    std::optional<std::uint64_t> foundEpoch;
-    std::string line;
-    while (std::getline(in, line)) {
-        const auto hashPos = line.find('#');
-        const auto trimmedView = std::string_view(line).substr(0, hashPos);
-        const auto first = trimmedView.find_first_not_of(" \t\r\n");
-        if (first == std::string_view::npos) {
-            continue;
-        }
-        const auto last = trimmedView.find_last_not_of(" \t\r\n");
-        const auto trimmed = trimmedView.substr(first, last - first + 1);
-        if (trimmed.front() == '[') {
-            inMemorySync = (trimmed == "[memory_sync]");
-            continue;
-        }
-        if (!inMemorySync) {
-            continue;
-        }
-        const auto eqPos = trimmed.find('=');
-        if (eqPos == std::string_view::npos) {
-            continue;
-        }
-        auto key = trimmed.substr(0, eqPos);
-        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
-            key.remove_suffix(1);
-        }
-        if (key != "corpus_epoch") {
-            continue;
-        }
-        auto parsed = parseStrictUnsignedEpoch(trimmed.substr(eqPos + 1), path);
-        if (!parsed) {
-            return parsed.error();
-        }
-        foundEpoch = parsed.value();
+    const auto kv = yams::config::parse_simple_toml(path);
+    const auto it = kv.find("memory_sync.corpus_epoch");
+    if (it == kv.end()) {
+        return std::optional<std::uint64_t>{std::nullopt};
     }
-    return foundEpoch;
+    auto parsed = parseStrictUnsignedEpoch(it->second, path);
+    if (!parsed) {
+        return parsed.error();
+    }
+    return std::optional<std::uint64_t>{parsed.value()};
 }
 
 std::string randomHexSuffix() {
@@ -1219,9 +1193,9 @@ Result<void> atomicWriteProtectedFile(const std::filesystem::path& target,
     return Result<void>{};
 }
 
-Result<std::string> rewriteTomlMemorySyncEpoch(const std::string& content,
-                                               const std::filesystem::path& path,
-                                               std::uint64_t nextEpoch) {
+Result<std::string> updateMemorySyncEpochInConfig(const std::string& content,
+                                                  const std::filesystem::path& path,
+                                                  std::uint64_t nextEpoch) {
     std::istringstream in(content);
     std::ostringstream out;
     bool inMemorySync = false;
@@ -1318,7 +1292,7 @@ Result<P2pEpochRepairResult> advanceDirectP2pEpochOnDisk(const P2pEpochRepairSpe
     if (!manifestEpochRes) {
         return manifestEpochRes.error();
     }
-    auto configEpochRes = readTomlMemorySyncEpoch(spec.configFilePath);
+    auto configEpochRes = readConfigMemorySyncEpoch(spec.configFilePath);
     if (!configEpochRes) {
         return configEpochRes.error();
     }
@@ -1422,7 +1396,7 @@ Result<P2pEpochRepairResult> advanceDirectP2pEpochOnDisk(const P2pEpochRepairSpe
         }
         originalConfig = std::move(cfgContent.value());
         auto rewritten =
-            rewriteTomlMemorySyncEpoch(*originalConfig, spec.configFilePath, result.nextEpoch);
+            updateMemorySyncEpochInConfig(*originalConfig, spec.configFilePath, result.nextEpoch);
         if (!rewritten) {
             return rewritten.error();
         }
