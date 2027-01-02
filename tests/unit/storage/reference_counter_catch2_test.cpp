@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <sqlite3.h>
+#include <yams/storage/reference_db.h>
 
 #include <algorithm>
 #include <array>
@@ -3119,4 +3120,144 @@ TEST_CASE("ReferenceCounter::restore missing source preserves live database",
     auto integrity = fixture.refCounter->verifyIntegrity();
     REQUIRE(integrity.has_value());
     CHECK(integrity.value());
+}
+
+TEST_CASE(
+    "storage::StatementCache pools statements safely across key reuse, SQL updates, and clear",
+    "[storage][refdb][statement_cache][catch2]") {
+    const auto dbPath =
+        std::filesystem::temp_directory_path() /
+        ("yams_stmt_cache_test_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db");
+    {
+        yams::storage::Database db(dbPath);
+        db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)");
+        db.execute("INSERT INTO items (id, val) VALUES (1, 'alpha'), (2, 'beta')");
+
+        auto cache = std::make_unique<yams::storage::StatementCache>(db);
+
+        // Pre-register key with SQL, then fetch via empty SQL (ReferenceCounter contract).
+        {
+            auto s1 = cache->get("sel", "SELECT val FROM items WHERE id = ?");
+            s1.bind(1, 1);
+            REQUIRE(s1.step());
+            CHECK(s1.getString(0) == "alpha");
+        }
+        {
+            auto s2 = cache->get("sel", "");
+            s2.bind(1, 2);
+            REQUIRE(s2.step());
+            CHECK(s2.getString(0) == "beta");
+        }
+
+        // Concurrent/overlapping checkout with SQL replacement on the same key must not mix
+        // statements across generations when the older statement is returned.
+        {
+            auto oldStmt = cache->get("k", "SELECT val FROM items WHERE id = ?");
+            auto newStmt = cache->get("k", "SELECT id FROM items WHERE val = ?");
+            oldStmt.bind(1, 1);
+            REQUIRE(oldStmt.step());
+            CHECK(oldStmt.getString(0) == "alpha");
+
+            newStmt.bind(1, std::string("beta"));
+            REQUIRE(newStmt.step());
+            CHECK(newStmt.getInt(0) == 2);
+        }
+        {
+            auto checkNew = cache->get("k", "");
+            checkNew.bind(1, std::string("alpha"));
+            REQUIRE(checkNew.step());
+            CHECK(checkNew.getInt(0) == 1);
+        }
+
+        // Invalid SQL or empty SQL on unknown key must throw without poisoning existing entries.
+        CHECK_THROWS_AS(cache->get("nonexistent_empty", ""), std::runtime_error);
+        CHECK_THROWS_AS(cache->get("sel", "SELECT * FROM nonexistent_table_xyz"),
+                        std::runtime_error);
+        {
+            auto stillValid = cache->get("sel", "");
+            stillValid.bind(1, 1);
+            REQUIRE(stillValid.step());
+            CHECK(stillValid.getString(0) == "alpha");
+        }
+
+        // step() failure (SQLITE_CONSTRAINT) must finalize rather than re-pool a dirty statement.
+        {
+            auto ins = cache->get("ins_pk", "INSERT INTO items (id, val) VALUES (?, ?)");
+            ins.bind(1, 1);
+            ins.bind(2, std::string("dup"));
+            CHECK_THROWS_AS(ins.execute(), std::runtime_error);
+        }
+        {
+            auto insOk = cache->get("ins_pk", "");
+            insOk.bind(1, 3);
+            insOk.bind(2, std::string("gamma"));
+            REQUIRE_NOTHROW(insOk.execute());
+        }
+
+        // Overflow per-key pool (> 4 concurrent checkouts) and exceed kMaxKeys (> 64 keys).
+        {
+            std::vector<yams::storage::Statement> held;
+            held.reserve(6);
+            for (int i = 0; i < 6; ++i) {
+                held.push_back(cache->get("sel", ""));
+            }
+            for (auto& st : held) {
+                st.bind(1, 1);
+                REQUIRE(st.step());
+                CHECK(st.getString(0) == "alpha");
+            }
+        }
+        for (int i = 0; i < 72; ++i) {
+            auto st =
+                cache->get("evict_key_" + std::to_string(i), "SELECT val FROM items WHERE id = ?");
+            st.bind(1, 2);
+            REQUIRE(st.step());
+            CHECK(st.getString(0) == "beta");
+        }
+
+        // Concurrent multi-threaded get() / release() / clear() / SQL update.
+        {
+            std::atomic<int> failures{0};
+            std::vector<std::thread> workers;
+            workers.reserve(4);
+            for (int t = 0; t < 4; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (int iter = 0; iter < 50; ++iter) {
+                        try {
+                            if (t == 3 && (iter % 15 == 0)) {
+                                cache->clear();
+                            }
+                            const std::string key = "mt_key_" + std::to_string(iter % 4);
+                            auto st = cache->get(key, "SELECT val FROM items WHERE id = ?");
+                            st.bind(1, (iter % 2) + 1);
+                            if (!st.step()) {
+                                failures.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        } catch (...) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+            CHECK(failures.load() == 0);
+        }
+
+        // A Statement that outlives StatementCache::clear() or ~StatementCache() must finalize
+        // cleanly without UAF (while db is still alive).
+        auto outliving = cache->get("sel", "SELECT val FROM items WHERE id = ?");
+        cache->clear();
+        cache.reset();
+        outliving.bind(1, 1);
+        REQUIRE(outliving.step());
+        CHECK(outliving.getString(0) == "alpha");
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(dbPath, ec);
+    std::filesystem::remove(dbPath.string() + "-wal", ec);
+    std::filesystem::remove(dbPath.string() + "-shm", ec);
 }
