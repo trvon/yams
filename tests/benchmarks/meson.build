@@ -35,6 +35,14 @@ core_bench = executable('yams_core_benchmarks', files('core_benchmarks.cpp'),
   install: false,
 )
 
+utf8_ascii_simd_bench = executable('utf8_ascii_simd_bench',
+  files('utf8_ascii_simd_bench.cpp'),
+  include_directories: incs,
+  override_options: ['optimization=3'],
+  install: false,
+)
+alias_target('bench_utf8_ascii_simd', utf8_ascii_simd_bench)
+
 compression_pareto_bench = executable('compression_pareto_bench',
   files('compression_pareto_bench.cpp'),
   include_directories: incs,
