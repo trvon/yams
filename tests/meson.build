@@ -97,7 +97,8 @@ if is_variable('yams_cli_exe') and host_machine.system() != 'windows'
     timeout: 60,
   )
 endif
-if is_variable('yams_cli_exe')
+# Meson only injects Windows DLL search paths for C++ test targets, not Python scripts spawning yams-cli.exe.
+if is_variable('yams_cli_exe') and host_machine.system() != 'windows'
   test('cli_hermetic_contracts',
     python_exe,
     args: [files('scripts/test_cli_hermetic_contracts.py'), '--cli', yams_cli_exe.full_path()],
