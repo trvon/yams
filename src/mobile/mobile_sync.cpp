@@ -1356,8 +1356,16 @@ Result<std::string> MobileSyncStore::triggerJson(std::string_view requestJson) {
         clientOpts.allowFirstContact = false;
         clientOpts.onDeviceOnly = false;
         clientOpts.timeout = std::chrono::milliseconds(timeoutMs);
-        clientOpts.sessionTimeout =
-            std::chrono::milliseconds(std::max<std::int64_t>(timeoutMs, kMinSessionTimeoutMs));
+        constexpr std::int64_t kMinHardSessionTimeoutMs = 300000;
+        const auto maxSessionMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      yams::daemon::p2p::kP2pMaxSessionTimeout)
+                                      .count();
+        const auto idleTimeoutMs = std::min<std::int64_t>(
+            std::max<std::int64_t>(timeoutMs, kMinSessionTimeoutMs), maxSessionMs);
+        const auto hardSessionMs = std::min<std::int64_t>(
+            std::max<std::int64_t>(idleTimeoutMs, kMinHardSessionTimeoutMs), maxSessionMs);
+        clientOpts.sessionTimeout = std::chrono::milliseconds(hardSessionMs);
+        clientOpts.progressIdleTimeout = std::chrono::milliseconds(idleTimeoutMs);
 
         auto clientRes = yams::daemon::p2p::EmbeddedSyncClient::create(std::move(clientOpts));
         if (!clientRes) {

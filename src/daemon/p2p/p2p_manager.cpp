@@ -696,6 +696,8 @@ public:
                 .allowUnpinnedPeers = options_.allowFirstContact,
                 .handshakeTimeout = options_.timeout,
                 .sessionTimeout = options_.sessionTimeout,
+                .progressIdleTimeout =
+                    std::min(options_.progressIdleTimeout, options_.sessionTimeout),
                 .maxConcurrentHandshakes = 32,
                 .maxConcurrentSessions = 16,
                 .onRejected =
@@ -976,7 +978,9 @@ private:
                              .allowUnpinnedPeer = pin.empty() && options_.allowFirstContact,
                              .connectTimeout = options_.timeout,
                              .handshakeTimeout = options_.timeout,
-                             .sessionTimeout = options_.sessionTimeout});
+                             .sessionTimeout = options_.sessionTimeout,
+                             .progressIdleTimeout =
+                                 std::min(options_.progressIdleTimeout, options_.sessionTimeout)});
         if (!connection) {
             return connection.error();
         }
@@ -1067,6 +1071,10 @@ private:
                     options_.cancellationSignal->load(std::memory_order_acquire)) ||
                    (options_.isCancelled && options_.isCancelled());
         };
+        const auto querySessionTimeout =
+            options_.progressIdleTimeout > std::chrono::milliseconds::zero()
+                ? std::min(options_.progressIdleTimeout, options_.sessionTimeout)
+                : options_.sessionTimeout;
         auto outcome = detail::runInboundSession(
             frames, detail::channelIdentity(connection), service_, *registry_,
             detail::InboundSessionOptions{.nodeId = options_.nodeId,
@@ -1074,7 +1082,7 @@ private:
                                           .corpusEpoch = options_.corpusEpoch,
                                           .allowFirstContact = options_.allowFirstContact,
                                           .timeout = options_.timeout,
-                                          .sessionTimeout = options_.sessionTimeout,
+                                          .sessionTimeout = querySessionTimeout,
                                           .canAdmitInbound = options_.canAdmitInbound,
                                           .isCancelled = std::move(combinedCancelled),
                                           .cancellationSignal = options_.cancellationSignal
@@ -1216,7 +1224,9 @@ Result<std::unique_ptr<P2pManager>> P2pManager::create(P2pManagerOptions options
         options.timeout <= std::chrono::milliseconds::zero() ||
         options.timeout > kP2pMaxOperationTimeout ||
         options.sessionTimeout <= std::chrono::milliseconds::zero() ||
-        options.sessionTimeout > kP2pMaxSessionTimeout) {
+        options.sessionTimeout > kP2pMaxSessionTimeout ||
+        options.progressIdleTimeout < std::chrono::milliseconds::zero() ||
+        options.progressIdleTimeout > kP2pMaxSessionTimeout) {
         return Error{ErrorCode::InvalidArgument, "invalid P2P manager configuration"};
     }
     if (!service.directP2pReady(options.nodeId, options.corpusId, options.corpusEpoch)) {

@@ -63,7 +63,8 @@ struct P2pManagerOptions {
     std::size_t maxPeers{1024};
     std::chrono::milliseconds reconnectInterval{std::chrono::seconds(5)};
     std::chrono::milliseconds timeout{std::chrono::seconds(10)};
-    std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
+    std::chrono::milliseconds sessionTimeout{std::chrono::minutes(5)};
+    std::chrono::milliseconds progressIdleTimeout{std::chrono::seconds(30)};
     P2pRoleMode roleMode{P2pRoleMode::Hub};
     bool clientOnly{false};   ///< Convenience alias; true forces P2pRoleMode::ClientOnly.
     bool onDeviceOnly{false}; ///< Hard-blocks all outbound connections when true.

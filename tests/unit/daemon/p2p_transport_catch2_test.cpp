@@ -972,3 +972,216 @@ TEST_CASE("P2P TLS client rejects a mismatched server pin", "[daemon][p2p][tls][
 
     listener.stop();
 }
+
+TEST_CASE("P2P TLS session extends idle deadline on active frame progress",
+          "[daemon][p2p][tls][network]") {
+    auto serverKey = yams::memory_sync::generateWriterKeyPair();
+    auto clientKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(serverKey.has_value());
+    REQUIRE(clientKey.has_value());
+
+    const auto serverPin =
+        yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(serverKey.value().publicKeyPem);
+    const auto clientPin =
+        yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(clientKey.value().publicKeyPem);
+    REQUIRE(serverPin.has_value());
+    REQUIRE(clientPin.has_value());
+
+    constexpr auto kIdleTimeout = 350ms;
+    constexpr auto kHardCap = 3s;
+    P2pListener::Options listenerOptions{.host = "127.0.0.1",
+                                         .port = 0,
+                                         .identity = identity("server-node", serverKey.value()),
+                                         .allowedPeerPins = {clientPin.value()},
+                                         .handshakeTimeout = 1s,
+                                         .sessionTimeout = kHardCap,
+                                         .progressIdleTimeout = kIdleTimeout,
+                                         .maxConcurrentSessions = 1};
+    P2pListener listener(std::move(listenerOptions));
+    listener.setHandler([kIdleTimeout](P2pConnection channel) {
+        for (int i = 0; i < 6; ++i) {
+            auto frame = channel.readFrame(kIdleTimeout);
+            if (!frame) {
+                break;
+            }
+            if (!channel.writeFrame(frame.value(), kIdleTimeout)) {
+                break;
+            }
+        }
+        channel.close();
+    });
+    REQUIRE(listener.start().has_value());
+
+    // Invalid progressIdleTimeout (> sessionTimeout or negative) must fail closed on both
+    // p2pConnect and P2pListener::start.
+    for (const auto badTimeout : {250ms, -1ms}) {
+        auto badClient = yams::daemon::p2p::p2pConnect(
+            P2pClientOptions{.host = "127.0.0.1",
+                             .port = listener.boundPort(),
+                             .identity = identity("client-node", clientKey.value()),
+                             .expectedPeerPin = serverPin.value(),
+                             .connectTimeout = 1s,
+                             .handshakeTimeout = 1s,
+                             .sessionTimeout = 200ms,
+                             .progressIdleTimeout = badTimeout});
+        REQUIRE_FALSE(badClient.has_value());
+        CHECK(badClient.error().code == yams::ErrorCode::InvalidArgument);
+
+        P2pListener badListener(
+            P2pListener::Options{.host = "127.0.0.1",
+                                 .port = 0,
+                                 .identity = identity("server-node", serverKey.value()),
+                                 .allowedPeerPins = {clientPin.value()},
+                                 .handshakeTimeout = 1s,
+                                 .sessionTimeout = 200ms,
+                                 .progressIdleTimeout = badTimeout,
+                                 .maxConcurrentSessions = 1});
+        badListener.setHandler([](P2pConnection) {});
+        auto started = badListener.start();
+        REQUIRE_FALSE(started.has_value());
+        CHECK(started.error().code == yams::ErrorCode::InvalidArgument);
+    }
+
+    auto client = yams::daemon::p2p::p2pConnect(
+        P2pClientOptions{.host = "127.0.0.1",
+                         .port = listener.boundPort(),
+                         .identity = identity("client-node", clientKey.value()),
+                         .expectedPeerPin = serverPin.value(),
+                         .connectTimeout = 1s,
+                         .handshakeTimeout = 1s,
+                         .sessionTimeout = kHardCap,
+                         .progressIdleTimeout = kIdleTimeout});
+    REQUIRE(client.has_value());
+
+    // Stream 6 frames spaced 90ms apart (total ~450ms > 350ms idle timeout, under 3s hard cap).
+    // Active progress must extend the idle deadline instead of expiring at 350ms.
+    for (int i = 0; i < 6; ++i) {
+        const std::string payload = "frame-" + std::to_string(i);
+        const std::vector<std::byte> bytes(
+            reinterpret_cast<const std::byte*>(payload.data()),
+            reinterpret_cast<const std::byte*>(payload.data() + payload.size()));
+        auto wr = client.value().writeFrame(bytes, kIdleTimeout);
+        INFO("frame " << i << " write error: " << (wr ? "ok" : wr.error().message));
+        REQUIRE(wr.has_value());
+        auto rd = client.value().readFrame(kIdleTimeout);
+        INFO("frame " << i << " read error: " << (rd ? "ok" : rd.error().message));
+        REQUIRE(rd.has_value());
+        CHECK(rd.value() == bytes);
+        if (i + 1 < 6) {
+            std::this_thread::sleep_for(90ms);
+        }
+    }
+
+    client.value().close();
+    listener.stop();
+}
+
+TEST_CASE("P2P TLS progressIdleTimeout expires silent peers and still enforces sessionTimeout cap",
+          "[daemon][p2p][tls][network][deadline]") {
+    auto serverKey = yams::memory_sync::generateWriterKeyPair();
+    auto clientKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(serverKey.has_value());
+    REQUIRE(clientKey.has_value());
+
+    const auto serverPin =
+        yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(serverKey.value().publicKeyPem);
+    const auto clientPin =
+        yams::daemon::p2p::computeSpkiPinFromPublicKeyPem(clientKey.value().publicKeyPem);
+    REQUIRE(serverPin.has_value());
+    REQUIRE(clientPin.has_value());
+
+    SECTION("silent peer expires at progressIdleTimeout well before sessionTimeout") {
+        std::promise<void> releaseServer;
+        auto releaseFuture = releaseServer.get_future();
+        P2pListener listener(
+            P2pListener::Options{.host = "127.0.0.1",
+                                 .port = 0,
+                                 .identity = identity("server-node", serverKey.value()),
+                                 .allowedPeerPins = {clientPin.value()},
+                                 .handshakeTimeout = 1s,
+                                 .sessionTimeout = 5s,
+                                 .maxConcurrentSessions = 1});
+        listener.setHandler([&](P2pConnection channel) {
+            releaseFuture.wait_for(3s);
+            channel.close();
+        });
+        REQUIRE(listener.start().has_value());
+
+        auto client = yams::daemon::p2p::p2pConnect(
+            P2pClientOptions{.host = "127.0.0.1",
+                             .port = listener.boundPort(),
+                             .identity = identity("client-node", clientKey.value()),
+                             .expectedPeerPin = serverPin.value(),
+                             .connectTimeout = 1s,
+                             .handshakeTimeout = 1s,
+                             .sessionTimeout = 5s,
+                             .progressIdleTimeout = 200ms});
+        REQUIRE(client.has_value());
+
+        const auto started = std::chrono::steady_clock::now();
+        auto rd = client.value().readFrame(2s);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        REQUIRE_FALSE(rd.has_value());
+        CHECK(rd.error().code == yams::ErrorCode::Timeout);
+        CHECK(elapsed < 2s);
+
+        client.value().close();
+        releaseServer.set_value();
+        listener.stop();
+    }
+
+    SECTION("continuous frame progress still expires at absolute sessionTimeout hard cap") {
+        P2pListener listener(
+            P2pListener::Options{.host = "127.0.0.1",
+                                 .port = 0,
+                                 .identity = identity("server-node", serverKey.value()),
+                                 .allowedPeerPins = {clientPin.value()},
+                                 .handshakeTimeout = 1s,
+                                 .sessionTimeout = 5s,
+                                 .maxConcurrentSessions = 1});
+        listener.setHandler([](P2pConnection channel) {
+            while (auto frame = channel.readFrame(1s)) {
+                if (!channel.writeFrame(frame.value(), 1s)) {
+                    break;
+                }
+            }
+            channel.close();
+        });
+        REQUIRE(listener.start().has_value());
+
+        auto client = yams::daemon::p2p::p2pConnect(
+            P2pClientOptions{.host = "127.0.0.1",
+                             .port = listener.boundPort(),
+                             .identity = identity("client-node", clientKey.value()),
+                             .expectedPeerPin = serverPin.value(),
+                             .connectTimeout = 1s,
+                             .handshakeTimeout = 1s,
+                             .sessionTimeout = 450ms,
+                             .progressIdleTimeout = 250ms});
+        REQUIRE(client.has_value());
+
+        bool observedHardCap = false;
+        yams::ErrorCode code = yams::ErrorCode::InvalidState;
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            auto wr = client.value().writeFrame(bytes("tick"), 1s);
+            if (!wr) {
+                observedHardCap = true;
+                code = wr.error().code;
+                break;
+            }
+            auto rd = client.value().readFrame(1s);
+            if (!rd) {
+                observedHardCap = true;
+                code = rd.error().code;
+                break;
+            }
+            std::this_thread::sleep_for(30ms);
+        }
+        REQUIRE(observedHardCap);
+        CHECK(code == yams::ErrorCode::Timeout);
+
+        client.value().close();
+        listener.stop();
+    }
+}

@@ -125,6 +125,10 @@ struct P2pClientOptions {
     /// One absolute deadline applied to TLS handshake and all framed I/O. Handler work between
     /// I/O calls remains cooperative and must retain its own bounded local operations.
     std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
+    /// Optional idle deadline extended after each complete frame read/write, strictly clamped
+    /// by `sessionTimeout`. Zero (default) disables idle extension and uses `sessionTimeout`
+    /// directly as the single absolute deadline.
+    std::chrono::milliseconds progressIdleTimeout{0};
 };
 
 Result<P2pConnection> p2pConnect(P2pClientOptions options);
@@ -147,6 +151,9 @@ public:
         /// One absolute deadline applied to TLS handshake and all framed I/O. Handler work between
         /// I/O calls remains cooperative and must retain its own bounded local operations.
         std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
+        /// Optional idle deadline extended after each complete frame read/write, strictly clamped
+        /// by `sessionTimeout`. Zero (default) disables idle extension.
+        std::chrono::milliseconds progressIdleTimeout{0};
         /// TCP connections allowed to perform the unauthenticated TLS handshake.
         std::size_t maxConcurrentHandshakes{32};
         /// Mutually authenticated connections allowed into the session handler.

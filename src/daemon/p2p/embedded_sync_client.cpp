@@ -77,6 +77,7 @@ EmbeddedSyncClient::create(EmbeddedSyncClientOptions options) {
         .reconnectInterval = std::chrono::seconds(60),
         .timeout = options.timeout,
         .sessionTimeout = options.sessionTimeout,
+        .progressIdleTimeout = std::min(options.progressIdleTimeout, options.sessionTimeout),
         .roleMode = P2pRoleMode::ClientOnly,
         .clientOnly = true,
         .onDeviceOnly = options.onDeviceOnly,
