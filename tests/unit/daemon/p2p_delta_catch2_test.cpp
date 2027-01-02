@@ -172,6 +172,10 @@ PeerHandshakeConfig handshakeConfig(std::string nodeId, MemorySyncService& servi
         .localQuarantinedWriters = state.quarantinedWriters,
         .resolveLocalCommitment =
             [&service](std::uint64_t counter) { return service.localHistoryCommitmentAt(counter); },
+        .resolveWriterCommitment =
+            [&service](std::string_view writerId, std::uint64_t counter) {
+                return service.historyCommitmentAt(writerId, counter);
+            },
         .resolveLocalWindow =
             [&service](std::uint64_t peerCounter, std::size_t maxRecords,
                        std::size_t maxWireBytes) {
@@ -244,9 +248,11 @@ ExchangePair runExchange(MemorySyncService& clientService, MemorySyncService& se
     clientConfig.maxWriterWindowBytes = exchangeOptions.maxWireBytesPerSession;
     auto clientHandshake =
         yams::daemon::p2p::initiatePeerHandshake(channel.value(), clientConfig, clientTrust);
-    REQUIRE(clientHandshake.has_value());
-    auto clientResult = yams::daemon::p2p::initiateDeltaExchange(
-        channel.value(), clientService, clientHandshake.value(), exchangeOptions);
+    yams::Result<DeltaExchangeStats> clientResult =
+        clientHandshake
+            ? yams::daemon::p2p::initiateDeltaExchange(channel.value(), clientService,
+                                                       clientHandshake.value(), exchangeOptions)
+            : yams::Result<DeltaExchangeStats>{clientHandshake.error()};
     REQUIRE(serverFuture.wait_for(5s) == std::future_status::ready);
     auto serverResult = serverFuture.get();
     listener.stop();
@@ -1206,5 +1212,396 @@ TEST_CASE("direct P2P delta stream rejects non-string control JSON fields withou
                                                                   handshake, options);
         REQUIRE_FALSE(result.has_value());
         CHECK(result.error().code == yams::ErrorCode::ValidationError);
+    }
+}
+
+TEST_CASE("direct P2P self-history rehydration recovers wiped local op-store from pinned peer",
+          "[daemon][p2p][delta][rehydration]") {
+    auto clientKey = yams::memory_sync::generateWriterKeyPair();
+    auto serverKey = yams::memory_sync::generateWriterKeyPair();
+    REQUIRE(clientKey.has_value());
+    REQUIRE(serverKey.has_value());
+
+    const std::vector<yams::memory_sync::TrustedWriterKey> trusted{
+        {.writerId = "client-node",
+         .keyId = "client-k1",
+         .publicKeyPem = clientKey.value().publicKeyPem},
+        {.writerId = "server-node",
+         .keyId = "server-k1",
+         .publicKeyPem = serverKey.value().publicKeyPem}};
+
+    auto makeService = [&](std::string nodeId, std::string keyId,
+                           const yams::memory_sync::WriterKeyPair& kp) {
+        return std::make_unique<MemorySyncService>(
+            std::make_unique<InMemoryBackend>(),
+            MemorySyncConfig{nodeId,
+                             60'000,
+                             "wire-delta-corpus",
+                             1,
+                             {},
+                             false,
+                             writerAuth(nodeId, keyId, kp, trusted)});
+    };
+
+    auto client = makeService("client-node", "client-k1", clientKey.value());
+    auto server = makeService("server-node", "server-k1", serverKey.value());
+
+    REQUIRE(client->publish("notes/a", bytes("alpha")).has_value());
+    REQUIRE(client->publish("notes/b", bytes("beta")).has_value());
+    REQUIRE(client->publish("notes/c", bytes("gamma")).has_value());
+    REQUIRE(server->publish("notes/srv", bytes("from-server")).has_value());
+
+    InMemoryPeerTrustStore clientTrust;
+    InMemoryPeerTrustStore serverTrust;
+    auto initial = runExchange(*client, *server, clientKey.value(), serverKey.value(), clientTrust,
+                               serverTrust, /*allowFirstContact=*/true);
+    REQUIRE(initial.client.has_value());
+    REQUIRE(initial.server.has_value());
+    REQUIRE(server->currentVersion().get("client-node") == 3);
+
+    SECTION("wiped client op-store (L=0 < P=3) rehydrates signed self-history and resumes writes") {
+        // Same identity key + same pinned trust store, brand-new empty op-store (L = 0).
+        auto wipedClient = makeService("client-node", "client-k1", clientKey.value());
+        REQUIRE(wipedClient->currentVersion().get("client-node") == 0);
+
+        auto rehydrate = runExchange(*wipedClient, *server, clientKey.value(), serverKey.value(),
+                                     clientTrust, serverTrust, /*allowFirstContact=*/false);
+        INFO("client error: " << (rehydrate.client ? "ok" : rehydrate.client.error().message));
+        INFO("server error: " << (rehydrate.server ? "ok" : rehydrate.server.error().message));
+        REQUIRE(rehydrate.client.has_value());
+        REQUIRE(rehydrate.server.has_value());
+        CHECK(wipedClient->currentVersion().get("client-node") == 3);
+        CHECK(wipedClient->currentVersion().get("server-node") == 1);
+        auto restored = wipedClient->readCached("notes/c");
+        REQUIRE(restored.has_value());
+        CHECK(text(restored.value()) == "gamma");
+
+        // Next local write mints counter 4 and syncs cleanly without epoch bump or re-pairing.
+        REQUIRE(wipedClient->publish("notes/d", bytes("delta")).has_value());
+        CHECK(wipedClient->currentVersion().get("client-node") == 4);
+        auto followup = runExchange(*wipedClient, *server, clientKey.value(), serverKey.value(),
+                                    clientTrust, serverTrust, /*allowFirstContact=*/false);
+        REQUIRE(followup.client.has_value());
+        REQUIRE(followup.server.has_value());
+        CHECK(server->currentVersion().get("client-node") == 4);
+        auto synced = server->readCached("notes/d");
+        REQUIRE(synced.has_value());
+        CHECK(text(synced.value()) == "delta");
+    }
+
+    SECTION("first-contact unpinned peer cannot trigger self-history rehydration") {
+        auto wipedClient = makeService("client-node", "client-k1", clientKey.value());
+        InMemoryPeerTrustStore freshClientTrust;
+        InMemoryPeerTrustStore freshServerTrust;
+        auto rejected = runExchange(*wipedClient, *server, clientKey.value(), serverKey.value(),
+                                    freshClientTrust, freshServerTrust,
+                                    /*allowFirstContact=*/true);
+        CHECK_FALSE(rejected.client.has_value());
+        CHECK_FALSE(rejected.server.has_value());
+        CHECK(wipedClient->currentVersion().get("client-node") == 0);
+    }
+
+    SECTION("restored backup (L=1 < P=3, matching prefix) rehydrates ops 2..3 and resumes writes") {
+        // Build a backup client that holds the exact same first op (L=1) as the server.
+        auto backupClient = makeService("client-node", "client-k1", clientKey.value());
+        yams::memory_sync::VersionVector emptyVv;
+        auto firstOpBatch = server->exportAllDeltasAfter(emptyVv, 1, {{"client-node", 1}});
+        REQUIRE(firstOpBatch.has_value());
+        REQUIRE(firstOpBatch.value().deltas.size() == 1);
+        REQUIRE(backupClient->applyDeltas(firstOpBatch.value().deltas).has_value());
+        REQUIRE(backupClient->currentVersion().get("client-node") == 1);
+
+        auto rehydrate = runExchange(*backupClient, *server, clientKey.value(), serverKey.value(),
+                                     clientTrust, serverTrust, /*allowFirstContact=*/false);
+        INFO("client error: " << (rehydrate.client ? "ok" : rehydrate.client.error().message));
+        INFO("server error: " << (rehydrate.server ? "ok" : rehydrate.server.error().message));
+        REQUIRE(rehydrate.client.has_value());
+        REQUIRE(rehydrate.server.has_value());
+        CHECK(backupClient->currentVersion().get("client-node") == 3);
+        auto restored = backupClient->readCached("notes/c");
+        REQUIRE(restored.has_value());
+        CHECK(text(restored.value()) == "gamma");
+    }
+
+    SECTION("forked local prefix (L=1 diverging from P=3) fails closed and never rehydrates") {
+        auto forkedClient = makeService("client-node", "client-k1", clientKey.value());
+        REQUIRE(forkedClient->publish("notes/fork", bytes("equivocated-op-1")).has_value());
+        REQUIRE(forkedClient->currentVersion().get("client-node") == 1);
+
+        auto rejected = runExchange(*forkedClient, *server, clientKey.value(), serverKey.value(),
+                                    clientTrust, serverTrust, /*allowFirstContact=*/false);
+        CHECK_FALSE(rejected.client.has_value());
+        CHECK_FALSE(rejected.server.has_value());
+        CHECK(forkedClient->currentVersion().get("client-node") == 1);
+    }
+
+    SECTION("tampered peer-delivered self ops fail closed without self-quarantine") {
+        auto wipedClient = makeService("client-node", "client-k1", clientKey.value());
+        // Export client-node's real ops 1..3 from server, then tamper with op 2's payload
+        // so the hash chain / Ed25519 signature fails verification on wipedClient.
+        yams::memory_sync::VersionVector emptyVv;
+        auto batch = server->exportAllDeltasAfter(emptyVv, 8, {{"client-node", 3}});
+        REQUIRE(batch.has_value());
+        REQUIRE(batch.value().deltas.size() == 3);
+        batch.value().deltas[1].payload = bytes("forged-by-compromised-peer");
+
+        // Frame the tampered batch directly into receiveAllDeltas.
+        std::vector<std::byte> frames;
+        auto appendFrame = [&](const nlohmann::json& j) {
+            const auto s = j.dump();
+            const auto len = static_cast<std::uint32_t>(s.size());
+            frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+            frames.push_back(static_cast<std::byte>(len & 0xffu));
+            for (char ch : s) {
+                frames.push_back(static_cast<std::byte>(ch));
+            }
+        };
+        auto appendRaw = [&](std::span<const std::byte> data) {
+            const auto len = static_cast<std::uint32_t>(data.size());
+            frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+            frames.push_back(static_cast<std::byte>(len & 0xffu));
+            frames.insert(frames.end(), data.begin(), data.end());
+        };
+
+        appendFrame(nlohmann::json{
+            {"type", "delta_batch"}, {"count", batch.value().deltas.size()}, {"has_more", false}});
+        for (const auto& d : batch.value().deltas) {
+            appendFrame(nlohmann::json{{"type", "delta_record"},
+                                       {"logical_key", d.logicalKey},
+                                       {"record", d.record},
+                                       {"payload_size", d.payload.size()}});
+            if (!d.payload.empty()) {
+                appendRaw(d.payload);
+            }
+        }
+
+        const auto serverState = server->replicationState();
+        yams::daemon::p2p::PeerHandshakeResult handshake;
+        handshake.peerNodeId = "server-node";
+        handshake.peerVersion.observe("client-node", 3);
+        handshake.peerSeen = handshake.peerVersion.counters();
+        handshake.peerCommitments["client-node"] = serverState.commitments.at("client-node");
+        handshake.peerPrefixCounter = 0;
+        handshake.peerPrefixVerified = true;
+        handshake.peerPrefixMatches = true;
+        handshake.selfRehydrationNeeded = true;
+
+        yams::daemon::p2p::detail::BufferFrameSource source(frames);
+        const DeltaExchangeOptions opts{.maxDeltasPerBatch = 16, .maxBatches = 4, .timeout = 3s};
+        auto res = yams::daemon::p2p::detail::receiveAllDeltas(source, "client-node", *wipedClient,
+                                                               handshake, opts);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(wipedClient->currentVersion().get("client-node") == 0);
+        // TLA+ NeverSelfQuarantine: localNodeId must NEVER be quarantined by a lying peer.
+        CHECK_FALSE(wipedClient->replicationState().quarantinedWriters.contains("client-node"));
+    }
+
+    SECTION("allowThirdPartyForwarding=true rejects peer-sent localNodeId delta without "
+            "self-quarantine when selfRehydrationNeeded=false") {
+        yams::memory_sync::VersionVector emptyVv;
+        auto batch = server->exportAllDeltasAfter(emptyVv, 1, {{"client-node", 1}});
+        REQUIRE(batch.has_value());
+        REQUIRE(batch.value().deltas.size() == 1);
+        batch.value().deltas[0].payload = bytes("tampered-self-delta");
+
+        std::vector<std::byte> frames;
+        auto appendFrame = [&](const nlohmann::json& j) {
+            const auto s = j.dump();
+            const auto len = static_cast<std::uint32_t>(s.size());
+            frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+            frames.push_back(static_cast<std::byte>(len & 0xffu));
+            for (char ch : s) {
+                frames.push_back(static_cast<std::byte>(ch));
+            }
+        };
+        auto appendRaw = [&](std::span<const std::byte> data) {
+            const auto len = static_cast<std::uint32_t>(data.size());
+            frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+            frames.push_back(static_cast<std::byte>(len & 0xffu));
+            frames.insert(frames.end(), data.begin(), data.end());
+        };
+        appendFrame(nlohmann::json{{"type", "delta_batch"}, {"count", 1}, {"has_more", false}});
+        const auto& d = batch.value().deltas[0];
+        appendFrame(nlohmann::json{{"type", "delta_record"},
+                                   {"logical_key", d.logicalKey},
+                                   {"record", d.record},
+                                   {"payload_size", d.payload.size()}});
+        appendRaw(d.payload);
+
+        yams::daemon::p2p::PeerHandshakeResult handshake;
+        handshake.peerNodeId = "server-node";
+        handshake.peerPrefixVerified = true;
+        handshake.peerPrefixMatches = true;
+        handshake.selfRehydrationNeeded = false;
+
+        yams::daemon::p2p::detail::BufferFrameSource source(frames);
+        const DeltaExchangeOptions fwdOpts{.maxDeltasPerBatch = 16,
+                                           .maxBatches = 4,
+                                           .timeout = 3s,
+                                           .allowThirdPartyForwarding = true};
+        auto res = yams::daemon::p2p::detail::receiveAllDeltas(source, "client-node", *client,
+                                                               handshake, fwdOpts);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == yams::ErrorCode::Unauthorized);
+        CHECK_FALSE(client->replicationState().quarantinedWriters.contains("client-node"));
+    }
+
+    SECTION("bounded multi-session rehydration converges when P - L and peer ops exceed "
+            "maxDeltasPerSession") {
+        // Add 2 more client ops (total P=5) and 2 more server ops (total 3), then sync.
+        REQUIRE(client->publish("notes/d", bytes("delta")).has_value());
+        REQUIRE(client->publish("notes/e", bytes("epsilon")).has_value());
+        REQUIRE(server->publish("notes/srv2", bytes("srv2")).has_value());
+        REQUIRE(server->publish("notes/srv3", bytes("srv3")).has_value());
+        auto synced = runExchange(*client, *server, clientKey.value(), serverKey.value(),
+                                  clientTrust, serverTrust, /*allowFirstContact=*/false);
+        REQUIRE(synced.client.has_value());
+        REQUIRE(synced.server.has_value());
+        REQUIRE(server->currentVersion().get("client-node") == 5);
+        REQUIRE(server->currentVersion().get("server-node") == 3);
+
+        auto wipedClient = makeService("client-node", "client-k1", clientKey.value());
+        const DeltaExchangeOptions boundedOpts{
+            .maxDeltasPerBatch = 1, .maxBatches = 4, .maxDeltasPerSession = 2, .timeout = 3s};
+
+        for (int round = 0; round < 6; ++round) {
+            if (wipedClient->currentVersion().get("client-node") == 5 &&
+                wipedClient->currentVersion().get("server-node") == 3) {
+                break;
+            }
+            auto step =
+                runExchange(*wipedClient, *server, clientKey.value(), serverKey.value(),
+                            clientTrust, serverTrust, /*allowFirstContact=*/false, boundedOpts);
+            INFO("round " << round
+                          << " client: " << (step.client ? "ok" : step.client.error().message));
+            INFO("round " << round
+                          << " server: " << (step.server ? "ok" : step.server.error().message));
+            REQUIRE(step.client.has_value());
+            REQUIRE(step.server.has_value());
+        }
+        CHECK(wipedClient->currentVersion().get("client-node") == 5);
+        CHECK(wipedClient->currentVersion().get("server-node") == 3);
+        auto restored = wipedClient->readCached("notes/e");
+        REQUIRE(restored.has_value());
+        CHECK(text(restored.value()) == "epsilon");
+    }
+
+    SECTION("acceptor (server) wiped op-store rehydrates from pinned initiator (client)") {
+        auto wipedServer = makeService("server-node", "server-k1", serverKey.value());
+        REQUIRE(wipedServer->currentVersion().get("server-node") == 0);
+
+        auto rehydrate = runExchange(*client, *wipedServer, clientKey.value(), serverKey.value(),
+                                     clientTrust, serverTrust, /*allowFirstContact=*/false);
+        INFO("client error: " << (rehydrate.client ? "ok" : rehydrate.client.error().message));
+        INFO("server error: " << (rehydrate.server ? "ok" : rehydrate.server.error().message));
+        REQUIRE(rehydrate.client.has_value());
+        REQUIRE(rehydrate.server.has_value());
+        CHECK(wipedServer->currentVersion().get("server-node") == 1);
+        CHECK(wipedServer->currentVersion().get("client-node") == 3);
+        auto restored = wipedServer->readCached("notes/srv");
+        REQUIRE(restored.has_value());
+        CHECK(text(restored.value()) == "from-server");
+    }
+
+    SECTION("omitted self ops when selfRehydrationNeeded=true fail closed") {
+        auto wipedClient = makeService("client-node", "client-k1", clientKey.value());
+        std::vector<std::byte> frames;
+        const std::string emptyBatch = R"({"type":"delta_batch","count":0,"has_more":false})";
+        const auto len = static_cast<std::uint32_t>(emptyBatch.size());
+        frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+        frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+        frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+        frames.push_back(static_cast<std::byte>(len & 0xffu));
+        for (char ch : emptyBatch) {
+            frames.push_back(static_cast<std::byte>(ch));
+        }
+
+        const auto serverState = server->replicationState();
+        yams::daemon::p2p::PeerHandshakeResult handshake;
+        handshake.peerNodeId = "server-node";
+        handshake.peerVersion.observe("client-node", 3);
+        handshake.peerSeen = handshake.peerVersion.counters();
+        handshake.peerCommitments["client-node"] = serverState.commitments.at("client-node");
+        handshake.peerPrefixVerified = true;
+        handshake.peerPrefixMatches = true;
+        handshake.selfRehydrationNeeded = true;
+
+        yams::daemon::p2p::detail::BufferFrameSource source(frames);
+        const DeltaExchangeOptions opts{.maxDeltasPerBatch = 16, .maxBatches = 4, .timeout = 3s};
+        auto res = yams::daemon::p2p::detail::receiveAllDeltas(source, "client-node", *wipedClient,
+                                                               handshake, opts);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(wipedClient->currentVersion().get("client-node") == 0);
+    }
+
+    SECTION("bounded partial rehydration rejects 1 valid self op + 1 tampered peer op") {
+        auto wipedClient = makeService("client-node", "client-k1", clientKey.value());
+        yams::memory_sync::VersionVector emptyVv;
+        auto selfBatch = server->exportAllDeltasAfter(emptyVv, 1, {{"client-node", 1}});
+        auto peerBatch = server->exportAllDeltasAfter(emptyVv, 1, {{"server-node", 1}});
+        REQUIRE(selfBatch.has_value());
+        REQUIRE(peerBatch.has_value());
+        REQUIRE(selfBatch.value().deltas.size() == 1);
+        REQUIRE(peerBatch.value().deltas.size() == 1);
+        peerBatch.value().deltas[0].payload = bytes("tampered-peer-op");
+
+        std::vector<std::byte> frames;
+        auto appendFrame = [&](const nlohmann::json& j) {
+            const auto s = j.dump();
+            const auto len = static_cast<std::uint32_t>(s.size());
+            frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+            frames.push_back(static_cast<std::byte>(len & 0xffu));
+            for (char ch : s) {
+                frames.push_back(static_cast<std::byte>(ch));
+            }
+        };
+        auto appendRaw = [&](std::span<const std::byte> data) {
+            const auto len = static_cast<std::uint32_t>(data.size());
+            frames.push_back(static_cast<std::byte>((len >> 24) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 16) & 0xffu));
+            frames.push_back(static_cast<std::byte>((len >> 8) & 0xffu));
+            frames.push_back(static_cast<std::byte>(len & 0xffu));
+            frames.insert(frames.end(), data.begin(), data.end());
+        };
+
+        appendFrame(nlohmann::json{{"type", "delta_batch"}, {"count", 2}, {"has_more", false}});
+        for (const auto* d : {&selfBatch.value().deltas[0], &peerBatch.value().deltas[0]}) {
+            appendFrame(nlohmann::json{{"type", "delta_record"},
+                                       {"logical_key", d->logicalKey},
+                                       {"record", d->record},
+                                       {"payload_size", d->payload.size()}});
+            if (!d->payload.empty()) {
+                appendRaw(d->payload);
+            }
+        }
+
+        const auto serverState = server->replicationState();
+        yams::daemon::p2p::PeerHandshakeResult handshake;
+        handshake.peerNodeId = "server-node";
+        handshake.peerVersion.observe("client-node", 3);
+        handshake.peerVersion.observe("server-node",
+                                      2); // triggers boundedPeerPartialDuringRehydration
+        handshake.peerSeen = handshake.peerVersion.counters();
+        handshake.peerCommitments["client-node"] = serverState.commitments.at("client-node");
+        handshake.peerPrefixVerified = true;
+        handshake.peerPrefixMatches = true;
+        handshake.selfRehydrationNeeded = true;
+
+        yams::daemon::p2p::detail::BufferFrameSource source(frames);
+        const DeltaExchangeOptions opts{.maxDeltasPerBatch = 16, .maxBatches = 4, .timeout = 3s};
+        auto res = yams::daemon::p2p::detail::receiveAllDeltas(source, "client-node", *wipedClient,
+                                                               handshake, opts);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == yams::ErrorCode::Unauthorized);
     }
 }

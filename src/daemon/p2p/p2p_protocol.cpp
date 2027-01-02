@@ -258,10 +258,19 @@ Result<WireWriterPoint> parseWriterPoint(const Json& json, std::string_view expe
 }
 
 bool requiresFullBootstrapWindow(const WireState& source, const WireState& receiver,
-                                 std::string_view sourceNodeId) {
+                                 std::string_view sourceNodeId,
+                                 std::string_view receiverNodeId = {},
+                                 bool allowRehydrationWithoutBootstrap = false) {
     return receiver.version.empty() &&
            std::ranges::any_of(source.version.counters(), [&](const auto& entry) {
-               return entry.first != sourceNodeId && entry.second != 0;
+               if (entry.first == sourceNodeId || entry.second == 0) {
+                   return false;
+               }
+               if (allowRehydrationWithoutBootstrap && !receiverNodeId.empty() &&
+                   entry.first == receiverNodeId) {
+                   return false;
+               }
+               return true;
            });
 }
 
@@ -308,23 +317,56 @@ resolveLocalWriterCommitment(const PeerHandshakeConfig& config, std::uint64_t co
 
 Result<WireWriterPoint> makeLocalWindowFrontier(const PeerHandshakeConfig& config,
                                                 const WireState& peerState,
-                                                const WireHello& peerHello) {
+                                                const WireHello& peerHello,
+                                                bool allowSelfRehydration = false,
+                                                bool allowPeerRehydration = false) {
     const auto localCounter = config.localVersion.get(config.nodeId);
     const auto peerCounter = peerState.version.get(config.nodeId);
     if (peerCounter > localCounter) {
-        return Error{ErrorCode::ValidationError,
-                     "peer writer watermark is ahead of authenticated local history"};
+        if (!allowSelfRehydration) {
+            return Error{ErrorCode::ValidationError,
+                         "peer writer watermark is ahead of authenticated local history"};
+        }
+        if (localCounter == 0) {
+            return WireWriterPoint{.writerId = config.nodeId};
+        }
+        auto commitment = resolveLocalWriterCommitment(config, localCounter, localCounter,
+                                                       "self-rehydration window");
+        if (!commitment) {
+            return commitment.error();
+        }
+        return WireWriterPoint{.writerId = config.nodeId,
+                               .counter = localCounter,
+                               .digest = std::move(commitment.value().digest)};
     }
     WireState localState{.version = config.localVersion,
                          .seen = config.localVersion.counters(),
                          .commitments = config.localCommitments,
                          .quarantinedWriters = config.localQuarantinedWriters};
-    const bool fullBootstrap = requiresFullBootstrapWindow(localState, peerState, config.nodeId);
+    const bool peerNeedsRehydration =
+        allowPeerRehydration &&
+        peerState.version.get(peerHello.nodeId) < config.localVersion.get(peerHello.nodeId);
+    const bool fullBootstrap = requiresFullBootstrapWindow(localState, peerState, config.nodeId,
+                                                           peerHello.nodeId, peerNeedsRehydration);
     const auto negotiatedRecords = std::min(config.maxWriterAdvance, peerHello.maxWriterAdvance);
     const auto negotiatedBytes =
         std::min(config.maxWriterWindowBytes, peerHello.maxWriterWindowBytes);
-    auto counter =
-        boundedWriterCounter(peerCounter, localCounter, negotiatedRecords, fullBootstrap);
+    const auto rehydrateRemaining =
+        peerNeedsRehydration
+            ? (config.localVersion.get(peerHello.nodeId) - peerState.version.get(peerHello.nodeId))
+            : 0;
+    const auto effectiveRecords = [&]() -> std::size_t {
+        if (!peerNeedsRehydration) {
+            return negotiatedRecords;
+        }
+        if (rehydrateRemaining < negotiatedRecords) {
+            return negotiatedRecords - rehydrateRemaining;
+        }
+        // Reserve half the session budget (at least 1 when negotiatedRecords >= 2) for local
+        // writer ops so causally-dependent rehydrated self ops are always unlocked.
+        return negotiatedRecords >= 2 ? (negotiatedRecords / 2) : 0;
+    }();
+    auto counter = boundedWriterCounter(peerCounter, localCounter, effectiveRecords, fullBootstrap);
     if (!fullBootstrap && counter > peerCounter) {
         const auto frozenRecords = static_cast<std::size_t>(counter - peerCounter);
         auto selected = config.resolveLocalWindow(peerCounter, frozenRecords, negotiatedBytes);
@@ -372,25 +414,59 @@ WireState replaceWriterFrontier(WireState state, const WireWriterPoint& frontier
 
 Result<WireState> validatePeerWindowFrontier(const PeerHandshakeConfig& config,
                                              const WireState& peerState, const WireHello& peerHello,
-                                             const WireWriterPoint& frontier) {
+                                             const WireWriterPoint& frontier,
+                                             bool allowPeerRehydration = false,
+                                             bool allowSelfRehydration = false) {
     if (frontier.writerId != peerHello.nodeId) {
         return Error{ErrorCode::Unauthorized, "p2p writer-window identity differs from TLS peer"};
     }
     const auto sourceCounter = peerState.version.get(peerHello.nodeId);
     const auto receiverCounter = config.localVersion.get(peerHello.nodeId);
     if (receiverCounter > sourceCounter) {
-        return Error{ErrorCode::ValidationError,
-                     "peer writer frontier rolls back local durable history"};
+        if (!allowPeerRehydration) {
+            return Error{ErrorCode::ValidationError,
+                         "peer writer frontier rolls back local durable history"};
+        }
+        if (frontier.counter != sourceCounter) {
+            return Error{ErrorCode::ValidationError,
+                         "rehydrating peer writer-window must match its advertised watermark"};
+        }
+        if (sourceCounter != 0) {
+            const auto full = peerState.commitments.find(peerHello.nodeId);
+            if (full == peerState.commitments.end() || full->second.digest != frontier.digest) {
+                return Error{ErrorCode::HashMismatch,
+                             "rehydrating peer writer-window differs from its advertised state"};
+            }
+        }
+        return replaceWriterFrontier(peerState, frontier);
     }
     WireState receiver{.version = config.localVersion,
                        .seen = config.localVersion.counters(),
                        .commitments = config.localCommitments,
                        .quarantinedWriters = config.localQuarantinedWriters};
-    const bool fullBootstrap = requiresFullBootstrapWindow(peerState, receiver, peerHello.nodeId);
+    const bool selfNeedsRehydration =
+        allowSelfRehydration &&
+        config.localVersion.get(config.nodeId) < peerState.version.get(config.nodeId);
+    const bool fullBootstrap = requiresFullBootstrapWindow(peerState, receiver, peerHello.nodeId,
+                                                           config.nodeId, selfNeedsRehydration);
     const auto negotiatedRecords = std::min(config.maxWriterAdvance, peerHello.maxWriterAdvance);
+    const auto rehydrateRemaining =
+        selfNeedsRehydration
+            ? (peerState.version.get(config.nodeId) - config.localVersion.get(config.nodeId))
+            : 0;
+    const auto effectiveRecords = [&]() -> std::size_t {
+        if (!selfNeedsRehydration) {
+            return negotiatedRecords;
+        }
+        if (rehydrateRemaining < negotiatedRecords) {
+            return negotiatedRecords - rehydrateRemaining;
+        }
+        return negotiatedRecords >= 2 ? (negotiatedRecords / 2) : 0;
+    }();
     const auto maximumCounter =
-        boundedWriterCounter(receiverCounter, sourceCounter, negotiatedRecords, fullBootstrap);
-    const bool exactRequired = fullBootstrap || sourceCounter <= receiverCounter;
+        boundedWriterCounter(receiverCounter, sourceCounter, effectiveRecords, fullBootstrap);
+    const bool exactRequired =
+        fullBootstrap || sourceCounter <= receiverCounter || effectiveRecords == 0;
     if ((exactRequired && frontier.counter != maximumCounter) ||
         (!exactRequired &&
          (frontier.counter <= receiverCounter || frontier.counter > maximumCounter))) {
@@ -408,15 +484,29 @@ Result<WireState> validatePeerWindowFrontier(const PeerHandshakeConfig& config,
 }
 
 Result<WireWriterPoint> makeLocalHistoryProof(const PeerHandshakeConfig& config,
-                                              const WireState& peerState) {
+                                              const WireState& peerState,
+                                              bool allowSelfRehydration = false) {
     const auto requestedCounter = peerState.version.get(config.nodeId);
     if (requestedCounter == 0) {
         return WireWriterPoint{.writerId = config.nodeId};
     }
     const auto localCounter = config.localVersion.get(config.nodeId);
     if (requestedCounter > localCounter) {
-        return Error{ErrorCode::ValidationError,
-                     "peer history is ahead of the authenticated local writer"};
+        if (!allowSelfRehydration) {
+            return Error{ErrorCode::ValidationError,
+                         "peer history is ahead of the authenticated local writer"};
+        }
+        if (localCounter == 0) {
+            return WireWriterPoint{.writerId = config.nodeId};
+        }
+        auto commitment = resolveLocalWriterCommitment(config, localCounter, localCounter,
+                                                       "self-rehydration prefix proof");
+        if (!commitment) {
+            return commitment.error();
+        }
+        return WireWriterPoint{.writerId = config.nodeId,
+                               .counter = localCounter,
+                               .digest = std::move(commitment.value().digest)};
     }
     auto commitment =
         resolveLocalWriterCommitment(config, requestedCounter, localCounter, "history proof");
@@ -428,20 +518,43 @@ Result<WireWriterPoint> makeLocalHistoryProof(const PeerHandshakeConfig& config,
                            .digest = std::move(commitment.value().digest)};
 }
 
-Result<ValidatedHistoryProof> validatePeerHistoryProof(const Json& json,
-                                                       const PeerHandshakeConfig& config,
-                                                       std::string_view peerNodeId) {
+Result<ValidatedHistoryProof>
+validatePeerHistoryProof(const Json& json, const PeerHandshakeConfig& config,
+                         std::string_view peerNodeId,
+                         std::optional<std::uint64_t> peerSourceCounter = std::nullopt,
+                         bool allowPeerRehydration = false) {
     auto proof = parseWriterPoint(json, "history_proof");
     if (!proof) {
         return proof.error();
     }
-    const auto expectedCounter = config.localVersion.get(std::string(peerNodeId));
+    const auto localCounter = config.localVersion.get(std::string(peerNodeId));
+    const bool rehydratingPeer =
+        allowPeerRehydration && peerSourceCounter.has_value() && *peerSourceCounter < localCounter;
+    const auto expectedCounter = rehydratingPeer ? *peerSourceCounter : localCounter;
     if (proof.value().writerId != peerNodeId || proof.value().counter != expectedCounter) {
         return Error{ErrorCode::ValidationError,
                      "peer history proof does not match authenticated writer prefix"};
     }
     if (expectedCounter == 0) {
         return ValidatedHistoryProof{.proof = std::move(proof.value()), .matchesLocalPrefix = true};
+    }
+    if (rehydratingPeer) {
+        if (!config.resolveWriterCommitment) {
+            return Error{ErrorCode::InvalidState,
+                         "historical peer commitment resolver is unavailable for rehydration"};
+        }
+        auto expectedAtPrefix = config.resolveWriterCommitment(peerNodeId, expectedCounter);
+        if (!expectedAtPrefix) {
+            return expectedAtPrefix.error();
+        }
+        if (expectedAtPrefix.value().counter != expectedCounter ||
+            !memory_sync::isSha256Digest(expectedAtPrefix.value().digest)) {
+            return Error{ErrorCode::InvalidState,
+                         "local historical peer prefix commitment is inconsistent"};
+        }
+        const bool matches = expectedAtPrefix.value().digest == proof.value().digest;
+        return ValidatedHistoryProof{.proof = std::move(proof.value()),
+                                     .matchesLocalPrefix = matches};
     }
     const auto expected = config.localCommitments.find(std::string(peerNodeId));
     if (expected == config.localCommitments.end() || expected->second.counter != expectedCounter ||
@@ -592,12 +705,23 @@ Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelI
         return fail(stateRound.error());
     }
 
+    // Signed self-history rehydration is restricted strictly to already-pinned, non-quarantined
+    // peers (TLA+ NoFirstContactRollback).
+    const bool isPinnedPeer = !pendingTrust.value().firstContactPinned;
+    const bool peerNotQuarantined = !config.localQuarantinedWriters.contains(peerHello.nodeId) &&
+                                    !peerState.quarantinedWriters.contains(peerHello.nodeId) &&
+                                    !peerState.quarantinedWriters.contains(config.nodeId);
+    const bool allowSelfRehydration = isPinnedPeer && peerNotQuarantined &&
+                                      !config.localQuarantinedWriters.contains(config.nodeId);
+    const bool allowPeerRehydration = isPinnedPeer && peerNotQuarantined;
+
     // Round 3: bounded writer_window frontier exchange.
     WireWriterPoint localWindow;
     WireState boundedPeer;
     auto windowRound = exchangeRound<Role>(
         [&]() -> Result<void> {
-            auto lw = makeLocalWindowFrontier(config, peerState, peerHello);
+            auto lw = makeLocalWindowFrontier(config, peerState, peerHello, allowSelfRehydration,
+                                              allowPeerRehydration);
             if (!lw) {
                 return lw.error();
             }
@@ -613,7 +737,8 @@ Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelI
             if (!pw) {
                 return pw.error();
             }
-            auto bp = validatePeerWindowFrontier(config, peerState, peerHello, pw.value());
+            auto bp = validatePeerWindowFrontier(config, peerState, peerHello, pw.value(),
+                                                 allowPeerRehydration, allowSelfRehydration);
             if (!bp) {
                 return bp.error();
             }
@@ -633,9 +758,10 @@ Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelI
     // Round 4: history_proof exchange. First-contact peers failing prefix verification are
     // rejected BEFORE TOFU trust is committed.
     ValidatedHistoryProof peerProof;
+    const auto peerSourceCounter = peerState.version.get(peerHello.nodeId);
     auto proofRound = exchangeRound<Role>(
         [&]() -> Result<void> {
-            auto lp = makeLocalHistoryProof(config, peerState);
+            auto lp = makeLocalHistoryProof(config, peerState, allowSelfRehydration);
             if (!lp) {
                 return lp.error();
             }
@@ -646,7 +772,8 @@ Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelI
             if (!json) {
                 return json.error();
             }
-            auto pp = validatePeerHistoryProof(json.value(), config, peerHello.nodeId);
+            auto pp = validatePeerHistoryProof(json.value(), config, peerHello.nodeId,
+                                               peerSourceCounter, allowPeerRehydration);
             if (!pp) {
                 return pp.error();
             }
@@ -667,6 +794,12 @@ Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelI
     if (!trust) {
         return fail(trust.error());
     }
+    const bool selfRehydrationNeeded =
+        allowSelfRehydration &&
+        config.localVersion.get(config.nodeId) < peerState.version.get(config.nodeId);
+    const bool peerRehydrationNeeded =
+        allowPeerRehydration &&
+        peerState.version.get(peerHello.nodeId) < config.localVersion.get(peerHello.nodeId);
     return PeerHandshakeResult{.peerNodeId = identity.peerCertCn,
                                .peerSpkiPin = identity.peerSpkiPin,
                                .localVersion = std::move(boundedLocal.version),
@@ -678,7 +811,9 @@ Result<PeerHandshakeResult> runSyncHandshake(FrameSource& frames, const ChannelI
                                .peerPrefixVerified = true,
                                .peerPrefixMatches = peerProof.matchesLocalPrefix,
                                .firstContactPinned = trust.value().firstContactPinned,
-                               .pinnedByOperator = trust.value().pinnedByOperator};
+                               .pinnedByOperator = trust.value().pinnedByOperator,
+                               .selfRehydrationNeeded = selfRehydrationNeeded,
+                               .peerRehydrationNeeded = peerRehydrationNeeded};
 }
 
 ErrorCode classifyRemoteQueryError(std::string_view error, ErrorCode defaultCode) {

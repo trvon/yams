@@ -92,6 +92,10 @@ PeerHandshakeConfig makeHandshakeConfig(memory_sync::MemorySyncService& service,
         .localQuarantinedWriters = state.quarantinedWriters,
         .resolveLocalCommitment =
             [&service](std::uint64_t counter) { return service.localHistoryCommitmentAt(counter); },
+        .resolveWriterCommitment =
+            [&service](std::string_view writerId, std::uint64_t counter) {
+                return service.historyCommitmentAt(writerId, counter);
+            },
         .resolveLocalWindow =
             [&service](std::uint64_t peerCounter, std::size_t maxRecords,
                        std::size_t maxWireBytes) {
