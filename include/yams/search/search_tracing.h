@@ -12,8 +12,6 @@
 
 #include <nlohmann/json_fwd.hpp>
 
-#include <yams/metadata/document_metadata.h>
-#include <yams/metadata/knowledge_graph_store.h>
 #include <yams/search/search_execution_context.h>
 #include <yams/search/search_models.h>
 #include <yams/search/topology_routing_session.h>
@@ -115,12 +113,5 @@ private:
 };
 
 nlohmann::json buildFusionTopSummaryJson(const std::vector<SearchResult>& results, size_t maxDocs);
-
-std::optional<std::int64_t>
-resolveKgDocumentId(const std::shared_ptr<metadata::KnowledgeGraphStore>& kgStore,
-                    const metadata::DocumentInfo& doc);
-
-nlohmann::json buildGraphDocProbeJson(const std::shared_ptr<metadata::KnowledgeGraphStore>& kgStore,
-                                      const std::vector<SearchResult>& results, size_t limit);
 
 } // namespace yams::search

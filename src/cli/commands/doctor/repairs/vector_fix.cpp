@@ -8,7 +8,6 @@
 #include <yams/daemon/daemon.h>
 
 #include <nlohmann/json.hpp>
-#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <filesystem>

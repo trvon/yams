@@ -17,7 +17,6 @@
 #include <yams/cli/content_slice_options.h>
 #include <yams/cli/daemon_helpers.h>
 #include <yams/cli/result_helpers.h>
-#include <yams/cli/time_filters.h>
 #include <yams/cli/time_parser.h>
 #include <yams/cli/ui_helpers.hpp>
 #include <yams/cli/yams_cli.h>
@@ -27,7 +26,6 @@
 #include <yams/daemon/client/daemon_client.h>
 #include <yams/daemon/ipc/ipc_protocol.h>
 #include <yams/daemon/ipc/response_of.hpp>
-#include <yams/detection/file_type_detector.h>
 #include <yams/extraction/text_extractor.h>
 #include <yams/metadata/metadata_repository.h>
 #include <yams/metadata/query_helpers.h>
@@ -468,117 +466,6 @@ private:
                textOnly_ || !createdAfter_.empty() || !createdBefore_.empty() ||
                !modifiedAfter_.empty() || !modifiedBefore_.empty() || !indexedAfter_.empty() ||
                !indexedBefore_.empty();
-    }
-
-    bool applyTimeFilters(const metadata::DocumentInfo& doc) {
-        const yams::cli::DocTimeFilters filters{.createdAfter = createdAfter_,
-                                                .createdBefore = createdBefore_,
-                                                .modifiedAfter = modifiedAfter_,
-                                                .modifiedBefore = modifiedBefore_,
-                                                .indexedAfter = indexedAfter_,
-                                                .indexedBefore = indexedBefore_};
-        return yams::cli::applyDocTimeFilters(doc, filters);
-    }
-
-    bool applyFileTypeFilters(const metadata::DocumentInfo& doc) {
-        // Extension filter
-        if (!extension_.empty()) {
-            std::string ext = doc.fileExtension;
-            if (ext.empty() && !doc.fileName.empty()) {
-                auto pos = doc.fileName.rfind('.');
-                if (pos != std::string::npos) {
-                    ext = doc.fileName.substr(pos);
-                }
-            }
-
-            // Add dot if not present
-            std::string targetExt = extension_;
-            if (!targetExt.empty() && targetExt[0] != '.') {
-                targetExt = "." + targetExt;
-            }
-
-            if (ext != targetExt) {
-                return false;
-            }
-        }
-
-        // MIME type filter
-        if (!mimeType_.empty()) {
-            if (doc.mimeType != mimeType_) {
-                // Also check if it's a wildcard match (e.g., "image/*")
-                if (mimeType_.back() == '*' && mimeType_.size() > 1) {
-                    std::string prefix = mimeType_.substr(0, mimeType_.size() - 1);
-                    if (doc.mimeType.find(prefix) != 0) {
-                        return false;
-                    }
-                } else {
-                    return false;
-                }
-            }
-        }
-
-        // File type category filter or binary/text filter
-        if (!fileType_.empty() || binaryOnly_ || textOnly_) {
-            // Detect file type if not already in metadata
-            detection::FileSignature sig;
-
-            if (!doc.mimeType.empty()) {
-                sig.mimeType = doc.mimeType;
-                sig.fileType =
-                    detection::FileTypeDetector::instance().getFileTypeCategory(doc.mimeType);
-                sig.isBinary =
-                    detection::FileTypeDetector::instance().isBinaryMimeType(doc.mimeType);
-            } else {
-                // Try to detect from file path if available
-                std::filesystem::path filePath = doc.filePath;
-                if (std::filesystem::exists(filePath)) {
-                    auto detectResult =
-                        detection::FileTypeDetector::instance().detectFromFile(filePath);
-                    if (detectResult) {
-                        sig = detectResult.value();
-                    } else {
-                        // Fall back to extension-based detection
-                        std::string ext = filePath.extension().string();
-                        sig.mimeType = detection::FileTypeDetector::getMimeTypeFromExtension(ext);
-                        sig.fileType = detection::FileTypeDetector::instance().getFileTypeCategory(
-                            sig.mimeType);
-                        sig.isBinary =
-                            detection::FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-                    }
-                } else {
-                    // Use extension only
-                    std::string ext = doc.fileExtension;
-                    if (ext.empty() && !doc.fileName.empty()) {
-                        auto pos = doc.fileName.rfind('.');
-                        if (pos != std::string::npos) {
-                            ext = doc.fileName.substr(pos);
-                        }
-                    }
-                    sig.mimeType = detection::FileTypeDetector::getMimeTypeFromExtension(ext);
-                    sig.fileType =
-                        detection::FileTypeDetector::instance().getFileTypeCategory(sig.mimeType);
-                    sig.isBinary =
-                        detection::FileTypeDetector::instance().isBinaryMimeType(sig.mimeType);
-                }
-            }
-
-            // Apply file type category filter
-            if (!fileType_.empty()) {
-                if (sig.fileType != fileType_) {
-                    return false;
-                }
-            }
-
-            // Apply binary/text filter
-            if (binaryOnly_ && !sig.isBinary) {
-                return false;
-            }
-            if (textOnly_ && sig.isBinary) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     Result<std::string> resolveNameToHash(const std::string& name) {

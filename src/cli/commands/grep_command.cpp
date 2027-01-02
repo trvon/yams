@@ -26,7 +26,6 @@
 #include <yams/cli/yams_cli.h>
 #include <yams/config/config_helpers.h>
 #include <yams/metadata/kg_relation_summary.h>
-#include <yams/metadata/metadata_repository.h>
 // Daemon client API for daemon-first grep
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>

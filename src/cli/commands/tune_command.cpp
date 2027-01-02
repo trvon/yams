@@ -1,6 +1,5 @@
 #include <spdlog/spdlog.h>
 
-#include <iostream>
 #include <string>
 
 #include <yams/cli/command.h>
