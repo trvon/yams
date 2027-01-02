@@ -27,6 +27,7 @@
 #include <yams/daemon/components/dispatch_utils.hpp>
 #include <yams/daemon/components/RequestDispatcher.h>
 #include <yams/daemon/components/ServiceManager.h>
+#include <yams/downloader/url_validation.hpp>
 #undef YAMS_DAEMON_TEST_HOOKS_IMPL
 
 namespace yams::daemon {
@@ -44,58 +45,6 @@ std::string lowercaseCopy(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     return value;
-}
-
-struct ParsedDownloadUrl {
-    std::string scheme;
-    std::string host;
-};
-
-std::optional<ParsedDownloadUrl> parseDownloadUrl(const std::string& url) {
-    const auto schemePos = url.find("://");
-    if (schemePos == std::string::npos || schemePos == 0) {
-        return std::nullopt;
-    }
-
-    ParsedDownloadUrl parsed;
-    parsed.scheme = lowercaseCopy(url.substr(0, schemePos));
-
-    std::string authorityAndPath = url.substr(schemePos + 3);
-    if (authorityAndPath.empty()) {
-        return std::nullopt;
-    }
-
-    const auto pathPos = authorityAndPath.find_first_of("/?#");
-    std::string authority = authorityAndPath.substr(0, pathPos);
-    if (authority.empty()) {
-        return std::nullopt;
-    }
-
-    const auto atPos = authority.rfind('@');
-    if (atPos != std::string::npos) {
-        authority = authority.substr(atPos + 1);
-    }
-
-    if (authority.empty()) {
-        return std::nullopt;
-    }
-
-    if (authority.front() == '[') {
-        const auto closePos = authority.find(']');
-        if (closePos == std::string::npos || closePos == 1) {
-            return std::nullopt;
-        }
-        parsed.host = lowercaseCopy(authority.substr(1, closePos - 1));
-    } else {
-        const auto portPos = authority.find(':');
-        parsed.host = lowercaseCopy(authority.substr(0, portPos));
-    }
-
-    if (parsed.host.empty()) {
-        return std::nullopt;
-    }
-
-    return parsed;
 }
 
 bool downloadHostMatchesPolicy(const std::string& host,
@@ -172,23 +121,24 @@ std::optional<std::string> validateDownloadPolicy(const DaemonConfig::DownloadPo
             "require_checksum, store_only, sandbox).");
     }
 
-    const auto parsed = parseDownloadUrl(req.url);
-    if (!parsed) {
+    const auto parsedRes = yams::downloader::parseAndValidateDownloadUrl(req.url);
+    if (!parsedRes) {
         return std::string("Invalid download URL");
     }
+    const auto& parsed = parsedRes.value();
 
     const bool schemeAllowed =
         std::any_of(policy.allowedSchemes.begin(), policy.allowedSchemes.end(),
                     [&](const std::string& allowedScheme) {
-                        return lowercaseCopy(allowedScheme) == parsed->scheme;
+                        return lowercaseCopy(allowedScheme) == parsed.scheme;
                     });
     if (!schemeAllowed) {
-        return std::string("Daemon download rejected by policy: scheme '") + parsed->scheme +
+        return std::string("Daemon download rejected by policy: scheme '") + parsed.scheme +
                "' is not allowed";
     }
 
-    if (!downloadHostMatchesPolicy(parsed->host, policy.allowedHosts)) {
-        return std::string("Daemon download rejected by policy: host '") + parsed->host +
+    if (!downloadHostMatchesPolicy(parsed.host, policy.allowedHosts)) {
+        return std::string("Daemon download rejected by policy: host '") + parsed.host +
                "' is not allowed";
     }
 

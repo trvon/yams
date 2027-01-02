@@ -8,6 +8,7 @@
 #include <yams/config/config_helpers.h>
 #include <yams/detection/file_type_detector.h>
 #include <yams/downloader/downloader.hpp>
+#include <yams/downloader/url_validation.hpp>
 #include <yams/extraction/extraction_util.h>
 #include <yams/metadata/metadata_repository.h>
 
@@ -74,7 +75,8 @@ public:
 
     Result<DownloadServiceResponse> download(const DownloadServiceRequest& req) override {
         try {
-            spdlog::info("DownloadService: Starting download of URL: {}", req.url);
+            spdlog::info("DownloadService: Starting download of URL: {}",
+                         downloader::redactUrlForLog(req.url));
 
             // Convert app service request to downloader request
             downloader::DownloadRequest downloaderReq;

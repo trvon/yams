@@ -306,7 +306,8 @@ public:
                const TlsConfig& tls, const std::optional<std::string>& proxy,
                std::chrono::milliseconds timeout,
                const std::function<Expected<void>(std::span<const std::byte>)>& sink,
-               const ShouldCancel& shouldCancel, const ProgressCallback& onProgress) = 0;
+               const ShouldCancel& shouldCancel, const ProgressCallback& onProgress,
+               bool followRedirects = true) = 0;
 };
 
 /**

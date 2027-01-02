@@ -305,6 +305,15 @@ fuzz_download_jobs = executable('fuzz_download_jobs',
   build_by_default: true,
 )
 
+# Standalone downloader URL/header/Content-Disposition/log-redaction validator fuzzer
+fuzz_download_validation = executable('fuzz_download_validation',
+  'fuzz_download_validation.cpp',
+  include_directories: include_directories('../../include'),
+  cpp_args: fuzzer_args,
+  link_args: fuzzer_args,
+  build_by_default: true,
+)
+
 # Myers unified diff fuzzer
 fuzz_unified_diff = executable('fuzz_unified_diff',
   'fuzz_unified_diff.cpp',

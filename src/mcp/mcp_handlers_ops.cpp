@@ -14,6 +14,7 @@
 #include <yams/daemon/components/TuneAdvisor.h>
 #include <yams/daemon/ipc/socket_utils.h>
 #include <yams/downloader/downloader.hpp>
+#include <yams/downloader/url_validation.hpp>
 #endif
 
 #if !defined(YAMS_WASI)
@@ -73,9 +74,15 @@ MCPServer::handleDownload(const MCPDownloadRequest& req) {
 #else
     const auto verboseValue = yams::config::getenv_copy("YAMS_POOL_VERBOSE");
     const bool verbose = !verboseValue.empty() && verboseValue != "0" && verboseValue != "false";
+    const auto redactedUrl = yams::downloader::redactUrlForLog(req.url);
     if (verbose) {
-        spdlog::debug("[MCP] download: url='{}' post_index={} store_only={} export='{}'", req.url,
-                      req.postIndex, req.storeOnly, req.exportPath);
+        spdlog::debug("[MCP] download: url='{}' post_index={} store_only={} export='{}'",
+                      redactedUrl, req.postIndex, req.storeOnly, req.exportPath);
+    }
+
+    // Fail-closed URL validation before touching config, storage, or network
+    if (auto urlCheck = yams::downloader::parseAndValidateDownloadUrl(req.url); !urlCheck) {
+        co_return urlCheck.error();
     }
     // Perform download locally using downloader manager (store into CAS), then optionally
     // post-index.
@@ -331,7 +338,7 @@ MCPServer::handleDownload(const MCPDownloadRequest& req) {
     auto dlRes = manager->download(dreq);
     if (!dlRes.ok()) {
         if (verbose) {
-            spdlog::debug("[MCP] download: failed for url='{}' error='{}'", req.url,
+            spdlog::debug("[MCP] download: failed for url='{}' error='{}'", redactedUrl,
                           dlRes.error().message);
         }
         co_return Error{ErrorCode::InternalError, dlRes.error().message};
@@ -354,7 +361,8 @@ MCPServer::handleDownload(const MCPDownloadRequest& req) {
         spdlog::debug(
             "[MCP] download: success url='{}' hash='{}' stored='{}' size={} http={} etag='{}' "
             "lm='{}' checksum_ok={}",
-            mcp_response.url, mcp_response.hash, mcp_response.storedPath, mcp_response.sizeBytes,
+            yams::downloader::redactUrlForLog(mcp_response.url), mcp_response.hash,
+            mcp_response.storedPath, mcp_response.sizeBytes,
             (mcp_response.httpStatus ? *mcp_response.httpStatus : 0),
             (mcp_response.etag ? *mcp_response.etag : ""),
             (mcp_response.lastModified ? *mcp_response.lastModified : ""),
