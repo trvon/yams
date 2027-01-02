@@ -23,8 +23,6 @@
 
 #if defined(_MSC_VER)
 #include <crtdbg.h>
-#include <cstdio>
-#include <cstdlib>
 #include <stdlib.h>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

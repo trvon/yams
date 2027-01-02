@@ -301,8 +301,8 @@ plugins/onnx/onnx_model_pool.cpp:3200:portability/env-read # reviewed raw enviro
 plugins/onnx/onnx_model_pool.cpp:3224:portability/env-read # reviewed raw environment read
 plugins/onnx/onnx_model_pool.cpp:3226:portability/env-read # reviewed raw environment read
 plugins/onnx/onnx_model_pool.cpp:3309:portability/env-read # reviewed raw environment read
-tests/support/catch2_main.cpp:103:portability/env-read # reviewed raw environment read (test-only YAMS_TEST_RUSAGE; main lib links no yams config)
-tests/support/catch2_main.cpp:153:portability/env-read # reviewed raw environment read (XDG_STATE_HOME isolation; main lib links no yams config)
+tests/support/catch2_main.cpp:101:portability/env-read # reviewed raw environment read (test-only YAMS_TEST_RUSAGE; main lib links no yams config)
+tests/support/catch2_main.cpp:151:portability/env-read # reviewed raw environment read (XDG_STATE_HOME isolation; main lib links no yams config)
 tests/unit/common/test_state_isolation_catch2_test.cpp:15:portability/env-read # reviewed raw environment read (asserts the isolated XDG_STATE_HOME)
 tests/benchmarks/search/retrieval_quality_bench.cpp:386:portability/env-read # reviewed raw environment read
 tests/benchmarks/search/retrieval_quality_bench.cpp:502:portability/env-read # reviewed raw environment read
