@@ -1,7 +1,5 @@
 #include <yams/cli/search_runner.h>
 
-#include <spdlog/spdlog.h>
-
 #include <algorithm>
 
 namespace yams::cli::search_runner {

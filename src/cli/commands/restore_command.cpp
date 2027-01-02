@@ -4,7 +4,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <regex>
 #include <yams/api/content_store.h>
 #include <yams/cli/command.h>
 #include <yams/cli/result_helpers.h>

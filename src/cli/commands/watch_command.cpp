@@ -9,7 +9,6 @@
 #include <yams/core/uuid.h>
 #include <yams/daemon/client/daemon_client.h>
 
-#include <spdlog/spdlog.h>
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
