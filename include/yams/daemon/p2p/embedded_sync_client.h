@@ -49,7 +49,8 @@ struct EmbeddedSyncClientOptions {
     bool onDeviceOnly{false};
     std::size_t maxPeers{1024};
     std::chrono::milliseconds timeout{std::chrono::seconds(10)};
-    std::chrono::milliseconds sessionTimeout{std::chrono::seconds(30)};
+    std::chrono::milliseconds sessionTimeout{std::chrono::minutes(5)};
+    std::chrono::milliseconds progressIdleTimeout{std::chrono::seconds(30)};
     /// Optional admission callback checked before remote/outbound sync work.
     /// Unset defaults to allow-all.
     P2pAdmissionCallback canAdmitWork{};

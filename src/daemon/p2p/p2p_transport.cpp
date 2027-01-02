@@ -489,7 +489,14 @@ public:
     std::mutex operationMutex;
     std::mutex socketStateMutex;
     bool operationActive{false};
+    std::chrono::milliseconds idleTimeout{0};
     std::optional<std::chrono::steady_clock::time_point> sessionDeadline;
+    std::optional<std::chrono::steady_clock::time_point> hardSessionDeadline;
+
+    static bool validProgressIdleTimeout(std::chrono::milliseconds idle,
+                                         std::chrono::milliseconds session) noexcept {
+        return idle >= std::chrono::milliseconds::zero() && idle <= session;
+    }
 
     Result<void> configure(const TlsIdentity& identity) {
         if (auto configured = configureMutualTls(context, identity); !configured) {
@@ -499,8 +506,26 @@ public:
         return {};
     }
 
-    void beginSession(std::chrono::milliseconds timeout) {
-        sessionDeadline = std::chrono::steady_clock::now() + timeout;
+    void beginSession(std::chrono::milliseconds timeout,
+                      std::chrono::milliseconds progressIdle = std::chrono::milliseconds::zero()) {
+        const auto now = std::chrono::steady_clock::now();
+        hardSessionDeadline = now + timeout;
+        if (progressIdle > std::chrono::milliseconds::zero() && progressIdle < timeout) {
+            idleTimeout = progressIdle;
+            sessionDeadline = now + progressIdle;
+        } else {
+            idleTimeout = std::chrono::milliseconds::zero();
+            sessionDeadline = hardSessionDeadline;
+        }
+    }
+
+    void recordFrameProgress() noexcept {
+        if (!sessionDeadline || !hardSessionDeadline ||
+            idleTimeout <= std::chrono::milliseconds::zero()) {
+            return;
+        }
+        const auto extended = std::chrono::steady_clock::now() + idleTimeout;
+        sessionDeadline = std::min(extended, *hardSessionDeadline);
     }
 
     Result<std::chrono::milliseconds>
@@ -641,6 +666,7 @@ public:
             return transportError(operation, "p2p frame write",
                                   closed.load(std::memory_order_acquire));
         }
+        recordFrameProgress();
         return {};
     }
 
@@ -675,6 +701,7 @@ public:
         }
         std::vector<std::byte> payload(payloadSize);
         if (payload.empty()) {
+            recordFrameProgress();
             return payload;
         }
         bounded = boundedOperationUntil(frameDeadline);
@@ -688,6 +715,7 @@ public:
             return transportError(operation, "p2p frame payload read",
                                   closed.load(std::memory_order_acquire));
         }
+        recordFrameProgress();
         return payload;
     }
 
@@ -764,7 +792,9 @@ void P2pConnection::close() noexcept {
 Result<P2pConnection> p2pConnect(P2pClientOptions options) {
     if (!validOperationTimeout(options.connectTimeout) ||
         !validOperationTimeout(options.handshakeTimeout) ||
-        !validSessionTimeout(options.sessionTimeout)) {
+        !validSessionTimeout(options.sessionTimeout) ||
+        !P2pConnection::Impl::validProgressIdleTimeout(options.progressIdleTimeout,
+                                                       options.sessionTimeout)) {
         return Error{ErrorCode::InvalidArgument, "p2p timeouts exceed supported bounds"};
     }
     if (options.expectedPeerPin.empty() && !options.allowUnpinnedPeer) {
@@ -824,7 +854,7 @@ Result<P2pConnection> p2pConnect(P2pClientOptions options) {
     if (connection.error) {
         return transportError(connection, "p2p connect");
     }
-    impl->beginSession(options.sessionTimeout);
+    impl->beginSession(options.sessionTimeout, options.progressIdleTimeout);
     if (auto handshake =
             impl->handshake(boost::asio::ssl::stream_base::client, options.handshakeTimeout);
         !handshake) {
@@ -895,7 +925,9 @@ public:
                          "p2p listener capacities must be within supported bounds"};
         }
         if (!validOperationTimeout(options.handshakeTimeout) ||
-            !validSessionTimeout(options.sessionTimeout)) {
+            !validSessionTimeout(options.sessionTimeout) ||
+            !P2pConnection::Impl::validProgressIdleTimeout(options.progressIdleTimeout,
+                                                           options.sessionTimeout)) {
             return Error{ErrorCode::InvalidArgument,
                          "p2p listener timeouts exceed supported bounds"};
         }
@@ -1022,7 +1054,7 @@ public:
             }
             accepted.fetch_add(1, std::memory_order_relaxed);
             preAuthCount.fetch_add(1, std::memory_order_relaxed);
-            session->beginSession(options.sessionTimeout);
+            session->beginSession(options.sessionTimeout, options.progressIdleTimeout);
             {
                 std::lock_guard<std::mutex> lock(sessionsMutex);
                 activeSessions.insert(session);
