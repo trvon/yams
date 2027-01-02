@@ -97,6 +97,15 @@ if is_variable('yams_cli_exe') and host_machine.system() != 'windows'
     timeout: 60,
   )
 endif
+if is_variable('yams_cli_exe')
+  test('cli_hermetic_contracts',
+    python_exe,
+    args: [files('scripts/test_cli_hermetic_contracts.py'), '--cli', yams_cli_exe.full_path()],
+    depends: [yams_cli_exe],
+    suite: ['unit', 'cli', 'script'],
+    timeout: 240,
+  )
+endif
 
 test('research_note_unit',
   python_exe,
