@@ -1155,10 +1155,19 @@ void SqliteVecBackend::Impl::finalizeStatements() {
              &stmt_has_legacy_dim_,
              &stmt_lookup_candidate_rowids_fast_,
              &stmt_lookup_candidate_rowids_legacy_,
+             &stmt_insert_entity_,
+             &stmt_has_entity_,
+             &stmt_count_entities_,
          }) {
         if (*slot) {
             sqlite3_finalize(*slot);
             *slot = nullptr;
+        }
+    }
+    for (sqlite3_stmt*& stmt : stmt_search_entities_) {
+        if (stmt) {
+            sqlite3_finalize(stmt);
+            stmt = nullptr;
         }
     }
     for (auto& [key, stmt] : vec0_search_stmts_) {
