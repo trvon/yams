@@ -79,6 +79,10 @@ class MemorySyncService;
 enum class EraseReadinessProbe : std::uint8_t;
 } // namespace yams::memory_sync
 
+namespace yams::daemon {
+struct P2pEpochRepairResult;
+} // namespace yams::daemon
+
 namespace yams::daemon::p2p {
 class P2pManager;
 struct P2pLocalIdentity;
@@ -458,10 +462,12 @@ public:
         writeCoordinator_ = std::move(coordinator);
     }
     yams::memory_sync::MemorySyncService* testingMemorySyncService() const noexcept {
+        std::lock_guard<std::mutex> lock(memorySyncPtrMutex_);
         return memorySync_.get();
     }
     template <typename ServiceT = yams::memory_sync::MemorySyncService>
     void testingSetMemorySyncService(std::unique_ptr<ServiceT> service) {
+        std::lock_guard<std::mutex> lock(memorySyncPtrMutex_);
         memorySync_ = std::move(service);
     }
     void testingSetMemorySyncStageObserver(std::function<void(std::string_view)> observer) {
@@ -613,6 +619,11 @@ public:
     Result<TopologyRebuildStats>
     rebuildTopologyArtifacts(const std::string& reason, bool dryRun = false,
                              const std::vector<std::string>& documentHashes = {});
+
+    /// Inspects or explicitly repairs direct P2P watermark/epoch divergence by
+    /// archiving the retired p2p/ op-store and atomically advancing corpus_epoch
+    /// across config.toml and writer_auth_manifest (formal/tla/P2pWatermarkRepair.tla).
+    Result<P2pEpochRepairResult> repairDirectP2pWatermark(bool dryRun, bool force);
 
     // Deterministic corpus-wide rebuild of the semantic_neighbor edges in the KG.
     // Clears existing edges then rebuilds against every doc-level vector in vdb.
@@ -918,6 +929,10 @@ private:
     /// Cancel and join recovery, then stop any published listener. Idempotent.
     void stopDirectP2pRecovery() noexcept;
     std::shared_ptr<yams::daemon::p2p::P2pManager> p2pManagerSnapshot() const;
+    std::shared_ptr<yams::memory_sync::MemorySyncService> memorySyncSnapshot() const {
+        std::lock_guard<std::mutex> lock(memorySyncPtrMutex_);
+        return memorySync_;
+    }
     Result<void> configureMemorySyncApply();
     void applyMemorySyncWinners() noexcept;
     bool drainMemorySyncDocumentDeleteOutbox() noexcept;
@@ -1097,9 +1112,13 @@ private:
 
     // P2P memory-sync service (version-vector + LWW over a shared store).
     // Started after storage/content-store init, stopped during shutdown.
-    std::shared_ptr<yams::memory_sync::MemorySyncService> memorySync_;
+    mutable std::mutex memorySyncPtrMutex_;
+    std::shared_ptr<yams::memory_sync::MemorySyncService>
+        memorySync_ YAMS_GUARDED_BY(memorySyncPtrMutex_);
+    std::atomic<std::uint64_t> activeMemorySyncEpoch_{0};
     // Published by the recovery thread; read by IPC status/peer commands. Guarded by
-    // p2pManagerMutex_. Lock order: p2pRecoveryMutex_ before p2pManagerMutex_.
+    // Lock order: p2pLifecycleMutex_ -> p2pRecoveryMutex_ -> p2pManagerMutex_.
+    std::mutex p2pLifecycleMutex_;
     std::shared_ptr<yams::daemon::p2p::P2pManager> p2pManager_;
     mutable std::mutex p2pManagerMutex_;
     std::thread p2pRecoveryThread_;

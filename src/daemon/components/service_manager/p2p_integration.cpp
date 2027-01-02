@@ -3,18 +3,22 @@
 #include <yams/daemon/p2p/p2p_manager.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -24,10 +28,12 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <openssl/rand.h>
 
 #include <yams/api/content_store.h>
 #include <yams/common/fs_utils.h>
 #include <yams/common/utf8_utils.h>
+#include <yams/daemon/components/RepairService.h>
 #include <yams/daemon/components/ResourceGovernor.h>
 #include <yams/daemon/p2p/p2p_daemon_admission.h>
 #include <yams/memory_sync/memory_sync_config.h>
@@ -560,7 +566,8 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     if (!policy.enabled || policy.transport != "direct") {
         return std::shared_ptr<p2p::P2pManager>{};
     }
-    if (!memorySync_) {
+    const auto sync = memorySyncSnapshot();
+    if (!sync) {
         return Error{ErrorCode::InvalidState, "direct P2P requires memory sync service"};
     }
     auto listen = p2p::parseP2pConnectionString(policy.listen);
@@ -574,18 +581,17 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
     // Hydrate persisted peer Ed25519 public keys from p2p_peers BEFORE local op-store recovery
     // (syncFully -> sweep) so records authored by first-contact or enrolled peers verify cleanly
     // across daemon restarts instead of being quarantined.
-    if (auto restored =
-            p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *memorySync_);
+    if (auto restored = p2p::restorePeerWriterKeys(dataDir / "yams.db", policy.maxPeers, *sync);
         !restored) {
         spdlog::warn("[ServiceManager] could not restore P2P peer keys: {}",
                      restored.error().message);
     }
-    auto synchronized = memorySync_->syncFully();
+    auto synchronized = sync->syncFully();
     if (!synchronized) {
         return Error{synchronized.error().code,
                      "direct P2P local op-store recovery failed: " + synchronized.error().message};
     }
-    if (memorySync_->legacyUnauthenticatedHistoryObserved()) {
+    if (sync->legacyUnauthenticatedHistoryObserved()) {
         return Error{ErrorCode::InvalidState,
                      "direct P2P operation store contains unsigned legacy history; preserve it "
                      "for audit, advance corpus_epoch, and bootstrap a fresh store"};
@@ -888,7 +894,7 @@ ServiceManager::initializeDirectP2p(const std::filesystem::path& dataDir) {
         .onRemoteSearch = std::move(onRemoteSearch),
         .onRemoteFetch = std::move(onRemoteFetch),
     };
-    auto manager = p2p::P2pManager::create(std::move(managerOptions), *memorySync_);
+    auto manager = p2p::P2pManager::create(std::move(managerOptions), *sync);
     if (!manager) {
         return manager.error();
     }
@@ -1016,8 +1022,10 @@ void ServiceManager::stopDirectP2pRecovery() noexcept {
     if (p2pRecoveryThread_.joinable()) {
         // Recovery may be inside memory_sync's corpus-sized scan. Stopping memory_sync
         // (idempotent; shutdown stops it again next) cancels that scan between entries.
-        if (!p2pManagerSnapshot() && memorySync_) {
-            memorySync_->stop();
+        if (!p2pManagerSnapshot()) {
+            if (const auto sync = memorySyncSnapshot()) {
+                sync->stop();
+            }
         }
         try {
             p2pRecoveryThread_.join();
@@ -1033,6 +1041,563 @@ void ServiceManager::stopDirectP2pRecovery() noexcept {
     if (manager) {
         manager->stop();
     }
+}
+
+namespace {
+
+constexpr std::size_t kMaxRepairTrustFileBytes = 1024 * 1024; // 1 MiB
+
+Result<std::optional<std::uint64_t>> readJsonCorpusEpoch(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (path.empty()) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    const auto st = std::filesystem::symlink_status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    auto content =
+        service_manager_detail::readProtectedP2pTrustFile(path, kMaxRepairTrustFileBytes);
+    if (!content) {
+        return content.error();
+    }
+    try {
+        const auto parsed = nlohmann::json::parse(content.value());
+        const auto it = parsed.find("corpus_epoch");
+        if (it == parsed.end() || !it->is_number_unsigned()) {
+            return Error{ErrorCode::DataCorruption,
+                         "missing or invalid unsigned corpus_epoch in " + path.string()};
+        }
+        return std::optional<std::uint64_t>{it->get<std::uint64_t>()};
+    } catch (const std::exception& e) {
+        return Error{ErrorCode::DataCorruption,
+                     "malformed JSON in " + path.string() + ": " + e.what()};
+    }
+}
+
+Result<std::uint64_t> parseStrictUnsignedEpoch(std::string_view val,
+                                               const std::filesystem::path& path) {
+    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+        val.remove_prefix(1);
+    }
+    while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) {
+        val.remove_suffix(1);
+    }
+    if (val.empty() || val.front() == '-' || val.front() == '+') {
+        return Error{ErrorCode::InvalidData,
+                     "invalid corpus_epoch value in " + path.string() + ": " + std::string(val)};
+    }
+    std::uint64_t parsed = 0;
+    const auto* first = val.data();
+    const auto* last = val.data() + val.size();
+    const auto [ptr, ec] = std::from_chars(first, last, parsed);
+    if (ec != std::errc{} || ptr != last) {
+        return Error{ErrorCode::InvalidData,
+                     "invalid corpus_epoch value in " + path.string() + ": " + std::string(val)};
+    }
+    return parsed;
+}
+
+Result<std::optional<std::uint64_t>> readTomlMemorySyncEpoch(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (path.empty()) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    const auto st = std::filesystem::symlink_status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    auto content =
+        service_manager_detail::readProtectedP2pTrustFile(path, kMaxRepairTrustFileBytes);
+    if (!content) {
+        return content.error();
+    }
+    std::istringstream in(content.value());
+    bool inMemorySync = false;
+    std::optional<std::uint64_t> foundEpoch;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto hashPos = line.find('#');
+        const auto trimmedView = std::string_view(line).substr(0, hashPos);
+        const auto first = trimmedView.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) {
+            continue;
+        }
+        const auto last = trimmedView.find_last_not_of(" \t\r\n");
+        const auto trimmed = trimmedView.substr(first, last - first + 1);
+        if (trimmed.front() == '[') {
+            inMemorySync = (trimmed == "[memory_sync]");
+            continue;
+        }
+        if (!inMemorySync) {
+            continue;
+        }
+        const auto eqPos = trimmed.find('=');
+        if (eqPos == std::string_view::npos) {
+            continue;
+        }
+        auto key = trimmed.substr(0, eqPos);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+            key.remove_suffix(1);
+        }
+        if (key != "corpus_epoch") {
+            continue;
+        }
+        auto parsed = parseStrictUnsignedEpoch(trimmed.substr(eqPos + 1), path);
+        if (!parsed) {
+            return parsed.error();
+        }
+        foundEpoch = parsed.value();
+    }
+    return foundEpoch;
+}
+
+std::string randomHexSuffix() {
+    std::array<unsigned char, 8> bytes{};
+    if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
+        return std::to_string(static_cast<long long>(::getpid())) + "." +
+               std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const auto b : bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0f]);
+    }
+    return out;
+}
+
+Result<void> atomicWriteProtectedFile(const std::filesystem::path& target,
+                                      const std::string& content,
+                                      std::optional<std::filesystem::perms> restorePerms) {
+    std::error_code ec;
+    const auto targetStatus = std::filesystem::symlink_status(target, ec);
+    if (!ec && std::filesystem::is_symlink(targetStatus)) {
+        return Error{ErrorCode::InvalidState,
+                     "refusing to overwrite symlink during P2P repair: " + target.string()};
+    }
+
+    std::filesystem::path tmpPath;
+    bool created = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        tmpPath = target.parent_path() /
+                  (target.filename().string() + ".repair-tmp." + randomHexSuffix());
+        auto wr = service_manager_detail::writeExclusiveP2pPrivateKey(tmpPath, content);
+        if (wr) {
+            created = true;
+            break;
+        }
+        if (wr.error().code != ErrorCode::ResourceBusy) {
+            return wr.error();
+        }
+    }
+    if (!created) {
+        return Error{ErrorCode::ResourceBusy,
+                     "could not allocate unique temp file for " + target.string()};
+    }
+
+    if (restorePerms) {
+        std::filesystem::permissions(
+            tmpPath, *restorePerms,
+            std::filesystem::perm_options::replace | std::filesystem::perm_options::nofollow, ec);
+        if (ec) {
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+            return Error{ErrorCode::IOError, "failed to restore file permissions on " +
+                                                 tmpPath.string() + ": " + ec.message()};
+        }
+    }
+
+    std::filesystem::rename(tmpPath, target, ec);
+    if (ec) {
+        std::error_code rmEc;
+        std::filesystem::remove(tmpPath, rmEc);
+        return Error{ErrorCode::IOError,
+                     "failed to atomically replace " + target.string() + ": " + ec.message()};
+    }
+    return Result<void>{};
+}
+
+Result<std::string> rewriteTomlMemorySyncEpoch(const std::string& content,
+                                               const std::filesystem::path& path,
+                                               std::uint64_t nextEpoch) {
+    std::istringstream in(content);
+    std::ostringstream out;
+    bool inMemorySync = false;
+    bool replaced = false;
+    bool sawMemorySync = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto hashPos = line.find('#');
+        const auto trimmedView = std::string_view(line).substr(0, hashPos);
+        const auto first = trimmedView.find_first_not_of(" \t\r\n");
+        std::string_view trimmed;
+        if (first != std::string_view::npos) {
+            const auto last = trimmedView.find_last_not_of(" \t\r\n");
+            trimmed = trimmedView.substr(first, last - first + 1);
+        }
+        if (!trimmed.empty() && trimmed.front() == '[') {
+            if (inMemorySync && !replaced) {
+                out << "corpus_epoch = " << nextEpoch << "\n";
+                replaced = true;
+            }
+            inMemorySync = (trimmed == "[memory_sync]");
+            if (inMemorySync) {
+                sawMemorySync = true;
+            }
+            out << line << "\n";
+            continue;
+        }
+        if (inMemorySync) {
+            const auto eqPos = trimmed.find('=');
+            if (eqPos != std::string_view::npos) {
+                auto key = trimmed.substr(0, eqPos);
+                while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) {
+                    key.remove_suffix(1);
+                }
+                if (key == "corpus_epoch") {
+                    if (!replaced) {
+                        out << "corpus_epoch = " << nextEpoch << "\n";
+                        replaced = true;
+                    }
+                    // Drop any duplicate corpus_epoch entries inside [memory_sync].
+                    continue;
+                }
+            }
+        }
+        out << line << "\n";
+    }
+    if (inMemorySync && !replaced) {
+        out << "corpus_epoch = " << nextEpoch << "\n";
+        replaced = true;
+    }
+    if (!sawMemorySync) {
+        return Error{ErrorCode::InvalidState,
+                     "config file has no [memory_sync] section: " + path.string()};
+    }
+    return out.str();
+}
+
+Result<std::filesystem::path> chooseArchivePath(const std::filesystem::path& dataDir,
+                                                std::uint64_t oldEpoch) {
+    const std::string base = "p2p.epoch" + std::to_string(oldEpoch) + ".bak";
+    auto isUnused = [](const std::filesystem::path& candidate) {
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(candidate, ec);
+        return st.type() == std::filesystem::file_type::not_found;
+    };
+    auto candidate = dataDir / base;
+    if (isUnused(candidate)) {
+        return candidate;
+    }
+    for (std::uint64_t suffix = 1; suffix < 10000; ++suffix) {
+        candidate = dataDir / (base + "." + std::to_string(suffix));
+        if (isUnused(candidate)) {
+            return candidate;
+        }
+    }
+    return Error{ErrorCode::ResourceBusy, "exhausted unique archive paths for retired P2P epoch " +
+                                              std::to_string(oldEpoch)};
+}
+
+} // namespace
+
+Result<P2pEpochRepairResult> advanceDirectP2pEpochOnDisk(const P2pEpochRepairSpec& spec) {
+    if (spec.dataDir.empty()) {
+        return Error{ErrorCode::InvalidArgument, "P2P epoch repair requires a non-empty dataDir"};
+    }
+    const auto p2pDir = spec.dataDir / "p2p";
+    const auto storeMarker = p2pDir / "authenticated-store-v1.json";
+
+    auto storeEpochRes = readJsonCorpusEpoch(storeMarker);
+    if (!storeEpochRes) {
+        return storeEpochRes.error();
+    }
+    auto manifestEpochRes = readJsonCorpusEpoch(spec.writerAuthManifestPath);
+    if (!manifestEpochRes) {
+        return manifestEpochRes.error();
+    }
+    auto configEpochRes = readTomlMemorySyncEpoch(spec.configFilePath);
+    if (!configEpochRes) {
+        return configEpochRes.error();
+    }
+
+    const auto storeEpoch = storeEpochRes.value();
+    const auto manifestEpoch = manifestEpochRes.value();
+    const auto configEpoch = configEpochRes.value();
+
+    std::uint64_t currentEpoch = spec.configuredEpoch;
+    if (configEpoch && *configEpoch > currentEpoch) {
+        currentEpoch = *configEpoch;
+    }
+    if (manifestEpoch && *manifestEpoch > currentEpoch) {
+        currentEpoch = *manifestEpoch;
+    }
+    if (storeEpoch && *storeEpoch > currentEpoch) {
+        currentEpoch = *storeEpoch;
+    }
+    if (currentEpoch == 0) {
+        currentEpoch = 1;
+    }
+    if (currentEpoch == std::numeric_limits<std::uint64_t>::max()) {
+        return Error{ErrorCode::InvalidState, "corpus_epoch overflow: cannot advance further"};
+    }
+
+    const bool epochSkew = (configEpoch && *configEpoch != currentEpoch) ||
+                           (manifestEpoch && *manifestEpoch != currentEpoch) ||
+                           (storeEpoch && *storeEpoch != currentEpoch) ||
+                           (spec.configuredEpoch > 0 && spec.configuredEpoch != currentEpoch);
+    const bool diverged =
+        spec.handshakeWatermarkDiverged || spec.quarantinedWriters > 0 || epochSkew;
+
+    P2pEpochRepairResult result;
+    result.divergenceDetected = diverged;
+    result.previousEpoch = currentEpoch;
+    result.nextEpoch = diverged || spec.force ? (currentEpoch + 1) : currentEpoch;
+
+    if (!diverged && !spec.force) {
+        result.message = "Direct P2P epoch (" + std::to_string(currentEpoch) +
+                         ") and watermarks are aligned; no repair needed";
+        return result;
+    }
+
+    auto archivePathRes = chooseArchivePath(spec.dataDir, currentEpoch);
+    if (!archivePathRes) {
+        return archivePathRes.error();
+    }
+    const auto archivePath = archivePathRes.value();
+    if (spec.dryRun) {
+        result.archivedStorePath = archivePath;
+        result.message = "Dry-run: detected P2P " +
+                         std::string(spec.handshakeWatermarkDiverged
+                                         ? "watermark divergence"
+                                         : (epochSkew ? "epoch skew" : "forced epoch advance")) +
+                         "; would archive " + p2pDir.string() + " -> " + archivePath.string() +
+                         " and advance corpus_epoch " + std::to_string(currentEpoch) + " -> " +
+                         std::to_string(result.nextEpoch);
+        return result;
+    }
+
+    // Prepare rewritten file contents BEFORE mutating anything on disk so parse/schema/symlink
+    // failures fail closed without touching the active store.
+    std::optional<std::string> originalManifest;
+    std::optional<std::string> updatedManifest;
+    if (!spec.writerAuthManifestPath.empty()) {
+        auto manifestContent = service_manager_detail::readProtectedP2pTrustFile(
+            spec.writerAuthManifestPath, kMaxRepairTrustFileBytes);
+        if (!manifestContent) {
+            return manifestContent.error();
+        }
+        originalManifest = std::move(manifestContent.value());
+        try {
+            auto parsed = nlohmann::json::parse(*originalManifest);
+            parsed["corpus_epoch"] = result.nextEpoch;
+            updatedManifest = parsed.dump(2) + "\n";
+        } catch (const std::exception& e) {
+            return Error{ErrorCode::DataCorruption,
+                         std::string("malformed writer_auth_manifest: ") + e.what()};
+        }
+    }
+
+    std::optional<std::string> originalConfig;
+    std::optional<std::string> updatedConfig;
+    std::optional<std::filesystem::perms> configPerms;
+    if (!spec.configFilePath.empty()) {
+        std::error_code ec;
+        const auto cfgStatus = std::filesystem::symlink_status(spec.configFilePath, ec);
+        if (ec || !std::filesystem::exists(cfgStatus)) {
+            return Error{ErrorCode::NotFound,
+                         "config file not found: " + spec.configFilePath.string()};
+        }
+        if (std::filesystem::is_symlink(cfgStatus)) {
+            return Error{ErrorCode::InvalidState,
+                         "refusing to follow symlink config file: " + spec.configFilePath.string()};
+        }
+        configPerms = cfgStatus.permissions();
+        auto cfgContent = service_manager_detail::readProtectedP2pTrustFile(
+            spec.configFilePath, kMaxRepairTrustFileBytes);
+        if (!cfgContent) {
+            return cfgContent.error();
+        }
+        originalConfig = std::move(cfgContent.value());
+        auto rewritten =
+            rewriteTomlMemorySyncEpoch(*originalConfig, spec.configFilePath, result.nextEpoch);
+        if (!rewritten) {
+            return rewritten.error();
+        }
+        updatedConfig = std::move(rewritten.value());
+    }
+
+    // 1. Archive retired p2p/ op-store (TLA+ RetiredEpochsArchived).
+    bool movedStore = false;
+    {
+        std::error_code ec;
+        const auto p2pStatus = std::filesystem::symlink_status(p2pDir, ec);
+        if (!ec && std::filesystem::is_symlink(p2pStatus)) {
+            return Error{ErrorCode::InvalidState,
+                         "refusing to archive symlink P2P store: " + p2pDir.string()};
+        }
+        if (!ec && std::filesystem::exists(p2pStatus)) {
+            std::filesystem::rename(p2pDir, archivePath, ec);
+            if (ec) {
+                return Error{ErrorCode::IOError, "failed to archive P2P store " + p2pDir.string() +
+                                                     " -> " + archivePath.string() + ": " +
+                                                     ec.message()};
+            }
+            movedStore = true;
+            result.archivedStorePath = archivePath;
+        }
+    }
+
+    bool wroteManifest = false;
+    bool wroteConfig = false;
+    auto rollback = [&]() -> std::string {
+        std::string rollbackErrors;
+        std::error_code ec;
+        if (wroteConfig && originalConfig) {
+            if (auto r =
+                    atomicWriteProtectedFile(spec.configFilePath, *originalConfig, configPerms);
+                !r) {
+                rollbackErrors += "; config rollback failed: " + r.error().message;
+            }
+        }
+        if (wroteManifest && originalManifest) {
+            if (auto r = atomicWriteProtectedFile(spec.writerAuthManifestPath, *originalManifest,
+                                                  std::nullopt);
+                !r) {
+                rollbackErrors += "; manifest rollback failed: " + r.error().message;
+            }
+        }
+        if (movedStore) {
+            std::filesystem::rename(archivePath, p2pDir, ec);
+            if (ec) {
+                rollbackErrors += "; p2p store rollback failed: " + ec.message();
+            }
+        }
+        return rollbackErrors;
+    };
+
+    // 2. Atomically align writer_auth_manifest (0600) and config.toml (TLA+ EpochTripleAligned).
+    if (updatedManifest) {
+        if (auto wr = atomicWriteProtectedFile(spec.writerAuthManifestPath, *updatedManifest,
+                                               std::nullopt);
+            !wr) {
+            const auto rb = rollback();
+            return Error{wr.error().code, wr.error().message + rb};
+        }
+        wroteManifest = true;
+    }
+    if (updatedConfig) {
+        if (auto wr = atomicWriteProtectedFile(spec.configFilePath, *updatedConfig, configPerms);
+            !wr) {
+            const auto rb = rollback();
+            return Error{wr.error().code, wr.error().message + rb};
+        }
+        wroteConfig = true;
+    }
+
+    result.repaired = true;
+    result.message = "Archived P2P store and advanced corpus_epoch " +
+                     std::to_string(currentEpoch) + " -> " + std::to_string(result.nextEpoch) +
+                     "; run 'yams p2p pair' to reconnect peers";
+    return result;
+}
+
+Result<P2pEpochRepairResult> ServiceManager::repairDirectP2pWatermark(bool dryRun, bool force) {
+    if (shutdownInvoked_.load(std::memory_order_acquire)) {
+        return Error{ErrorCode::InvalidState, "ServiceManager is shutting down"};
+    }
+    const auto& policy = config_.memorySync;
+    if (!policy.enabled || policy.transport != "direct") {
+        P2pEpochRepairResult skipped;
+        skipped.message = "Direct P2P memory sync is not enabled";
+        return skipped;
+    }
+
+    std::lock_guard<std::mutex> p2pLifecycleLock(p2pLifecycleMutex_);
+    if (shutdownInvoked_.load(std::memory_order_acquire)) {
+        return Error{ErrorCode::InvalidState, "ServiceManager is shutting down"};
+    }
+
+    bool watermarkDiverged = false;
+    std::uint64_t quarantinedWriters = 0;
+    if (auto st = getMemorySyncStatus(); st) {
+        quarantinedWriters = st.value().quarantinedWriters;
+        watermarkDiverged = st.value().lastInboundFailure.find(
+                                "peer writer watermark is ahead of authenticated local history") !=
+                            std::string::npos;
+    }
+
+    P2pEpochRepairSpec spec;
+    spec.dataDir = config_.dataDir;
+    spec.configFilePath = config_.configFilePath;
+    spec.writerAuthManifestPath = policy.writerAuthManifestPath;
+    spec.corpusId = policy.corpusId;
+    spec.configuredEpoch = policy.corpusEpoch;
+    spec.handshakeWatermarkDiverged = watermarkDiverged;
+    spec.quarantinedWriters = quarantinedWriters;
+    spec.dryRun = dryRun;
+    spec.force = force;
+
+    if (dryRun) {
+        return advanceDirectP2pEpochOnDisk(spec);
+    }
+
+    // Probe first without stopping live P2P if healthy and not forced.
+    if (!force) {
+        auto probeSpec = spec;
+        probeSpec.dryRun = true;
+        auto probe = advanceDirectP2pEpochOnDisk(probeSpec);
+        if (!probe || !probe.value().divergenceDetected) {
+            return probe;
+        }
+    }
+
+    // Stop P2P listener, recovery thread, and memory_sync before mutating on-disk store/config
+    // (TLA+ BeginOperatorRepair). Both workers are joined before config_.memorySync.corpusEpoch
+    // is updated, preventing any concurrent data race.
+    stopDirectP2pRecovery();
+    stopMemorySyncForShutdown();
+
+    if (shutdownInvoked_.load(std::memory_order_acquire)) {
+        return Error{ErrorCode::InvalidState, "ServiceManager is shutting down"};
+    }
+
+    auto outcome = advanceDirectP2pEpochOnDisk(spec);
+    if (outcome && outcome.value().repaired) {
+        config_.memorySync.corpusEpoch = outcome.value().nextEpoch;
+        activeMemorySyncEpoch_.store(outcome.value().nextEpoch, std::memory_order_release);
+    }
+
+    // Always restore P2P + memory_sync cleanly on the active epoch (new epoch on success,
+    // unchanged epoch on failure) so the daemon never stays dark or permanently cancelled.
+    {
+        std::lock_guard lock(p2pRecoveryMutex_);
+        p2pRecoveryStop_ = false;
+    }
+    if (p2pCancelSignal_) {
+        p2pCancelSignal_->store(false, std::memory_order_release);
+    }
+    auto syncInit = initializeMemorySync(config_.dataDir);
+    if (syncInit) {
+        syncInit = configureMemorySyncApply();
+    }
+    if (!syncInit) {
+        lifecycleFsm_.setSubsystemDegraded("p2p", true,
+                                           "memory_sync re-init after P2P repair failed: " +
+                                               syncInit.error().message);
+        if (!outcome) {
+            return Error{outcome.error().code,
+                         outcome.error().message +
+                             "; memory_sync restart failed: " + syncInit.error().message};
+        }
+        return Error{syncInit.error().code,
+                     "P2P epoch advanced on disk, but memory_sync restart failed: " +
+                         syncInit.error().message};
+    }
+    startDirectP2pRecovery(config_.dataDir);
+    return outcome;
 }
 
 } // namespace yams::daemon

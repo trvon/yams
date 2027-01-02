@@ -785,6 +785,15 @@ if catch2_dep.found()
     'is_parallel': false,
   }]
 
+  catch2_test_table += [{
+    'name': 'p2p_watermark_repair',
+    'sources': files('unit/daemon/p2p_watermark_repair_catch2_test.cpp'),
+    'deps': test_deps,
+    'suite': ['catch2', 'unit', 'daemon', 'p2p', 'repair'],
+    'timeout': 60,
+    'is_parallel': true,
+  }]
+
   catch2_p2p_protocol_exe = executable('catch2_p2p_protocol',
     files('unit/daemon/p2p_protocol_catch2_test.cpp'),
     include_directories: incs,

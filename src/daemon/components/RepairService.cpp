@@ -1980,6 +1980,11 @@ void RepairService::registerDefaultOperations() {
             return rebuildTopologyArtifacts(ctx.request, ctx.progress);
         });
     add(
+        "p2p", 15, [](const RepairRequest& r) { return r.repairP2p; },
+        [this](RepairOperationContext& ctx) {
+            return repairP2pWatermark(ctx.request, ctx.progress);
+        });
+    add(
         "optimize", 10, [](const RepairRequest& r) { return r.optimizeDb || r.repairAll; },
         [this](RepairOperationContext& ctx) {
             return optimizeDatabase(ctx.request.dryRun, ctx.request.verbose, ctx.progress,
@@ -4810,6 +4815,48 @@ RepairOperationResult RepairService::generateMissingEmbeddings(const RepairReque
     return result;
 }
 
+RepairOperationResult RepairService::repairP2pWatermark(const RepairRequest& req,
+                                                        const ProgressFn& progress) {
+    YAMS_ZONE_SCOPED_N("RepairSvc::repairP2pWatermark");
+    RepairOperationResult result;
+    result.operation = "p2p";
+    if (!ctx_.repairP2pWatermark) {
+        result.message = "Direct P2P watermark repair is unavailable in this runtime";
+        result.skipped = 1;
+        return result;
+    }
+
+    auto repair = ctx_.repairP2pWatermark(req.dryRun, req.force);
+    if (!repair) {
+        result.processed = 1;
+        result.failed = 1;
+        result.message = repair.error().message;
+        return result;
+    }
+
+    const auto& outcome = repair.value();
+    result.processed = 1;
+    if (outcome.repaired) {
+        result.succeeded = 1;
+    } else {
+        result.skipped = 1;
+    }
+    result.message = outcome.message;
+    if (progress) {
+        RepairEvent ev;
+        ev.phase = outcome.repaired ? "completed" : "checked";
+        ev.operation = "p2p";
+        ev.processed = result.processed;
+        ev.total = 1;
+        ev.succeeded = result.succeeded;
+        ev.failed = result.failed;
+        ev.skipped = result.skipped;
+        ev.message = outcome.message;
+        progress(ev);
+    }
+    return result;
+}
+
 RepairOperationResult RepairService::optimizeDatabase(bool dryRun, bool verbose,
                                                       ProgressFn progress,
                                                       std::atomic<bool>* cancelRequested) {
@@ -5306,8 +5353,8 @@ bool RepairPlanBuilder::hasWork(const RepairRequest& request) {
     return request.repairOrphans || request.repairMime || request.repairDownloads ||
            request.repairPathTree || request.repairChunks || request.repairBlockRefs ||
            request.repairFts5 || request.repairEmbeddings || request.repairStuckDocs ||
-           request.repairGraph || request.repairTopology || request.repairDedupe ||
-           request.optimizeDb;
+           request.repairGraph || request.repairTopology || request.repairP2p ||
+           request.repairDedupe || request.optimizeDb;
 }
 
 RepairHealthProbe::RepairHealthProbe(std::shared_ptr<metadata::IMetadataRepository> meta,

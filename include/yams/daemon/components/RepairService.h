@@ -64,6 +64,33 @@ class PostIngestQueue;
 class IModelProvider;
 class VectorIndexCoordinator;
 
+struct P2pEpochRepairResult {
+    bool divergenceDetected{false};
+    bool repaired{false};
+    std::uint64_t previousEpoch{0};
+    std::uint64_t nextEpoch{0};
+    std::filesystem::path archivedStorePath;
+    std::string message;
+};
+
+struct P2pEpochRepairSpec {
+    std::filesystem::path dataDir;
+    std::filesystem::path configFilePath;
+    std::filesystem::path writerAuthManifestPath;
+    std::string corpusId;
+    std::uint64_t configuredEpoch{0};
+    bool handshakeWatermarkDiverged{false};
+    std::uint64_t quarantinedWriters{0};
+    bool dryRun{false};
+    bool force{false};
+};
+
+/// Inspects direct P2P epoch/watermark state across config.toml, writer_auth_manifest,
+/// and p2p/authenticated-store-v1.json, and (when !dryRun and diverged/forced) archives
+/// the retired p2p/ op-store and atomically advances corpus_epoch across all files with
+/// rollback on write error. Maps 1:1 to formal/tla/P2pWatermarkRepair.tla.
+Result<P2pEpochRepairResult> advanceDirectP2pEpochOnDisk(const P2pEpochRepairSpec& spec);
+
 /**
  * @brief Callback-based dependency bundle for RepairService.
  *
@@ -90,6 +117,7 @@ struct RepairServiceContext {
         rebuildTopologyArtifacts;
     std::function<Result<std::size_t>(const std::string&, const std::string&)>
         rebuildSemanticNeighborGraph;
+    std::function<Result<P2pEpochRepairResult>(bool dryRun, bool force)> repairP2pWatermark;
     // Coordinator for vector-index mutations (may be nullptr in tests / CLI contexts).
     VectorIndexCoordinator* vectorIndexCoordinator{nullptr};
     std::function<WriteCoordinator*()> getWriteCoordinator;
@@ -620,6 +648,7 @@ private:
                                                RepairScanGovernance governance = {});
     RepairOperationResult rebuildTopologyArtifacts(const RepairRequest& req,
                                                    const ProgressFn& progress);
+    RepairOperationResult repairP2pWatermark(const RepairRequest& req, const ProgressFn& progress);
     RepairOperationResult applySemanticDedupe(const RepairRequest& req, const ProgressFn& progress,
                                               RepairScanGovernance governance = {});
     RepairOperationResult rebuildFts5Index(const RepairRequest& req, const ProgressFn& progress,

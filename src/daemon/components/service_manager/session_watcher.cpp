@@ -182,6 +182,9 @@ RepairServiceContext makeRepairServiceContext(ServiceManager* services) {
                                                   const std::string& modelName) {
         return services->rebuildSemanticNeighborGraph(reason, modelName);
     };
+    ctx.repairP2pWatermark = [services](bool dryRun, bool force) {
+        return services->repairDirectP2pWatermark(dryRun, force);
+    };
     ctx.vectorIndexCoordinator = services->getVectorIndexCoordinator().get();
     ctx.getWriteCoordinator = [services] { return services->getWriteCoordinator(); };
     return ctx;
