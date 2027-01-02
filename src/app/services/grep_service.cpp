@@ -1185,14 +1185,19 @@ public:
                             (pos + len >= line.size()) || !isWordCharExtended(line[pos + len]);
                         return beforeOk && afterOk;
                     };
-                    auto countMatches = [&](const std::string& line) -> size_t {
-                        size_t count = 0;
+                    struct LineMatchSummary {
+                        size_t count{0};
+                        size_t firstPos{std::string::npos};
+                        size_t firstLen{0};
+                    };
+                    auto countMatches = [&](const std::string& line) -> LineMatchSummary {
+                        LineMatchSummary summary;
 
                         // Two-phase matching: BMH literal pre-filter → regex validation
                         if (bmhSearcher && !req.literalText) {
                             if (bmhSearcher->find(line) == std::string::npos) {
                                 ++localBmhPrefilterSkips;
-                                return 0;
+                                return summary;
                             }
                         }
 
@@ -1202,11 +1207,16 @@ public:
                                 auto pos = bmhSearcher->find(line, from);
                                 if (pos == std::string::npos)
                                     break;
-                                if (boundaryOk(line, pos, rawPattern.size()))
-                                    ++count;
+                                if (boundaryOk(line, pos, rawPattern.size())) {
+                                    if (summary.count == 0) {
+                                        summary.firstPos = pos;
+                                        summary.firstLen = rawPattern.size();
+                                    }
+                                    ++summary.count;
+                                }
                                 from = pos + 1;
                             }
-                            return count;
+                            return summary;
                         }
 
                         // Regex path: full pattern matching (after literal pre-filter if
@@ -1221,8 +1231,13 @@ public:
                             auto m = re.findNext(lineData, lineLen, searchOffset);
                             if (!m)
                                 break;
-                            if (boundaryOk(line, m->position, m->length))
-                                ++count;
+                            if (boundaryOk(line, m->position, m->length)) {
+                                if (summary.count == 0) {
+                                    summary.firstPos = m->position;
+                                    summary.firstLen = m->length;
+                                }
+                                ++summary.count;
+                            }
                             searchOffset = m->position + std::max<size_t>(m->length, 1);
                         }
                         if (collectDetailedTiming) {
@@ -1231,7 +1246,7 @@ public:
                                     GrepClock::now() - regexScanStart)
                                     .count());
                         }
-                        return count;
+                        return summary;
                     };
 
                     GrepFileResult fileResult;
@@ -1282,7 +1297,8 @@ public:
                         if (hitPerFileCap) {
                             return;
                         }
-                        size_t n = countMatches(line);
+                        const LineMatchSummary matchSummary = countMatches(line);
+                        size_t n = matchSummary.count;
                         bool matched = (n > 0);
                         if (req.invert) {
                             matched = !matched;
@@ -1339,41 +1355,22 @@ public:
                                     GrepClock::now() - renderFieldsStart)
                                     .count());
                         }
-                        if (!req.invert && !req.literalText) {
-                            const auto regexScanStart =
-                                collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
-                            ++localRegexSearchCalls;
-                            auto firstMatch = re.findFirst(line);
-                            if (firstMatch) {
-                                gm.columnStart = firstMatch->position + 1;
-                                gm.columnEnd = gm.columnStart + firstMatch->length;
-                            }
-                            if (collectDetailedTiming) {
-                                localRegexScanNs += static_cast<std::uint64_t>(
-                                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                        GrepClock::now() - regexScanStart)
-                                        .count());
-                            }
-                        } else if (!req.invert && req.literalText) {
-                            auto pos = line.find(rawPattern);
-                            if (pos != std::string::npos) {
-                                gm.columnStart = pos + 1;
-                                gm.columnEnd = gm.columnStart + rawPattern.size();
-                            }
+                        if (!req.invert && matchSummary.firstPos != std::string::npos) {
+                            gm.columnStart = matchSummary.firstPos + 1;
+                            gm.columnEnd = gm.columnStart + matchSummary.firstLen;
                         }
                         const auto renderAppendStart =
                             collectDetailedTiming ? GrepClock::now() : GrepClock::time_point{};
                         if (beforeCtx > 0 && !recentBefore.empty()) {
                             gm.before.assign(recentBefore.begin(), recentBefore.end());
                         }
-                        const std::string sanitizedMatchLine = gm.line;
+                        if (beforeCtx > 0) {
+                            pushBefore(gm.line);
+                        }
                         const size_t appendedIdx = fileResult.matches.size();
                         fileResult.matches.push_back(std::move(gm));
                         if (afterCtx > 0) {
                             pendingAfterMatchIdx.push_back(appendedIdx);
-                        }
-                        if (beforeCtx > 0) {
-                            pushBefore(sanitizedMatchLine);
                         }
                         if (collectDetailedTiming) {
                             localMatchRenderNs += static_cast<std::uint64_t>(
