@@ -698,12 +698,12 @@ public:
     Result<std::vector<KGNode>> findNodesByType(std::string_view type, std::size_t limit,
                                                 std::size_t offset) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGNode>> {
-            auto stmtR = db.prepare(
+            auto stmtR = db.prepareCached(
                 "SELECT id, node_key, label, type, created_time, updated_time, properties "
                 "FROM kg_nodes WHERE type = ? LIMIT ? OFFSET ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, type);
             if (!br)
                 return br.error();
@@ -777,10 +777,10 @@ public:
 
     Result<std::size_t> countNodesByType(std::string_view type) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::size_t> {
-            auto stmtR = db.prepare("SELECT COUNT(1) FROM kg_nodes WHERE type = ?");
+            auto stmtR = db.prepareCached("SELECT COUNT(1) FROM kg_nodes WHERE type = ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, type);
             if (!br)
                 return br.error();
@@ -884,10 +884,10 @@ public:
 
     Result<void> deleteNodeById(std::int64_t nodeId) override {
         return withWriteConnection([&](Database& db) -> Result<void> {
-            auto stmtR = db.prepare("DELETE FROM kg_nodes WHERE id = ?");
+            auto stmtR = db.prepareCached("DELETE FROM kg_nodes WHERE id = ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, nodeId);
             if (!br)
                 return br.error();
@@ -988,12 +988,12 @@ public:
     Result<std::vector<KGAlias>> getAliasesForNode(std::int64_t nodeId, std::size_t limit,
                                                    std::size_t offset) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::vector<KGAlias>> {
-            auto stmtR = db.prepare("SELECT id, node_id, alias, source, confidence "
-                                    "FROM kg_aliases WHERE node_id = ? "
-                                    "ORDER BY confidence DESC, alias ASC LIMIT ? OFFSET ?");
+            auto stmtR = db.prepareCached("SELECT id, node_id, alias, source, confidence "
+                                          "FROM kg_aliases WHERE node_id = ? "
+                                          "ORDER BY confidence DESC, alias ASC LIMIT ? OFFSET ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
 
             auto br = stmt.bind(1, nodeId);
             if (!br)
@@ -1088,10 +1088,10 @@ public:
 
     Result<void> removeAliasById(std::int64_t aliasId) override {
         return withWriteConnection([&](Database& db) -> Result<void> {
-            auto stmtR = db.prepare("DELETE FROM kg_aliases WHERE id = ?");
+            auto stmtR = db.prepareCached("DELETE FROM kg_aliases WHERE id = ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, aliasId);
             if (!br)
                 return br.error();
@@ -1101,10 +1101,10 @@ public:
 
     Result<void> removeAliasesForNode(std::int64_t nodeId) override {
         return withWriteConnection([&](Database& db) -> Result<void> {
-            auto stmtR = db.prepare("DELETE FROM kg_aliases WHERE node_id = ?");
+            auto stmtR = db.prepareCached("DELETE FROM kg_aliases WHERE node_id = ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, nodeId);
             if (!br)
                 return br.error();
@@ -1998,10 +1998,10 @@ public:
 
     Result<std::optional<std::int64_t>> getDocumentIdByName(std::string_view file_name) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::optional<std::int64_t>> {
-            auto stmtR = db.prepare("SELECT id FROM documents WHERE file_name = ? LIMIT 1");
+            auto stmtR = db.prepareCached("SELECT id FROM documents WHERE file_name = ? LIMIT 1");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, file_name);
             if (!br)
                 return br.error();
@@ -2016,10 +2016,10 @@ public:
 
     Result<std::optional<std::string>> getDocumentHashById(std::int64_t documentId) override {
         return readPool()->withConnection([&](Database& db) -> Result<std::optional<std::string>> {
-            auto stmtR = db.prepare("SELECT sha256_hash FROM documents WHERE id = ? LIMIT 1");
+            auto stmtR = db.prepareCached("SELECT sha256_hash FROM documents WHERE id = ? LIMIT 1");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, documentId);
             if (!br)
                 return br.error();
@@ -2087,10 +2087,10 @@ public:
             if (!priorCounts) {
                 return priorCounts.error();
             }
-            auto stmtR = db.prepare("DELETE FROM kg_doc_entities WHERE document_id = ?");
+            auto stmtR = db.prepareCached("DELETE FROM kg_doc_entities WHERE document_id = ?");
             if (!stmtR)
                 return stmtR.error();
-            auto stmt = std::move(stmtR).value();
+            auto& stmt = *stmtR.value();
             auto br = stmt.bind(1, documentId);
             if (!br)
                 return br.error();
@@ -2112,10 +2112,10 @@ public:
 
             // Delete the doc:<hash> node
             std::string docNodeKey = "doc:" + std::string(documentHash);
-            auto docStmtR = db.prepare("DELETE FROM kg_nodes WHERE node_key = ?");
+            auto docStmtR = db.prepareCached("DELETE FROM kg_nodes WHERE node_key = ?");
             if (!docStmtR)
                 return docStmtR.error();
-            auto docStmt = std::move(docStmtR).value();
+            auto& docStmt = *docStmtR.value();
             auto br = docStmt.bind(1, docNodeKey);
             if (!br)
                 return br.error();
@@ -2126,7 +2126,7 @@ public:
                 return added.error();
 
             // Delete symbol nodes that have this document_hash in their properties
-            auto symStmtR = db.prepare(R"(
+            auto symStmtR = db.prepareCached(R"(
                 DELETE FROM kg_nodes
                 WHERE CASE WHEN json_valid(properties)
                            THEN json_extract(properties, '$.document_hash') END = ?
@@ -2134,7 +2134,7 @@ public:
             )");
             if (!symStmtR)
                 return symStmtR.error();
-            auto symStmt = std::move(symStmtR).value();
+            auto& symStmt = *symStmtR.value();
             br = symStmt.bind(1, documentHash);
             if (!br)
                 return br.error();

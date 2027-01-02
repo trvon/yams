@@ -127,16 +127,19 @@ Result<void> SqliteVecBackend::Impl::insertEntityVector(const EntityVectorRecord
         return owner;
     }
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kInsertEntityVector, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError,
-                     "Failed to prepare entity insert: " + std::string(sqlite3_errmsg(db_))};
+    std::lock_guard stmt_lock(stmt_mutex_);
+    if (!stmt_insert_entity_) {
+        if (sqlite3_prepare_v2(db_, kInsertEntityVector, -1, &stmt_insert_entity_, nullptr) !=
+            SQLITE_OK) {
+            return Error{ErrorCode::DatabaseError,
+                         "Failed to prepare entity insert: " + std::string(sqlite3_errmsg(db_))};
+        }
     }
-    detail::StmtFinalizeGuard finalize(stmt);
+    detail::StmtResetGuard resetGuard(stmt_insert_entity_);
 
     const std::string typeStr = utils::entityEmbeddingTypeToString(record.embedding_type);
-    bindEntityVectorInsert(stmt, record, typeStr);
-    if (detail::stepWithRetry(stmt) != SQLITE_DONE) {
+    bindEntityVectorInsert(stmt_insert_entity_, record, typeStr);
+    if (detail::stepWithRetry(stmt_insert_entity_) != SQLITE_DONE) {
         return Error{ErrorCode::DatabaseError,
                      "Failed to insert entity vector: " + std::string(sqlite3_errmsg(db_))};
     }
@@ -235,23 +238,30 @@ SqliteVecBackend::Impl::searchEntities(const std::vector<float>& query_embedding
         return std::vector<EntityVectorRecord>{};
     }
 
-    std::string sql =
-        std::string("SELECT ") + kSelectEntityColumns + " FROM entity_vectors WHERE 1=1";
-    if (params.embedding_type) {
-        sql += " AND embedding_type = ?";
-    }
-    if (params.node_type) {
-        sql += " AND node_type = ?";
-    }
-    if (params.document_hash) {
-        sql += " AND document_hash = ?";
-    }
+    const std::size_t filterMask = (params.embedding_type ? 1u : 0u) |
+                                   (params.node_type ? 2u : 0u) | (params.document_hash ? 4u : 0u);
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError, sqlite3_errmsg(db_)};
+    std::lock_guard stmt_lock(stmt_mutex_);
+    sqlite3_stmt*& cachedStmt = stmt_search_entities_[filterMask];
+    if (!cachedStmt) {
+        std::string sql =
+            std::string("SELECT ") + kSelectEntityColumns + " FROM entity_vectors WHERE 1=1";
+        if (params.embedding_type) {
+            sql += " AND embedding_type = ?";
+        }
+        if (params.node_type) {
+            sql += " AND node_type = ?";
+        }
+        if (params.document_hash) {
+            sql += " AND document_hash = ?";
+        }
+        if (sqlite3_prepare_v2(db_, sql.c_str(), static_cast<int>(sql.size()), &cachedStmt,
+                               nullptr) != SQLITE_OK) {
+            return Error{ErrorCode::DatabaseError, sqlite3_errmsg(db_)};
+        }
     }
-    detail::StmtFinalizeGuard finalize(stmt);
+    sqlite3_stmt* stmt = cachedStmt;
+    detail::StmtResetGuard resetGuard(stmt);
 
     std::string typeStr;
     int bindIdx = 1;
@@ -333,13 +343,17 @@ Result<bool> SqliteVecBackend::Impl::hasEntityEmbedding(const std::string& node_
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kHasEntityEmbedding, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError, sqlite3_errmsg(db_)};
+    std::lock_guard stmt_lock(stmt_mutex_);
+    if (!stmt_has_entity_) {
+        if (sqlite3_prepare_v2(db_, kHasEntityEmbedding, -1, &stmt_has_entity_, nullptr) !=
+            SQLITE_OK) {
+            return Error{ErrorCode::DatabaseError, sqlite3_errmsg(db_)};
+        }
     }
-    detail::StmtFinalizeGuard finalize(stmt);
-    sqlite3_bind_text(stmt, 1, node_key.data(), static_cast<int>(node_key.size()), SQLITE_STATIC);
-    return sqlite3_step(stmt) == SQLITE_ROW;
+    detail::StmtResetGuard resetGuard(stmt_has_entity_);
+    sqlite3_bind_text(stmt_has_entity_, 1, node_key.data(), static_cast<int>(node_key.size()),
+                      SQLITE_STATIC);
+    return sqlite3_step(stmt_has_entity_) == SQLITE_ROW;
 }
 
 Result<size_t> SqliteVecBackend::Impl::getEntityVectorCount() {
@@ -348,13 +362,17 @@ Result<size_t> SqliteVecBackend::Impl::getEntityVectorCount() {
         return Error{ErrorCode::NotInitialized, "Database not initialized"};
     }
 
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, kCountEntityVectors, -1, &stmt, nullptr) != SQLITE_OK) {
-        return Error{ErrorCode::DatabaseError, sqlite3_errmsg(db_)};
+    std::lock_guard stmt_lock(stmt_mutex_);
+    if (!stmt_count_entities_) {
+        if (sqlite3_prepare_v2(db_, kCountEntityVectors, -1, &stmt_count_entities_, nullptr) !=
+            SQLITE_OK) {
+            return Error{ErrorCode::DatabaseError, sqlite3_errmsg(db_)};
+        }
     }
-    detail::StmtFinalizeGuard finalize(stmt);
-    return sqlite3_step(stmt) == SQLITE_ROW ? static_cast<size_t>(sqlite3_column_int64(stmt, 0))
-                                            : size_t{0};
+    detail::StmtResetGuard resetGuard(stmt_count_entities_);
+    return sqlite3_step(stmt_count_entities_) == SQLITE_ROW
+               ? static_cast<size_t>(sqlite3_column_int64(stmt_count_entities_, 0))
+               : size_t{0};
 }
 
 Result<void> SqliteVecBackend::Impl::markEntityAsStale(const std::string& node_key) {

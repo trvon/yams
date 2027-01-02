@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -763,6 +764,10 @@ private:
     mutable sqlite3_stmt* stmt_lookup_candidate_rowids_fast_ = nullptr;
     mutable sqlite3_stmt* stmt_lookup_candidate_rowids_legacy_ = nullptr;
     mutable std::unordered_map<std::uint64_t, sqlite3_stmt*> vec0_search_stmts_;
+    mutable std::array<sqlite3_stmt*, 8> stmt_search_entities_{};
+    mutable sqlite3_stmt* stmt_insert_entity_ = nullptr;
+    mutable sqlite3_stmt* stmt_has_entity_ = nullptr;
+    mutable sqlite3_stmt* stmt_count_entities_ = nullptr;
 
     // Thread safety: acquire `mutex_` before `stmt_mutex_`.
     mutable std::shared_mutex mutex_;
