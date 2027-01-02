@@ -2,15 +2,16 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 struct sqlite3;
 struct sqlite3_stmt;
 
 namespace yams::storage {
+
+class StatementCache;
 
 class Statement {
 public:
@@ -38,8 +39,18 @@ public:
     int columnCount() const;
 
 private:
+    friend class StatementCache;
+    struct CacheState;
+
+    Statement(sqlite3* db, sqlite3_stmt* stmt, std::weak_ptr<CacheState> cacheState,
+              std::string cacheKey, uint64_t cacheGen) noexcept;
+    void release() noexcept;
+
     sqlite3_stmt* stmt_ = nullptr;
     sqlite3* db_ = nullptr;
+    std::weak_ptr<CacheState> cacheState_;
+    std::string cacheKey_;
+    uint64_t cacheGen_ = 0;
 };
 
 class Database {
@@ -69,6 +80,8 @@ public:
     std::string getVersion() const;
 
 private:
+    friend class StatementCache;
+
     sqlite3* db_ = nullptr;
     std::string path_;
 };
@@ -76,14 +89,17 @@ private:
 class StatementCache {
 public:
     explicit StatementCache(Database& db);
+    ~StatementCache();
+
+    StatementCache(const StatementCache&) = delete;
+    StatementCache& operator=(const StatementCache&) = delete;
 
     Statement get(const std::string& key, const std::string& sql);
     void clear();
 
 private:
     Database& db_;
-    std::unordered_map<std::string, std::string> sqlCache_;
-    mutable std::mutex mutex_;
+    std::shared_ptr<Statement::CacheState> state_;
 };
 
 } // namespace yams::storage

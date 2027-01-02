@@ -8,14 +8,21 @@
 #include <yams/storage/sqlite_retry.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
+
+#include <yams/core/thread_annotations.h>
 
 namespace yams::storage {
 
@@ -37,29 +44,79 @@ void trace_reference_db_lifetime(const char* event, const void* self, std::strin
 
 } // namespace
 
+struct Statement::CacheState {
+    static constexpr std::size_t kMaxKeys = 64;
+    static constexpr std::size_t kMaxStmtsPerKey = 4;
+
+    struct Entry {
+        std::string sql;
+        uint64_t generation = 0;
+        std::array<sqlite3_stmt*, kMaxStmtsPerKey> stmts{};
+        std::size_t count = 0;
+    };
+
+    mutable std::mutex mutex;
+    bool closed YAMS_GUARDED_BY(mutex) = false;
+    uint64_t nextGeneration YAMS_GUARDED_BY(mutex) = 1;
+    std::unordered_map<std::string, Entry> entries YAMS_GUARDED_BY(mutex);
+};
+
 Statement::Statement(sqlite3* db, const std::string& sql) : db_(db) {
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt_, nullptr) != SQLITE_OK) {
+    if (sql.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Failed to prepare statement: SQL exceeds INT_MAX bytes");
+    }
+    if (sqlite3_prepare_v2(db, sql.c_str(), static_cast<int>(sql.size()), &stmt_, nullptr) !=
+        SQLITE_OK) {
         throw std::runtime_error(
             fmt::format("Failed to prepare statement: {}", sqlite3_errmsg(db)));
     }
 }
 
-Statement::~Statement() {
-    if (stmt_) {
-        sqlite3_finalize(stmt_);
+Statement::Statement(sqlite3* db, sqlite3_stmt* stmt, std::weak_ptr<CacheState> cacheState,
+                     std::string cacheKey, uint64_t cacheGen) noexcept
+    : stmt_(stmt), db_(db), cacheState_(std::move(cacheState)), cacheKey_(std::move(cacheKey)),
+      cacheGen_(cacheGen) {}
+
+void Statement::release() noexcept {
+    sqlite3_stmt* s = std::exchange(stmt_, nullptr);
+    if (!s) {
+        return;
     }
+
+    if (auto state = cacheState_.lock()) {
+        if (sqlite3_reset(s) == SQLITE_OK && sqlite3_clear_bindings(s) == SQLITE_OK) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (!state->closed) {
+                auto it = state->entries.find(cacheKey_);
+                if (it != state->entries.end() && it->second.generation == cacheGen_ &&
+                    it->second.count < CacheState::kMaxStmtsPerKey) {
+                    it->second.stmts[it->second.count++] = s;
+                    return;
+                }
+            }
+        }
+    }
+
+    sqlite3_finalize(s);
+}
+
+Statement::~Statement() {
+    release();
 }
 
 Statement::Statement(Statement&& other) noexcept
-    : stmt_(std::exchange(other.stmt_, nullptr)), db_(other.db_) {}
+    : stmt_(std::exchange(other.stmt_, nullptr)), db_(other.db_),
+      cacheState_(std::move(other.cacheState_)), cacheKey_(std::move(other.cacheKey_)),
+      cacheGen_(std::exchange(other.cacheGen_, 0)) {}
 
 Statement& Statement::operator=(Statement&& other) noexcept {
     if (this != &other) {
-        if (stmt_) {
-            sqlite3_finalize(stmt_);
-        }
+        release();
         stmt_ = std::exchange(other.stmt_, nullptr);
         db_ = other.db_;
+        cacheState_ = std::move(other.cacheState_);
+        cacheKey_ = std::move(other.cacheKey_);
+        cacheGen_ = std::exchange(other.cacheGen_, 0);
     }
     return *this;
 }
@@ -77,7 +134,8 @@ void Statement::bind(int index, int64_t value) {
 }
 
 void Statement::bind(int index, const std::string& value) {
-    if (sqlite3_bind_text(stmt_, index, value.c_str(), -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+    if (sqlite3_bind_text(stmt_, index, value.data(), static_cast<int>(value.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
         throw std::runtime_error("Failed to bind text parameter");
     }
 }
@@ -128,7 +186,11 @@ int64_t Statement::getInt64(int col) const {
 
 std::string Statement::getString(int col) const {
     const char* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt_, col));
-    return text ? std::string(text) : std::string();
+    if (!text) {
+        return {};
+    }
+    const int bytes = sqlite3_column_bytes(stmt_, col);
+    return bytes > 0 ? std::string(text, static_cast<std::size_t>(bytes)) : std::string();
 }
 
 bool Statement::isNull(int col) const {
@@ -315,21 +377,125 @@ std::string Database::getVersion() const {
     return sqlite3_libversion();
 }
 
-StatementCache::StatementCache(Database& db) : db_(db) {}
+StatementCache::StatementCache(Database& db)
+    : db_(db), state_(std::make_shared<Statement::CacheState>()) {}
+
+StatementCache::~StatementCache() {
+    clear();
+}
 
 Statement StatementCache::get(const std::string& key, const std::string& sql) {
-    std::lock_guard lock(mutex_);
-    auto it = sqlCache_.find(key);
-    if (it != sqlCache_.end()) {
-        return db_.prepare(it->second);
+    if (!db_.db_) {
+        throw std::runtime_error("Database not initialized");
     }
-    sqlCache_[key] = sql;
-    return db_.prepare(sql);
+
+    // Pre-copy key outside lock and before any sqlite3_stmt* checkout/prepare so moving it into
+    // Statement is strictly noexcept and never leaks a handle on allocation failure.
+    std::string keyCopy(key);
+    std::string prepareSql;
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        auto it = state_->entries.find(keyCopy);
+        if (it != state_->entries.end() && (sql.empty() || it->second.sql == sql)) {
+            const uint64_t generation = it->second.generation;
+            if (it->second.count > 0) {
+                sqlite3_stmt* cached = it->second.stmts[--it->second.count];
+                it->second.stmts[it->second.count] = nullptr;
+                return Statement(db_.db_, cached, state_, std::move(keyCopy), generation);
+            }
+            prepareSql = it->second.sql;
+        }
+    }
+
+    if (prepareSql.empty()) {
+        if (sql.empty()) {
+            throw std::runtime_error("Failed to prepare statement: empty SQL for uncached key");
+        }
+        prepareSql = sql;
+    }
+
+    if (prepareSql.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Failed to prepare statement: SQL exceeds INT_MAX bytes");
+    }
+
+    sqlite3_stmt* rawStmt = nullptr;
+    if (sqlite3_prepare_v2(db_.db_, prepareSql.c_str(), static_cast<int>(prepareSql.size()),
+                           &rawStmt, nullptr) != SQLITE_OK ||
+        rawStmt == nullptr) {
+        if (rawStmt) {
+            sqlite3_finalize(rawStmt);
+        }
+        throw std::runtime_error(
+            fmt::format("Failed to prepare statement: {}", sqlite3_errmsg(db_.db_)));
+    }
+
+    using StmtPtr = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+    StmtPtr stmtGuard(rawStmt, &sqlite3_finalize);
+
+    struct StaleBatch {
+        std::array<sqlite3_stmt*, Statement::CacheState::kMaxStmtsPerKey> stmts{};
+        std::size_t count = 0;
+        ~StaleBatch() {
+            for (std::size_t i = 0; i < count; ++i) {
+                sqlite3_finalize(stmts[i]);
+            }
+        }
+    } stale;
+
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->closed = false;
+        auto it = state_->entries.find(keyCopy);
+        if (it != state_->entries.end()) {
+            if (it->second.sql == prepareSql) {
+                generation = it->second.generation;
+            } else {
+                stale.stmts = it->second.stmts;
+                stale.count = it->second.count;
+                it->second.stmts.fill(nullptr);
+                it->second.count = 0;
+                it->second.sql = std::move(prepareSql);
+                generation = state_->nextGeneration++;
+                it->second.generation = generation;
+            }
+        } else {
+            if (state_->entries.size() >= Statement::CacheState::kMaxKeys &&
+                !state_->entries.empty()) {
+                auto victim = state_->entries.begin();
+                stale.stmts = victim->second.stmts;
+                stale.count = victim->second.count;
+                state_->entries.erase(victim);
+            }
+            generation = state_->nextGeneration++;
+            Statement::CacheState::Entry entry;
+            entry.sql = std::move(prepareSql);
+            entry.generation = generation;
+            state_->entries.emplace(keyCopy, std::move(entry));
+        }
+    }
+
+    return Statement(db_.db_, stmtGuard.release(), state_, std::move(keyCopy), generation);
 }
 
 void StatementCache::clear() {
-    std::lock_guard lock(mutex_);
-    sqlCache_.clear();
+    std::vector<sqlite3_stmt*> toFinalize;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->closed = true;
+        toFinalize.reserve(state_->entries.size() * Statement::CacheState::kMaxStmtsPerKey);
+        for (auto& [_, entry] : state_->entries) {
+            for (std::size_t i = 0; i < entry.count; ++i) {
+                toFinalize.push_back(entry.stmts[i]);
+            }
+            entry.count = 0;
+        }
+        state_->entries.clear();
+    }
+    for (sqlite3_stmt* s : toFinalize) {
+        sqlite3_finalize(s);
+    }
 }
 
 } // namespace yams::storage
