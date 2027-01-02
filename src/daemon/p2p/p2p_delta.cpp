@@ -439,7 +439,16 @@ Result<BootstrapPhaseResult> sendBootstrapPhase(FrameSource& frames, const std::
         std::ranges::any_of(handshake.localVersion.counters(), [&](const auto& entry) {
             return entry.first != localNodeId && entry.second != 0;
         });
-    const bool offer = handshake.peerVersion.empty() && hasForeignWriter;
+    const bool hasThirdPartyWriter =
+        std::ranges::any_of(handshake.localVersion.counters(), [&](const auto& entry) {
+            return entry.first != localNodeId && entry.first != handshake.peerNodeId &&
+                   entry.second != 0;
+        });
+    // When rehydrating a pinned peer's own wiped op-store without third-party writers, stream
+    // full signed delta history instead of requiring an operator-enrolled cold bootstrap snapshot.
+    const bool offer =
+        handshake.peerVersion.empty() &&
+        (hasThirdPartyWriter || (hasForeignWriter && !handshake.peerRehydrationNeeded));
     if (auto written = writeJson(
             frames, Json{{"type", "replication_mode"}, {"mode", offer ? "snapshot" : "delta"}},
             options.timeout);
@@ -652,21 +661,122 @@ Result<void> validateAndQuarantineWriter(memory_sync::MemorySyncService& service
     return {};
 }
 
+Result<void> validateSelfRehydrationDeltas(memory_sync::MemorySyncService& service,
+                                           const std::string& localNodeId,
+                                           const PeerHandshakeResult& handshake,
+                                           std::span<const memory_sync::MemoryDelta> selfDeltas,
+                                           bool peerMadeCausalProgress) {
+    const auto expected = handshake.peerCommitments.find(localNodeId);
+    const auto expectedCounter = handshake.peerVersion.get(localNodeId);
+    if (expectedCounter == 0) {
+        if (!selfDeltas.empty()) {
+            return Error{ErrorCode::ValidationError,
+                         "authenticated peer self-rehydration commitment is unavailable"};
+        }
+        return {};
+    }
+    if (expected == handshake.peerCommitments.end() ||
+        expected->second.counter != expectedCounter) {
+        return Error{ErrorCode::ValidationError,
+                     "authenticated peer self-rehydration commitment is unavailable"};
+    }
+    const auto localCounter = service.currentVersion().get(localNodeId);
+    if (selfDeltas.empty()) {
+        if (peerMadeCausalProgress) {
+            // Peer delivered its own causal-dependency ops in this bounded session to unlock
+            // later self ops in the next session.
+            return {};
+        }
+        return Error{ErrorCode::ValidationError,
+                     "self-history rehydration received no self operations from peer"};
+    }
+    std::uint64_t maxReceivedCounter = localCounter;
+    for (const auto& delta : selfDeltas) {
+        const auto c = delta.record.vv.get(localNodeId);
+        if (c > maxReceivedCounter) {
+            maxReceivedCounter = c;
+        }
+    }
+    if (maxReceivedCounter < expectedCounter) {
+        // Bounded multi-session rehydration: verify strict contiguity (L+1..M). Per-op Ed25519
+        // signatures and payload hashes are verified by applyDeltas(); the full commitment at
+        // expectedCounter is verified on the final session when maxReceivedCounter ==
+        // expectedCounter.
+        std::vector<std::uint64_t> counters;
+        counters.reserve(selfDeltas.size());
+        for (const auto& delta : selfDeltas) {
+            counters.push_back(delta.record.vv.get(localNodeId));
+        }
+        std::ranges::sort(counters);
+        std::uint64_t cursor = localCounter;
+        for (const auto c : counters) {
+            if (c != cursor + 1) {
+                return Error{ErrorCode::ValidationError,
+                             "bounded self-history rehydration prefix is not contiguous"};
+            }
+            cursor = c;
+        }
+        return {};
+    }
+    auto verdict = service.validateHistoryExtension(localNodeId, selfDeltas, expected->second);
+    if (!verdict) {
+        return verdict.error();
+    }
+    if (verdict.value()) {
+        // TLA+ NeverSelfQuarantine: reject tampered peer-supplied self ops without
+        // quarantining localNodeId.
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): checked above
+        return Error{verdict.value()->code,
+                     "self-history rehydration rejected tampered peer ops: " +
+                         verdict.value()->reason};
+    }
+    return {};
+}
+
 Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& localNodeId,
                                    memory_sync::MemorySyncService& service,
                                    memory_sync::VersionVector peerVersion,
-                                   const memory_sync::VersionVector& localFrontier,
+                                   const PeerHandshakeResult& handshake,
                                    const DeltaExchangeOptions& options) {
     YAMS_ZONE_SCOPED_N("p2p.delta.send");
     DeltaExchangeStats stats;
     std::size_t sessionBytes = 0;
+    const auto& localFrontier = handshake.localVersion;
     const auto maxWriterCounter = localFrontier.get(localNodeId);
+    std::map<memory_sync::NodeId, std::uint64_t> rehydrationFrontiers;
+    if (!options.allowThirdPartyForwarding && handshake.peerRehydrationNeeded) {
+        // Reserve the Round 3 local writer advance first (unlocks causal dependencies of
+        // rehydrated self ops), and give the remaining session budget to peer self-rehydration.
+        const auto localCurrent = peerVersion.get(localNodeId);
+        const auto localAdvance =
+            maxWriterCounter > localCurrent ? (maxWriterCounter - localCurrent) : 0;
+        const auto localBudget = std::min<std::uint64_t>(localAdvance, options.maxDeltasPerSession);
+        if (localBudget > 0) {
+            rehydrationFrontiers[localNodeId] = localCurrent + localBudget;
+        }
+        const auto peerRemainingBudget =
+            options.maxDeltasPerSession > localBudget
+                ? static_cast<std::uint64_t>(options.maxDeltasPerSession - localBudget)
+                : 0;
+        const auto peerCurrent = peerVersion.get(handshake.peerNodeId);
+        const auto peerTarget = localFrontier.get(handshake.peerNodeId);
+        if (peerTarget > peerCurrent && peerRemainingBudget > 0) {
+            rehydrationFrontiers[handshake.peerNodeId] =
+                std::min(peerTarget, peerCurrent + peerRemainingBudget);
+        }
+    }
     for (std::size_t batchIndex = 0; batchIndex < options.maxBatches; ++batchIndex) {
-        auto batch = options.allowThirdPartyForwarding
-                         ? service.exportAllDeltasAfter(peerVersion, options.maxDeltasPerBatch,
-                                                        localFrontier.counters())
-                         : service.exportLocalDeltasAfter(peerVersion, options.maxDeltasPerBatch,
-                                                          maxWriterCounter);
+        const auto remainingSessionDeltas = options.maxDeltasPerSession - stats.deltasSent;
+        const auto batchLimit = handshake.peerRehydrationNeeded
+                                    ? std::min(options.maxDeltasPerBatch,
+                                               std::max<std::size_t>(1, remainingSessionDeltas))
+                                    : options.maxDeltasPerBatch;
+        auto batch =
+            options.allowThirdPartyForwarding
+                ? service.exportAllDeltasAfter(peerVersion, batchLimit, localFrontier.counters())
+                : (handshake.peerRehydrationNeeded
+                       ? service.exportAllDeltasAfter(peerVersion, batchLimit, rehydrationFrontiers)
+                       : service.exportLocalDeltasAfter(peerVersion, batchLimit, maxWriterCounter));
         if (!batch) {
             return batch.error();
         }
@@ -674,6 +784,11 @@ Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& local
             batch.value().deltas.size() > options.maxDeltasPerSession - stats.deltasSent) {
             return Error{ErrorCode::ResourceExhausted,
                          "p2p delta exchange exceeded aggregate delta limit"};
+        }
+        if (handshake.peerRehydrationNeeded &&
+            (batchIndex + 1 == options.maxBatches ||
+             stats.deltasSent + batch.value().deltas.size() >= options.maxDeltasPerSession)) {
+            batch.value().hasMore = false;
         }
         auto encoded = encodeBatch(batch.value());
         if (!encoded) {
@@ -706,6 +821,11 @@ Result<DeltaExchangeStats> sendAll(FrameSource& frames, const std::string& local
                 std::ranges::any_of(acknowledgement.value().version.counters(), [&](const auto& e) {
                     return e.second > peerVersion.get(e.first);
                 });
+        } else if (handshake.peerRehydrationNeeded) {
+            madeProgress =
+                acknowledgement.value().version.get(localNodeId) > peerVersion.get(localNodeId) ||
+                acknowledgement.value().version.get(handshake.peerNodeId) >
+                    peerVersion.get(handshake.peerNodeId);
         } else {
             madeProgress =
                 acknowledgement.value().version.get(localNodeId) > peerVersion.get(localNodeId);
@@ -731,6 +851,8 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
     std::size_t sessionBytes = 0;
     std::vector<memory_sync::MemoryDelta> staged;
     staged.reserve(options.maxDeltasPerSession);
+    const auto preApplyLocalCounter = service.currentVersion().get(localNodeId);
+    const auto preApplyPeerCounter = service.currentVersion().get(handshake.peerNodeId);
     auto projectedVersion = service.currentVersion();
     for (std::size_t batchIndex = 0; batchIndex < options.maxBatches; ++batchIndex) {
         auto batch =
@@ -739,9 +861,22 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
         if (!batch) {
             return batch.error();
         }
+        // TLA+ NeverSelfQuarantine: reject any peer-delivered delta claiming origin == localNodeId
+        // unless self-history rehydration was authenticated in the handshake (even when third-party
+        // forwarding is enabled).
+        if (!handshake.selfRehydrationNeeded &&
+            std::ranges::any_of(batch.value().batch.deltas, [&](const memory_sync::MemoryDelta& d) {
+                return d.record.origin == localNodeId;
+            })) {
+            return Error{ErrorCode::Unauthorized,
+                         "p2p peer delivered local writer delta outside self-rehydration"};
+        }
         if (!options.allowThirdPartyForwarding &&
             std::ranges::any_of(batch.value().batch.deltas, [&](const memory_sync::MemoryDelta& d) {
-                return d.record.origin != handshake.peerNodeId;
+                const bool isPeer = d.record.origin == handshake.peerNodeId;
+                const bool isSelfRehydrate =
+                    handshake.selfRehydrationNeeded && d.record.origin == localNodeId;
+                return !isPeer && !isSelfRehydrate;
             })) {
             return Error{ErrorCode::Unauthorized,
                          "p2p delta origin does not match authenticated peer"};
@@ -763,7 +898,9 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
             }
             continue;
         }
-        if (!options.allowThirdPartyForwarding) {
+        std::uint64_t expectedSelfCounterAfterApply = preApplyLocalCounter;
+        std::uint64_t expectedPeerCounterAfterApply = preApplyPeerCounter;
+        if (!options.allowThirdPartyForwarding && !handshake.selfRehydrationNeeded) {
             if (auto checked = validateAndQuarantineWriter(service, localNodeId, handshake,
                                                            handshake.peerNodeId, staged);
                 !checked) {
@@ -788,19 +925,67 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
                 i = j;
             }
             std::span<const memory_sync::MemoryDelta> peerSlice;
+            std::span<const memory_sync::MemoryDelta> selfSlice;
             for (const auto& [origin, slice] : writerSlices) {
                 if (origin == handshake.peerNodeId) {
                     peerSlice = slice;
-                    break;
+                } else if (origin == localNodeId) {
+                    selfSlice = slice;
                 }
             }
-            if (auto checked = validateAndQuarantineWriter(service, localNodeId, handshake,
-                                                           handshake.peerNodeId, peerSlice);
-                !checked) {
-                return checked.error();
+            const auto peerExpectedCounter = handshake.peerVersion.get(handshake.peerNodeId);
+            auto peerMaxReceived = service.currentVersion().get(handshake.peerNodeId);
+            for (const auto& delta : peerSlice) {
+                const auto c = delta.record.vv.get(handshake.peerNodeId);
+                if (c > peerMaxReceived) {
+                    peerMaxReceived = c;
+                }
+            }
+            const bool boundedPeerPartialDuringRehydration = handshake.selfRehydrationNeeded &&
+                                                             !selfSlice.empty() &&
+                                                             peerMaxReceived < peerExpectedCounter;
+            if (!boundedPeerPartialDuringRehydration) {
+                if (auto checked = validateAndQuarantineWriter(service, localNodeId, handshake,
+                                                               handshake.peerNodeId, peerSlice);
+                    !checked) {
+                    return checked.error();
+                }
+            } else if (!peerSlice.empty()) {
+                // Bounded multi-session rehydration: peer's later ops may causally depend on
+                // still-rehydrating self ops; verify strict contiguity here while applyDeltas()
+                // enforces Ed25519 signatures and hash-chain links.
+                std::vector<std::uint64_t> counters;
+                counters.reserve(peerSlice.size());
+                for (const auto& delta : peerSlice) {
+                    counters.push_back(delta.record.vv.get(handshake.peerNodeId));
+                }
+                std::ranges::sort(counters);
+                std::uint64_t cursor = service.currentVersion().get(handshake.peerNodeId);
+                for (const auto c : counters) {
+                    if (c != cursor + 1) {
+                        return Error{ErrorCode::ValidationError,
+                                     "bounded peer delta prefix during rehydration is not "
+                                     "contiguous"};
+                    }
+                    cursor = c;
+                }
+                expectedPeerCounterAfterApply = peerMaxReceived;
+            }
+            if (handshake.selfRehydrationNeeded) {
+                if (auto checked = validateSelfRehydrationDeltas(service, localNodeId, handshake,
+                                                                 selfSlice, !peerSlice.empty());
+                    !checked) {
+                    return checked.error();
+                }
+                for (const auto& delta : selfSlice) {
+                    const auto c = delta.record.vv.get(localNodeId);
+                    if (c > expectedSelfCounterAfterApply) {
+                        expectedSelfCounterAfterApply = c;
+                    }
+                }
             }
             for (const auto& [origin, slice] : writerSlices) {
-                if (origin == handshake.peerNodeId) {
+                if (origin == handshake.peerNodeId || origin == localNodeId) {
                     continue;
                 }
                 if (auto checked = validateAndQuarantineWriter(service, localNodeId, handshake,
@@ -822,6 +1007,15 @@ Result<DeltaExchangeStats> receiveAll(FrameSource& frames, const std::string& lo
         auto applied = service.applyDeltas(staged);
         if (!applied) {
             return applied.error();
+        }
+        if (handshake.selfRehydrationNeeded &&
+            (applied.value().version.get(localNodeId) < expectedSelfCounterAfterApply ||
+             applied.value().version.get(handshake.peerNodeId) < expectedPeerCounterAfterApply ||
+             !applied.value().quarantined.empty() ||
+             (expectedSelfCounterAfterApply == preApplyLocalCounter &&
+              applied.value().version.get(handshake.peerNodeId) <= preApplyPeerCounter))) {
+            return Error{ErrorCode::Unauthorized,
+                         "self-history rehydration failed to verify all peer-delivered ops"};
         }
         if (auto ack = writeJson(frames, acknowledgementJson(applied.value()), options.timeout);
             !ack) {
@@ -891,8 +1085,8 @@ Result<DeltaExchangeStats> runDeltaExchange(FrameSource& frames, const std::stri
         if (!boot) {
             return boot.error();
         }
-        auto sent = sendAll(frames, localNodeId, service, boot.value().peerVersion,
-                            handshake.localVersion, options);
+        auto sent =
+            sendAll(frames, localNodeId, service, boot.value().peerVersion, handshake, options);
         if (!sent) {
             return sent.error();
         }

@@ -114,6 +114,10 @@ struct PeerHandshakeConfig {
     std::set<memory_sync::NodeId> localQuarantinedWriters{};
     std::function<Result<memory_sync::WriterHistoryCommitment>(std::uint64_t)>
         resolveLocalCommitment{};
+    /// Resolves any writer's historical commitment at `counter` (used to verify a pinned peer's
+    /// local prefix during signed self-history rehydration).
+    std::function<Result<memory_sync::WriterHistoryCommitment>(std::string_view, std::uint64_t)>
+        resolveWriterCommitment{};
     std::function<Result<memory_sync::WriterHistoryCommitment>(std::uint64_t, std::size_t,
                                                                std::size_t)>
         resolveLocalWindow{};
@@ -140,6 +144,12 @@ struct PeerHandshakeResult {
     bool peerPrefixMatches{false};
     bool firstContactPinned{false};
     bool pinnedByOperator{false};
+    /// True when this node's own writer watermark is behind a pinned peer's authenticated
+    /// watermark for our nodeId, so this session rehydrates our own signed history from the peer.
+    bool selfRehydrationNeeded{false};
+    /// True when the pinned peer's own writer watermark is behind our durable watermark for the
+    /// peer, so this session exports the peer's own signed history back to it.
+    bool peerRehydrationNeeded{false};
 
     [[nodiscard]] std::uint64_t peerWatermark(std::string_view writerId) const;
 };
