@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -29,9 +30,16 @@ struct DirectoryPriorIndex {
         std::unordered_set<std::string> tokens;
     };
 
+    struct StringViewHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+
     std::uint64_t changeSequence{0};
     std::vector<DirEntry> dirs;
-    std::unordered_map<std::string, std::size_t> dirByPath;
+    std::unordered_map<std::string, std::size_t, StringViewHash, std::equal_to<>> dirByPath;
     std::unordered_map<std::string, std::vector<std::size_t>> tokenToDirs;
     std::unordered_map<std::string, double> tokenIdf;
     bool hasExplicitTags{false};
@@ -131,13 +139,19 @@ struct DirectoryPriorIndex {
         if (dirScores.empty() || dirByPath.empty() || filePath.empty()) {
             return 0.0;
         }
-        std::string norm = normalizePath(filePath);
+        std::string normBuf;
+        std::string_view norm = filePath;
+        if (filePath.find('\\') != std::string_view::npos ||
+            (filePath.size() > 1 && filePath.back() == '/')) {
+            normBuf = normalizePath(filePath);
+            norm = normBuf;
+        }
         double best = 0.0;
         std::size_t slash = norm.rfind('/');
-        while (slash != std::string::npos) {
+        while (slash != std::string_view::npos) {
             std::string_view candidate =
-                (slash == 0) ? std::string_view("/") : std::string_view(norm).substr(0, slash);
-            if (auto it = dirByPath.find(std::string(candidate)); it != dirByPath.end()) {
+                (slash == 0) ? std::string_view("/") : norm.substr(0, slash);
+            if (auto it = dirByPath.find(candidate); it != dirByPath.end()) {
                 if (auto sit = dirScores.find(it->second); sit != dirScores.end()) {
                     best = std::max(best, sit->second);
                 }

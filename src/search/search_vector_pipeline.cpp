@@ -216,9 +216,15 @@ aggregateChunkVectorScores(std::vector<vector::VectorRecord> vectorRecords,
                 }
                 record.relevance_score = static_cast<float>(std::min(sum, 1.0));
             } else if (aggStrategy == Agg::TOP_K_AVG || aggStrategy == Agg::WEIGHTED_TOP_K_AVG) {
-                std::sort(scores.begin(), scores.end(), std::greater<>());
                 const size_t configuredTopK = std::max<size_t>(1, config.chunkAggregationTopK);
                 const size_t k = std::min(scores.size(), configuredTopK);
+                if (scores.size() > k) {
+                    std::partial_sort(scores.begin(),
+                                      scores.begin() + static_cast<std::ptrdiff_t>(k), scores.end(),
+                                      std::greater<>());
+                } else {
+                    std::sort(scores.begin(), scores.end(), std::greater<>());
+                }
                 double sum = 0.0;
                 if (aggStrategy == Agg::TOP_K_AVG) {
                     for (size_t i = 0; i < k; ++i) {
@@ -245,7 +251,7 @@ aggregateChunkVectorScores(std::vector<vector::VectorRecord> vectorRecords,
         deduped.push_back(std::move(record));
     }
 
-    std::sort(deduped.begin(), deduped.end(), [](const auto& a, const auto& b) {
+    auto vecCmp = [](const auto& a, const auto& b) {
         if (a.relevance_score != b.relevance_score) {
             return a.relevance_score > b.relevance_score;
         }
@@ -253,9 +259,13 @@ aggregateChunkVectorScores(std::vector<vector::VectorRecord> vectorRecords,
             return a.document_hash < b.document_hash;
         }
         return a.chunk_id < b.chunk_id;
-    });
+    };
     if (deduped.size() > limit) {
+        std::partial_sort(deduped.begin(), deduped.begin() + static_cast<std::ptrdiff_t>(limit),
+                          deduped.end(), vecCmp);
         deduped.resize(limit);
+    } else {
+        std::sort(deduped.begin(), deduped.end(), vecCmp);
     }
     return deduped;
 }
@@ -266,33 +276,39 @@ dedupeEntityVectorRecords(std::vector<vector::EntityVectorRecord> entityRecords,
         return entityRecords;
     }
 
-    std::unordered_map<std::string, size_t> bestByHash;
-    bestByHash.reserve(entityRecords.size());
+    // Store indices into entityRecords so string_view keys stay valid throughout the loop.
+    std::unordered_map<std::string_view, size_t> bestIdxByHash;
+    bestIdxByHash.reserve(entityRecords.size());
 
-    std::vector<vector::EntityVectorRecord> deduped;
-    deduped.reserve(entityRecords.size());
-
-    for (const auto& er : entityRecords) {
+    for (size_t i = 0; i < entityRecords.size(); ++i) {
+        const auto& er = entityRecords[i];
         if (er.document_hash.empty() || !std::isfinite(er.relevance_score)) {
             continue;
         }
-        auto it = bestByHash.find(er.document_hash);
-        if (it == bestByHash.end()) {
-            bestByHash[er.document_hash] = deduped.size();
-            deduped.push_back(er);
-        } else if (er.relevance_score > deduped[it->second].relevance_score) {
-            deduped[it->second] = er;
+        auto [it, inserted] = bestIdxByHash.emplace(er.document_hash, i);
+        if (!inserted && er.relevance_score > entityRecords[it->second].relevance_score) {
+            it->second = i;
         }
     }
 
-    std::sort(deduped.begin(), deduped.end(), [](const auto& a, const auto& b) {
+    std::vector<vector::EntityVectorRecord> deduped;
+    deduped.reserve(bestIdxByHash.size());
+    for (const auto& [_, bestIdx] : bestIdxByHash) {
+        deduped.push_back(std::move(entityRecords[bestIdx]));
+    }
+
+    auto entityCmp = [](const auto& a, const auto& b) {
         if (a.relevance_score != b.relevance_score) {
             return a.relevance_score > b.relevance_score;
         }
         return a.node_key < b.node_key;
-    });
+    };
     if (deduped.size() > limit) {
+        std::partial_sort(deduped.begin(), deduped.begin() + static_cast<std::ptrdiff_t>(limit),
+                          deduped.end(), entityCmp);
         deduped.resize(limit);
+    } else {
+        std::sort(deduped.begin(), deduped.end(), entityCmp);
     }
     return deduped;
 }
@@ -600,10 +616,15 @@ mergeAuxiliaryVectorCandidates(std::vector<ComponentResult> components,
     }
 
     const auto rankAndCap = [&](std::vector<ComponentResult>& results) {
-        std::sort(results.begin(), results.end(),
-                  [](const auto& lhs, const auto& rhs) { return lhs.score > rhs.score; });
+        auto scoreCmp = [](const auto& lhs, const auto& rhs) { return lhs.score > rhs.score; };
         if (results.size() > config.vectorMaxResults) {
+            std::partial_sort(results.begin(),
+                              results.begin() +
+                                  static_cast<std::ptrdiff_t>(config.vectorMaxResults),
+                              results.end(), scoreCmp);
             results.resize(config.vectorMaxResults);
+        } else {
+            std::sort(results.begin(), results.end(), scoreCmp);
         }
         for (std::size_t rank = 0; rank < results.size(); ++rank) {
             results[rank].rank = rank;

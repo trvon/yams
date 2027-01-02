@@ -2022,7 +2022,6 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::simeonPqSearchUnlocked
                          scores.end(), cmp);
         scores.resize(approxK);
     }
-    std::sort(scores.begin(), scores.end(), cmp);
     if (diagnostics != nullptr) {
         diagnostics->topKSelectionNanoseconds +=
             static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2229,27 +2228,38 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::simeonPqSearchUnlocked
             for (auto& [_, cand] : bestByDocument) {
                 candidates.push_back(std::move(cand));
             }
-            std::sort(candidates.begin(), candidates.end(),
-                      [](const RerankCandidate& lhs, const RerankCandidate& rhs) {
-                          if (lhs.similarity != rhs.similarity) {
-                              return lhs.similarity > rhs.similarity;
-                          }
-                          if (lhs.document_hash != rhs.document_hash) {
-                              return lhs.document_hash < rhs.document_hash;
-                          }
-                          return lhs.chunk_id < rhs.chunk_id;
-                      });
+            auto docTopKCmp = [](const RerankCandidate& lhs, const RerankCandidate& rhs) {
+                if (lhs.similarity != rhs.similarity) {
+                    return lhs.similarity > rhs.similarity;
+                }
+                if (lhs.document_hash != rhs.document_hash) {
+                    return lhs.document_hash < rhs.document_hash;
+                }
+                return lhs.chunk_id < rhs.chunk_id;
+            };
+            if (candidates.size() > k) {
+                std::partial_sort(candidates.begin(),
+                                  candidates.begin() + static_cast<std::ptrdiff_t>(k),
+                                  candidates.end(), docTopKCmp);
+                candidates.resize(k);
+            } else {
+                std::sort(candidates.begin(), candidates.end(), docTopKCmp);
+            }
         } else {
-            std::sort(candidates.begin(), candidates.end(),
-                      [](const RerankCandidate& lhs, const RerankCandidate& rhs) {
-                          if (lhs.similarity != rhs.similarity) {
-                              return lhs.similarity > rhs.similarity;
-                          }
-                          return lhs.chunk_id < rhs.chunk_id;
-                      });
-        }
-        if (candidates.size() > k) {
-            candidates.resize(k);
+            auto chunkCmp = [](const RerankCandidate& lhs, const RerankCandidate& rhs) {
+                if (lhs.similarity != rhs.similarity) {
+                    return lhs.similarity > rhs.similarity;
+                }
+                return lhs.chunk_id < rhs.chunk_id;
+            };
+            if (candidates.size() > k) {
+                std::partial_sort(candidates.begin(),
+                                  candidates.begin() + static_cast<std::ptrdiff_t>(k),
+                                  candidates.end(), chunkCmp);
+                candidates.resize(k);
+            } else {
+                std::sort(candidates.begin(), candidates.end(), chunkCmp);
+            }
         }
 
         std::vector<int64_t> winnerRowids;
@@ -2330,16 +2340,21 @@ Result<std::vector<VectorRecord>> SqliteVecBackend::Impl::simeonPqSearchUnlocked
         found->second.relevance_score = similarity;
         records.push_back(std::move(found->second));
     }
-    std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
+    auto recordCmp = [](const auto& a, const auto& b) {
         if (a.relevance_score != b.relevance_score) {
             return a.relevance_score > b.relevance_score;
         }
         return a.chunk_id < b.chunk_id;
-    });
+    };
     if (resultSelection == detail::SimeonResultSelection::DocumentTopK) {
+        std::sort(records.begin(), records.end(), recordCmp);
         records = retainBestRecordPerDocument(std::move(records), k);
     } else if (records.size() > k) {
+        std::partial_sort(records.begin(), records.begin() + static_cast<std::ptrdiff_t>(k),
+                          records.end(), recordCmp);
         records.resize(k);
+    } else {
+        std::sort(records.begin(), records.end(), recordCmp);
     }
     if (diagnostics != nullptr) {
         diagnostics->returnedRows = records.size();
